@@ -1,0 +1,14 @@
+{
+  "name": "agentguard-hooks",
+  "version": "0.1.0",
+  "description": "AgentGuard 的 CodeArts Hook 插件：在 Agent 生命周期埋点，采集事件并转发给 agentguard-mcp 服务端",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

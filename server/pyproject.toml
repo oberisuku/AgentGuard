@@ -1,0 +1,35 @@
+# ============================================================
+# agentguard-mcp 服务端依赖声明
+# ------------------------------------------------------------
+# 用 pyproject.toml（现代 Python 项目标准）管理依赖。
+# 需要Python >= 3.10，因为官方 mcp SDK 要求 3.10+。
+# 你本机是 3.8.10，需要安装 Python 3.11 并用它创建虚拟环境：
+#   py -3.11 -m venv .venv && .venv\Scripts\activate && pip install -e .
+# ============================================================
+
+[project]
+name = "agentguard-mcp"
+version = "0.1.0"
+description = "AgentGuard: CodeArts Agent 安全监护服务端（MCP + FastAPI）"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",        # REST API 框架：接收 Hook 事件、提供可视化接口
+    "uvicorn[standard]>=0.29", # ASGI 服务器，跑 FastAPI
+    "pydantic>=2.6",         # 数据校验：用类型注解定义事件模型，自动校验入参
+    "mcp>=1.2",              # 官方 MCP SDK：把服务端能力暴露为 MCP 工具给 CodeArts 用
+    "psutil>=5.9",           # 进程旁路监控：绑 PID、查资源
+    "watchdog>=4.0",         # 文件改动监控（跨平台，demo 用；生产可换 ETW/eBPF）
+    "aiosqlite>=0.20",       # 异步 SQLite：存审计日志、Merkle 快照
+    "pyyaml>=6.0",           # 解析规则文件（YAML）
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.4",             # lint + format
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

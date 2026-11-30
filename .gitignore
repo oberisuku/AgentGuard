@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Node
+node_modules/
+extension/hooks/dist/
+
+# 数据
+server/data/
+*.db
+*.db-journal
+
+# IDE
+.vscode/
+.idea/
+
+# 环境
+.env
+.env.local
