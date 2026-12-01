@@ -7,7 +7,7 @@ Pydantic 的作用：
 
 关键概念——"事件"：
 AgentGuard 的核心数据流是"事件流"。Agent 每做一件事（编辑文件、调用工具、
-发一条消息），Hook/采集器就产生一个 Event 发给服务端。服务端对事件流做
+发一条消息），Hook/采集器/插件就产生一个 Event 发给服务端。服务端对事件流做
 快照、校验、判定、熔断。
 """
 from __future__ import annotations
@@ -19,20 +19,49 @@ from pydantic import BaseModel, Field
 
 
 class EventType(str, Enum):
-    """事件类型。用枚举避免拼写错误。"""
-    MESSAGE_ADDED = "message_added"      # Agent 新增一条消息到上下文
-    FILE_EDITED = "file_edited"          # Agent 编辑了某文件
-    TOOL_CALLED = "tool_called"          # Agent 调用了某工具
-    SESSION_START = "session_start"      # 会话开始
-    SESSION_END = "session_end"          # 会话结束
-    CONTEXT_SNAPSHOT = "context_snapshot"  # 上下文快照（周期性或事件触发）
+    """事件类型。用枚举避免拼写错误。
+
+    基础类型（L2 旁路 / CodeArts Hook 早期版）：
+      MESSAGE_ADDED   新增一条消息到上下文（Merkle 树叶子）
+      FILE_EDITED     编辑了某文件
+      TOOL_CALLED     调用了某工具（已发生）
+      SESSION_START   会话开始
+      SESSION_END     会话结束
+      CONTEXT_SNAPSHOT 上下文快照
+
+    DSH 插件接入新增（2026-12-01，见 docs/handoff/DSH_PLUGIN_HANDOFF.md §4）：
+      TOOL_PRE_EXECUTE 工具即将执行（B 档许可；也可走 WS permit_request）
+      TOOL_RESULT      工具返回后
+      FS_WRITE_INTENT  文件写意图
+      APPROVAL_ASKED   触发审批
+      APPROVAL_DECIDED 审批结果
+      AGENT_STATUS     回合开始/结束等状态
+    """
+    MESSAGE_ADDED = "message_added"
+    FILE_EDITED = "file_edited"
+    TOOL_CALLED = "tool_called"
+    SESSION_START = "session_start"
+    SESSION_END = "session_end"
+    CONTEXT_SNAPSHOT = "context_snapshot"
+    # --- DSH 接入新增 ---
+    TOOL_PRE_EXECUTE = "tool_pre_execute"
+    TOOL_RESULT = "tool_result"
+    FS_WRITE_INTENT = "fs_write_intent"
+    APPROVAL_ASKED = "approval_asked"
+    APPROVAL_DECIDED = "approval_decided"
+    AGENT_STATUS = "agent_status"
 
 
 class AgentSource(str, Enum):
-    """事件来源：哪个 Agent 产生的。L1 走 MCP，L2 走进程旁路。"""
-    CODEARTS = "codearts"    # L1：通过 Hook/MCP 接入，深度
-    DSH = "dsh"              # L2：DeepSeek Harness，进程旁路接入
-    CODEX = "codex"          # L2：后继版本
+    """事件来源：哪个 Agent 产生的。
+
+    CODEARTS = L1 深（Hook/MCP）
+    DSH      = L1 深（Cordis 插件）——2026-12-01 起不再是 L2 旁路
+    CODEX    = L2 广（进程旁路，后继）
+    """
+    CODEARTS = "codearts"
+    DSH = "dsh"
+    CODEX = "codex"
     UNKNOWN = "unknown"
 
 
@@ -46,14 +75,13 @@ class Message(BaseModel):
 
 
 class Event(BaseModel):
-    """核心事件结构。所有采集器都产出这个结构，服务端统一处理。"""
+    """核心事件结构。所有采集器/插件都产出这个结构，服务端统一处理。"""
     session_id: str = Field(description="会话 ID，同一会话的事件归到一棵 Merkle 树")
     agent: AgentSource = Field(description="产生事件的 Agent")
     type: EventType
     timestamp: float
     # 事件载荷。不同 type 装不同内容，用 dict 保持开放。
-    # 例如 FILE_EDITED 装 {"path": "...", "diff": "..."}，
-    # MESSAGE_ADDED 装 {"message": {...}}。
+    # MESSAGE_ADDED 可带 "expected_prev_root" 做链式完整性校验（见 l2_hash.py）。
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -81,3 +109,11 @@ class RollbackRequest(BaseModel):
     """回滚请求：把某会话回滚到指定的可信快照。"""
     session_id: str
     snapshot_id: int
+
+
+class ControlRequest(BaseModel):
+    """控制请求：让某个 agent 的插件执行 pause/resume 等（CodeArts 侧 coordinate 工调用）。"""
+    agent: AgentSource
+    action: str = Field(description="pause | resume | deny | approve | inject | answer_approval")
+    scope: str = Field(default="turn", description="turn | session")
+    args: dict[str, Any] = Field(default_factory=dict)

@@ -22,3 +22,11 @@ server/data/
 # 环境
 .env
 .env.local
+# 内部 agent 交流文档（不随仓库分发；给队友的当前信息以 docs/briefs/oberisuku.md 为准）
+docs/handoff/
+
+# 本地 CodeArts 运行配置（各人本地生成，不上传）
+.codeartsdoer/
+
+# 测试残留探针
+agentguard_*_probe.txt

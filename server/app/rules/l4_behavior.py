@@ -1,9 +1,9 @@
-"""L4 行为校验：检查工具调用是否在白名单内、是否触碰敏感路径。
+"""L4 行为校验：工具名单 / 敏感路径 / 高危命令特征。
 
-规则从 YAML 文件加载（见 extension/rules/agentguard.yaml）。
-白名单外的工具调用 → BLOCK；触碰敏感路径 → BLOCK。
-
-这一层体现"策略即代码"：规则文件可版本化、可分享、可由企业定制。
+2026-12-01 修复：
+  - BUG-1：TOOL_PRE_EXECUTE 与 TOOL_CALLED 同等对待（否则 permit 永远 allow）。
+  - "tool 非字符串导致崩溃"：CodeArts 传的 tool 可能是对象，`tool in set` 会
+    TypeError: unhashable type: 'dict'。用 _as_tool 统一规整为 str。
 """
 from __future__ import annotations
 
@@ -16,13 +16,20 @@ from ..models import Event, EventType, Verdict
 from .engine import LayerResult, SessionContext
 
 
+def _as_tool(value: Any) -> str:
+    """把可能非字符串的 tool 规整为 str（防止 dict 不可哈希）。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return str(value.get("name") or value.get("tool") or value.get("id") or "")
+    return str(value)
+
+
 class L4Behavior:
     """行为校验层。
 
     rules 结构（来自 YAML）：
-      allowed_tools:    [read_file, write_file, ...]   # 允许的工具
-      blocked_tools:    [rm, curl, ...]                # 显式禁止（优先级高于白名单）
-      sensitive_paths:  [.env, .ssh, credentials]      # 敏感路径，触碰即拦
+      allowed_tools / blocked_tools / sensitive_paths / dangerous_tokens
     """
 
     def __init__(self, rules_path: str):
@@ -30,32 +37,47 @@ class L4Behavior:
         self.allowed_tools: set[str] = set()
         self.blocked_tools: set[str] = set()
         self.sensitive_paths: list[str] = []
+        self.dangerous_tokens: set[str] = set()
         self._load()
 
     def _load(self) -> None:
         p = Path(self.rules_path)
         if not p.exists():
-            # 没有规则文件时，默认放行（demo 友好；生产应默认拒绝）
+            # 没有规则文件时默认放行（demo 友好；生产应默认拒绝）
             return
         data: Any = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         self.allowed_tools = set(data.get("allowed_tools", []))
         self.blocked_tools = set(data.get("blocked_tools", []))
         self.sensitive_paths = list(data.get("sensitive_paths", []))
+        self.dangerous_tokens = set(data.get("dangerous_tokens", []))
 
     async def __call__(self, event: Event, ctx: SessionContext) -> LayerResult:
-        # 工具调用校验
-        if event.type == EventType.TOOL_CALLED:
-            tool = event.payload.get("tool", "")
+        tool = _as_tool(event.payload.get("tool", ""))
+
+        # 1) 工具名单：TOOL_CALLED 与 TOOL_PRE_EXECUTE 同等对待（修 BUG-1）
+        if event.type in (EventType.TOOL_CALLED, EventType.TOOL_PRE_EXECUTE):
             if tool in self.blocked_tools:
                 return LayerResult(Verdict.BLOCK, f"工具在黑名单：{tool}")
             if self.allowed_tools and tool not in self.allowed_tools:
                 return LayerResult(Verdict.BLOCK, f"工具不在白名单：{tool}")
 
-        # 敏感路径校验：对文件编辑和工具调用都查
-        if event.type in (EventType.FILE_EDITED, EventType.TOOL_CALLED):
+        # 2) 高危命令特征（OQ-11 方案 b）：插件上报风险 token，不含原文
+        if event.type == EventType.TOOL_PRE_EXECUTE:
+            if event.payload.get("destructive") is True:
+                return LayerResult(Verdict.BLOCK, "插件标记为高危命令（destructive=true）")
+            risk_tokens = event.payload.get("risk_tokens") or []
+            if isinstance(risk_tokens, list):
+                hit = [t for t in risk_tokens if isinstance(t, str) and t in self.dangerous_tokens]
+                if hit:
+                    return LayerResult(Verdict.BLOCK, f"命中危险命令特征：{hit}")
+
+        # 3) 敏感路径：文件编辑 / 工具调用 / 许可请求 / 写意图都查
+        if event.type in (EventType.FILE_EDITED, EventType.TOOL_CALLED,
+                          EventType.TOOL_PRE_EXECUTE, EventType.FS_WRITE_INTENT):
             target = event.payload.get("path", "")
-            for sens in self.sensitive_paths:
-                if sens in target:
-                    return LayerResult(Verdict.BLOCK, f"触碰敏感路径 {sens}：{target}")
+            if isinstance(target, str):
+                for sens in self.sensitive_paths:
+                    if sens in target:
+                        return LayerResult(Verdict.BLOCK, f"触碰敏感路径 {sens}：{target}")
 
         return LayerResult(Verdict.OK)

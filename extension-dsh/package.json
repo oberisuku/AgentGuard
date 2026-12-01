@@ -1,0 +1,24 @@
+{
+  "name": "@agentguard/dsh-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AgentGuard 的 DSH 侧 Cordis 插件：把 DeepSeek Harness 接入 AgentGuard Hub（A 观测 / B 熔断 / C 控制编排）",
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test:e2e": "node test/e2e_hub.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,114 +1,159 @@
 /**
- * AgentGuard Hook 入口 —— CodeArts 生命周期埋点。
+ * AgentGuard Hook 插件（CodeArts / OpenCode Plugin 格式）。
  *
- * ============================================================================
- * 什么是 Hook（用大白话）：
- *   CodeArts 在 Agent 运行的关键时机（编辑文件前、调用工具前、会话结束等）
- *   会调用你注册的函数。你在这个函数里采集"发生了什么"，发给服务端。
- *   关键特性：确定性执行，模型骗不了它（不像 prompt 指令会被绕过）。
+ * 官方 Hook 要点：导出 `async ({...}) => ({ "事件名": async (input, output) => {...} })`；
+ * 加载于 `./.codeartsdoer/plugin`，依赖 `./.codeartsdoer/package.json`；不支持热加载，改后重启 IDE。
  *
- *   类比：像 git hook（pre-commit、post-merge），但挂在 Agent 生命周期上。
- *
- * 工作流：
- *   事件发生 → CodeArts 调本文件导出的处理函数 → 我们把事件 POST 给
- *   agentguard-mcp 服务端 → 服务端规则引擎判定 → 返回 verdict
- *   → 若 block，我们 raise/return 中断 Agent；否则放行。
- *
- * 重要：CodeArts Hook 的确切 API（函数名、事件对象结构、如何中断）
- *   需对照官方"Hooks"文档确认。本骨架按常见生命周期事件模式编写，
- *   标注了需对照文档调整的地方。
- * ============================================================================
+ * 2026-12-01 修正：
+ *  - 只对"命令执行类"或"文件写/编辑/删除类"工具申请许可；read/glob/list 仅观测不拦截。
+ *  - 危险检测只在命令类工具上做，按命令分词**精确匹配**（不做子串）。
+ *  - 文件工具不扫内容，只靠敏感路径（Hub L4）判定；删除类工具由 L4 的 blocked_tools 拦。
+ *  - permit 带 8s 超时兜底（Hub 不可达时 fail-open，防卡死）。
  */
+import { HubClient, type HubEvent } from './hub_client.js';
 
-import { postEvent, type Event, type EventType } from './mcp_client.js';
-
-// 服务端地址和 token，从环境变量读，避免写死。
-const SERVER_URL = process.env.AGENTGUARD_URL ?? 'http://127.0.0.1:8080';
 const TOKEN = process.env.AGENTGUARD_TOKEN ?? 'dev-token-change-me';
 
-/** 会话 ID：CodeArts 会提供；这里用环境兜底，便于本地调试。 */
-function sessionId(): string {
-  return process.env.AGENTGUARD_SESSION ?? `codearts-${Date.now()}`;
+function wsUrl(): string {
+  if (process.env.AGENTGUARD_WS) return process.env.AGENTGUARD_WS;
+  const base = process.env.AGENTGUARD_URL ?? 'http://127.0.0.1:8080';
+  const u = base.replace(/^http/, 'ws').replace(/\/$/, '');
+  return `${u}/ws/agent?token=${encodeURIComponent(TOKEN)}`;
 }
 
-/** 把 CodeArts 的消息对象转成我们服务端的 payload。 */
-function toMessagePayload(raw: unknown): { message: unknown } {
-  return { message: raw };
+function sid(inputSession?: string): string {
+  return inputSession ?? process.env.AGENTGUARD_SESSION ?? `codearts-${Date.now()}`;
 }
 
-// ----------------------------------------------------------------------------
-// 各生命周期事件处理函数。
-// 命名按"before/after + 动作"约定，具体导出名需对照 CodeArts Hook 文档。
-// ----------------------------------------------------------------------------
-
-/** Agent 即将新增一条消息到上下文前调用。 */
-export async function beforeMessageAdded(ctx: { message: unknown }): Promise<void> {
-  const ev: Event = {
-    session_id: sessionId(),
-    agent: 'codearts',
-    type: 'message_added' as EventType,
-    timestamp: Date.now() / 1000,
-    payload: toMessagePayload(ctx.message),
-  };
-  const res = await postEvent(SERVER_URL, TOKEN, ev);
-  if (res.action === 'freeze') {
-    // 中断 Agent。具体中断 API 需对照 CodeArts Hook 文档：
-    // 可能是 throw 一个特定错误、或返回 { cancel: true }、或调用某个 ctx.cancel()。
-    // 下面用 throw 占位。
-    throw new Error(`AgentGuard 熔断：${res.reason}`);
+let client: HubClient | null = null;
+function hub(): HubClient {
+  if (!client) {
+    client = new HubClient({
+      url: wsUrl(),
+      agent: 'codearts',
+      sessionId: sid(),
+      onInstruction: (ins) => console.warn('[AgentGuard] 控制指令:', ins.action, ins.args),
+    });
+    client.connect();
   }
+  return client;
 }
 
-/** Agent 即将编辑某文件前调用。 */
-export async function beforeFileEdit(ctx: { path: string; diff?: string }): Promise<void> {
-  const ev: Event = {
-    session_id: sessionId(),
-    agent: 'codearts',
-    type: 'file_edited' as EventType,
-    timestamp: Date.now() / 1000,
-    payload: { path: ctx.path, diff: ctx.diff ?? '' },
-  };
-  const res = await postEvent(SERVER_URL, TOKEN, ev);
-  if (res.action === 'freeze') {
-    throw new Error(`AgentGuard 熔断：${res.reason}`);
+// 命令执行类工具：只有这些才做"命令分词"危险检测。
+const COMMAND_TOOLS = new Set([
+  'bash', 'shell', 'command', 'terminal', 'pwsh', 'powershell', 'exec', 'run', 'execute', 'sh',
+]);
+// 文件写/编辑/删除类工具：申请许可（删除类由 L4 blocked_tools 拦，写类查敏感路径）。
+const WRITE_TOOLS = new Set([
+  'write', 'edit', 'editfile', 'writefile', 'createfile', 'patch', 'applypatch',
+  'multiedit', 'notebookedit', 'deletefile', 'delete', 'delete_file', 'removefile', 'remove_file',
+]);
+// 危险命令 token（**精确匹配**，不做子串，避免 format→rm、model→del 误判）。
+const DANGER_TOKENS = new Set([
+  'rm', 'rmdir', 'rd', 'del', 'erase', 'format', 'mkfs', 'dd', 'shutdown', 'reboot',
+  'remove-item', 'invoke-webrequest', 'curl', 'wget',
+]);
+
+/** 从工具参数里尽力取"文件路径"（不同工具字段名可能不同）。 */
+function extractPath(args: any): string {
+  if (!args || typeof args !== 'object') return '';
+  for (const k of ['filePath', 'filepath', 'path', 'file', 'target', 'filename']) {
+    if (typeof args[k] === 'string') return args[k];
   }
+  return '';
 }
 
-/** Agent 即将调用某工具前调用。 */
-export async function beforeToolCall(ctx: { tool: string; args?: unknown }): Promise<void> {
-  const ev: Event = {
-    session_id: sessionId(),
-    agent: 'codearts',
-    type: 'tool_called' as EventType,
-    timestamp: Date.now() / 1000,
-    payload: { tool: ctx.tool, args: ctx.args ?? {} },
-  };
-  const res = await postEvent(SERVER_URL, TOKEN, ev);
-  if (res.action === 'freeze') {
-    throw new Error(`AgentGuard 熔断：${res.reason}`);
+/** 从工具参数里尽力取"命令串"。 */
+function commandText(args: any): string {
+  if (typeof args === 'string') return args;
+  if (!args || typeof args !== 'object') return '';
+  for (const k of ['command', 'cmd', 'script', 'shell', 'input', 'text']) {
+    if (typeof args[k] === 'string') return args[k];
   }
+  return '';
 }
 
-/** 会话开始时调用：发 SESSION_START，让服务端建立基线。 */
-export async function onSessionStart(): Promise<void> {
-  const ev: Event = {
-    session_id: sessionId(),
-    agent: 'codearts',
-    type: 'session_start' as EventType,
-    timestamp: Date.now() / 1000,
-    payload: {},
-  };
-  await postEvent(SERVER_URL, TOKEN, ev);
+/** 只在命令类工具上、按命令分词精确匹配来判风险。 */
+function detectRisk(tool: string, args: any): { destructive: boolean; riskTokens: string[] } {
+  if (!COMMAND_TOOLS.has(tool.toLowerCase())) return { destructive: false, riskTokens: [] };
+  const text = commandText(args);
+  const tokens = text.toLowerCase().split(/[\s;|&"'`()]+/).filter(Boolean);
+  const hit = [...new Set(tokens.filter((t) => DANGER_TOKENS.has(t)))];
+  const destructive = tokens.some((t) => t === 'rm' || t === 'del' || t === 'remove-item')
+    && tokens.some((t) => t === '-rf' || t === '-r' || t === '/s' || t === '-recurse');
+  return { destructive, riskTokens: hit };
 }
 
-/** 会话结束时调用。 */
-export async function onSessionEnd(): Promise<void> {
-  const ev: Event = {
-    session_id: sessionId(),
-    agent: 'codearts',
-    type: 'session_end' as EventType,
-    timestamp: Date.now() / 1000,
-    payload: {},
-  };
-  await postEvent(SERVER_URL, TOKEN, ev);
+function mkEvent(type: HubEvent['type'], payload: Record<string, unknown>, sessionID?: string): HubEvent {
+  return { session_id: sid(sessionID), agent: 'codearts', type, timestamp: Date.now() / 1000, payload };
 }
+
+export const AgentGuardPlugin = async (_ctx: unknown) => {
+  const h = hub();
+  return {
+    'tool.execute.before': async (input: any, output: any) => {
+      const rawTool = input?.tool;
+      const tool: string = typeof rawTool === 'string'
+        ? rawTool
+        : (rawTool?.name ?? rawTool?.id ?? 'unknown');
+      const tl = tool.toLowerCase();
+      const path = extractPath(output?.args);
+      const risk = detectRisk(tool, output?.args);
+
+      // A 档：无论是否拦截都上报一条 tool_pre_execute
+      h.event(mkEvent('tool_pre_execute',
+        { tool, path, destructive: risk.destructive, risk_tokens: risk.riskTokens }, input?.sessionID));
+
+      // 只有"命令类/写类"工具才申请许可；read/glob/list 等只观测、不拦截
+      if (!COMMAND_TOOLS.has(tl) && !WRITE_TOOLS.has(tl)) return;
+
+      // 诊断：确认 CodeArts 真实工具名与参数键（便于定位逃逸路径）
+      try {
+        console.warn('[AgentGuard] before tool=', tool, 'argsKeys=', Object.keys(output?.args ?? {}), 'path=', path);
+      } catch { /* 忽略 */ }
+
+      const perm = await h.permit({
+        tool, path, destructive: risk.destructive, riskTokens: risk.riskTokens,
+        sessionId: input?.sessionID, timeoutMs: 8000,
+      });
+      if (perm.decision === 'deny' || perm.decision === 'cancel') {
+        throw new Error(`AgentGuard 熔断：${perm.reason}`);
+      }
+      if (perm.decision === 'ask') {
+        throw new Error(`AgentGuard 需人工确认：${perm.reason}`);
+      }
+    },
+
+    'permission.ask': async (input: any, output: any) => {
+      const rawTool = input?.tool;
+      const tool: string = typeof rawTool === 'string' ? rawTool : (rawTool?.name ?? 'permission');
+      const perm = await h.permit({ tool, sessionId: input?.sessionID, timeoutMs: 8000 });
+      output.status = perm.decision === 'deny' ? 'deny' : perm.decision === 'ask' ? 'ask' : 'allow';
+    },
+
+    'tool.execute.after': async (input: any, output: any) => {
+      const rawTool = input?.tool;
+      const tool = typeof rawTool === 'string' ? rawTool : (rawTool?.name ?? 'unknown');
+      h.event(mkEvent('tool_result', { tool, ok: true }, input?.sessionID));
+    },
+
+    'chat.message': async (input: any, output: any) => {
+      const m = output?.message ?? {};
+      const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+      h.event(mkEvent('message_added',
+        { message: { role: m.role ?? 'user', content, timestamp: Date.now() / 1000 } }, input?.sessionID));
+    },
+
+    'experimental.chat.messages.transform': async (input: any, output: any) => {
+      const msgs: any[] = output?.messages ?? [];
+      for (const item of msgs) {
+        const info = item?.info ?? {};
+        const parts: any[] = item?.parts ?? [];
+        const content = parts.map((p) => (p?.text ?? '')).join('');
+        if (!content) continue;
+        h.event(mkEvent('message_added',
+          { message: { role: info?.role ?? 'assistant', content, timestamp: Date.now() / 1000 } }, input?.sessionID));
+      }
+    },
+  };
+};

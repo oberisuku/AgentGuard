@@ -1,14 +1,10 @@
 """审计库：用 SQLite 存事件、Merkle 快照、根哈希基线。
 
-为什么用 SQLite：
-  - 单文件、零运维、demo 够用。
-  - 后续要换 PostgreSQL，只改这里的 SQL 即可，上层不动。
-
 表结构：
-  events        : 每个收到的事件原始记录（溯源用）
+  events        : 每个收到的事件原始记录（溯源 + verify 重放用）
   snapshots     : 上下文快照（某时刻某会话的 Merkle 树 + 根哈希）
   audit_log     : 处理判定记录（verdict=ok/suspicious/block）
-  baselines     : 可信根哈希基线（用来比对发现篡改）
+  baselines     : 可信根哈希标记（rollback 可信点）
 
 用 aiosqlite 做异步访问，配合 FastAPI 的异步路由。
 """
@@ -19,9 +15,8 @@ from pathlib import Path
 
 import aiosqlite
 
-from .models import AgentSource, AuditRecord, Event, Verdict
+from .models import AuditRecord
 
-# 建表 SQL。IF NOT EXISTS 让重复启动不报错。
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,14 +62,12 @@ class AuditStore:
         self.db_path = db_path
 
     async def init(self) -> None:
-        """初始化：建目录和表。启动时调用一次。"""
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(_SCHEMA)
             await db.commit()
 
-    async def insert_event(self, ev: Event) -> int:
-        """存原始事件，返回自增 id。"""
+    async def insert_event(self, ev) -> int:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "INSERT INTO events(session_id,agent,type,timestamp,payload) VALUES(?,?,?,?,?)",
@@ -84,9 +77,18 @@ class AuditStore:
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
 
+    async def list_events(self, session_id: str) -> list[dict]:
+        """按写入顺序取某会话所有原始事件（verify 重放用）。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM events WHERE session_id=? ORDER BY id ASC", (session_id,)
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
     async def save_snapshot(self, session_id: str, root_hash: str,
                             tree_json: str, trusted: bool = False) -> int:
-        """存一次快照。trusted=True 表示这是可信基线（如会话开始时）。"""
         import time
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
@@ -98,7 +100,6 @@ class AuditStore:
             return cur.lastrowid  # type: ignore[return-value]
 
     async def set_baseline(self, session_id: str, root_hash: str) -> None:
-        """设置/更新某会话的可信根哈希基线。"""
         import time
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -108,7 +109,6 @@ class AuditStore:
             await db.commit()
 
     async def get_baseline(self, session_id: str) -> str | None:
-        """取某会话的基线根哈希。没有返回 None。"""
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "SELECT root_hash FROM baselines WHERE session_id=?", (session_id,)
@@ -117,7 +117,6 @@ class AuditStore:
             return row[0] if row else None
 
     async def insert_audit(self, rec: AuditRecord) -> int:
-        """存判定记录。"""
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,payload,merkle_root) "
@@ -130,7 +129,6 @@ class AuditStore:
             return cur.lastrowid  # type: ignore[return-value]
 
     async def list_audit(self, session_id: str, limit: int = 100) -> list[dict]:
-        """列某会话的审计记录，给 /audit 命令用。"""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
@@ -141,7 +139,6 @@ class AuditStore:
             return [dict(r) for r in rows]
 
     async def list_snapshots(self, session_id: str) -> list[dict]:
-        """列某会话的所有快照，给 /rollback 用。"""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
@@ -152,11 +149,8 @@ class AuditStore:
             return [dict(r) for r in rows]
 
     async def get_snapshot(self, snapshot_id: int) -> dict | None:
-        """取某个快照详情（含 tree_json，用于回滚）。"""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
-            cur = await db.execute(
-                "SELECT * FROM snapshots WHERE id=?", (snapshot_id,)
-            )
+            cur = await db.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,))
             row = await cur.fetchone()
             return dict(row) if row else None

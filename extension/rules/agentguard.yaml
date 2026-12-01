@@ -1,30 +1,50 @@
 # ============================================================
 # AgentGuard 防护规则（策略即代码）
-# ------------------------------------------------------------
-# 这个文件定义 L4 行为校验层用的白名单/黑名单/敏感路径。
-# 修改后服务端重启即生效，无需改代码——这就是"策略即代码"的价值：
-# 企业安全团队可以自己改这个文件定制策略，可版本化、可分享。
 # ============================================================
 
 # 允许 Agent 调用的工具。留空表示"不限制"（demo 友好）。
-# 生产环境应明确列出，遵循最小权限原则。
 allowed_tools: []
 
 # 显式禁止的工具（优先级高于白名单）。
-# 这些是常见高危命令，Agent 不应调用。
 blocked_tools:
-  - rm            # 删除文件
-  - rmdir         # 删除目录
-  - curl          # 外发请求（可能外泄数据）
+  - rm
+  - rmdir
+  - rd
+  - del
+  - erase
+  - curl
   - wget
-  - scp           # 远程拷贝
-  - chmod         # 改权限
+  - scp
+  - chmod
   - chown
-  - eval          # 动态执行
+  - eval
   - exec
+  # 内置文件删除类工具（补"换工具绕过 bash 检测"的逃逸路径）
+  - deleteFile
+  - delete_file
+  - removeFile
+  - remove_file
 
-# 敏感路径：Agent 触碰这些路径的文件操作一律拦截。
-# 用于防止"读 .env 外泄密钥""改 SSH key""写凭证文件"等。
+# 高危命令特征（OQ-11 方案 b）：插件本地按命令分词、只上报 risk_tokens（不含原文）。
+# 适用于 pwsh / bash 这类"一个工具跑各种命令"的情况。
+dangerous_tokens:
+  - rm
+  - rmdir
+  - del
+  - format
+  - mkfs
+  - dd
+  - shutdown
+  - reboot
+  - "rm -rf"
+  - "-rf"
+  - "Remove-Item"     # PowerShell
+  - "Invoke-WebRequest"
+  - "curl"
+  - "wget"
+
+# 敏感路径：触碰即拦（口径①：删除一律拦；写/改敏感文件也拦）。
+# echo > .env 这类 bash 重定向属"命令层不做文件内容级拦截"的已知边界，答辩如实说明。
 sensitive_paths:
   - .env
   - .env.local

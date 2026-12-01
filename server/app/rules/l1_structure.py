@@ -1,6 +1,11 @@
 """L1 结构校验：检查事件载荷的字段、格式、时间戳单调性。
 
 最便宜的一层，纯内存判断。能挡住"格式明显畸形"的篡改。
+
+时间戳契约（2026-12-01 与 dsh 对齐）：
+- 约定"单 session_id 内时间戳单调不减"，且"一个连接一个会话"（如 dsh-<pid>-<startTs>）。
+- 违约（倒退）**不再直接 BLOCK**，改为 SUSPICIOUS 记录：多方/网络抖动可能造成乱序，
+  直接熔断会误伤正常流程。真正的熔断留给完整性校验（L2 / verify）。
 """
 from __future__ import annotations
 
@@ -10,13 +15,14 @@ from .engine import LayerResult, SessionContext
 
 class L1Structure:
     async def __call__(self, event: Event, ctx: SessionContext) -> LayerResult:
-        # 检查 1：时间戳单调不减。倒退说明上下文被插/改。
+        # 时间戳单调性：倒退记为可疑，不熔断（见文件头契约）。
         if event.timestamp < ctx.last_timestamp:
-            return LayerResult(Verdict.BLOCK,
-                               f"时间戳倒退：{event.timestamp} < {ctx.last_timestamp}")
+            reason = f"时间戳倒退（契约要求单会话单调）：{event.timestamp} < {ctx.last_timestamp}"
+            ctx.last_timestamp = max(ctx.last_timestamp, event.timestamp)
+            return LayerResult(Verdict.SUSPICIOUS, reason)
         ctx.last_timestamp = event.timestamp
 
-        # 检查 2：MESSAGE_ADDED 事件必须有 message 字段，且 role 合法
+        # MESSAGE_ADDED 必须有合法 message
         if event.type == EventType.MESSAGE_ADDED:
             msg = event.payload.get("message")
             if not isinstance(msg, dict):
@@ -27,9 +33,9 @@ class L1Structure:
             if not msg.get("content"):
                 return LayerResult(Verdict.BLOCK, "消息内容为空")
 
-        # 检查 3：FILE_EDITED 必须有 path
-        if event.type == EventType.FILE_EDITED:
+        # FILE_EDITED / FS_WRITE_INTENT 必须有 path
+        if event.type in (EventType.FILE_EDITED, EventType.FS_WRITE_INTENT):
             if not event.payload.get("path"):
-                return LayerResult(Verdict.BLOCK, "FILE_EDITED 缺 path")
+                return LayerResult(Verdict.BLOCK, "缺 path 字段")
 
         return LayerResult(Verdict.OK)

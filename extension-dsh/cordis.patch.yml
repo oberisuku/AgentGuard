@@ -1,0 +1,32 @@
+# ============================================================================
+# AgentGuard DSH 插件 · Loader patch 行
+# ----------------------------------------------------------------------------
+# 安装：由 `plugin_manager` 的 `install_bundle`（target = 本目录的绝对路径）完成，
+#       它会把这个包装进 profile 的 node_modules 并合入本 patch。
+#       不要手改 $DSH_PROFILE_DIR 下的 package.json / cordis.patch.yml，也不要
+#       在 profile 目录里跑 pnpm —— 那是 install_bundle 的职责。
+#
+# 本行插入的插件条目：
+#   id     行标识（覆盖/禁用时按它定位）
+#   name   包名，必须与 package.json 的 name 一致
+#   config 插件配置，见 src/index.js 的 normalizeConfig()
+# ============================================================================
+- insert:
+    - id: agentguard-dsh
+      name: '@agentguard/dsh-plugin'
+      config:
+        # Hub 的 WebSocket 地址（插件**出站**连接，不用 DSH 自己的 webServer 入站）
+        hubUrl: ws://127.0.0.1:8080/ws/agent
+        # demo 默认 token；生产改为强随机并从环境变量注入
+        token: dev-token-change-me
+        # 上报给 Hub 的 agent 名称（Hub 用它区分连接）
+        agentName: dsh
+        # 心跳间隔（毫秒）：既保活，也让 Hub 续约本会话持有的文件租约
+        heartbeatMs: 10000
+        # 断线重连退避区间（毫秒）
+        reconnectMinMs: 1000
+        reconnectMaxMs: 30000
+        # 未连接时的事件缓冲上限（超过则丢弃最旧的，并计数上报）
+        maxBuffer: 500
+        # 是否上报 A 档事件（关掉只剩连接与心跳，便于排障对照）
+        reportEvents: true
