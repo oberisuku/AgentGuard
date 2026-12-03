@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from ..merkle import MerkleTree
-from ..models import Event, EventType, Message, Verdict
+from ..models import Event, EventType, Verdict
 from .engine import LayerResult, SessionContext
 
 
@@ -29,12 +29,9 @@ class L2Hash:
         if ctx.merkle_tree is None:
             ctx.merkle_tree = MerkleTree()
 
-        # 追加前记录当前根（作为"上一条根"）
+        # 追加前记录当前根（作为"上一条根"）。此层只做校验，**不写树**——
+        # 追加叶子的副作用由 main.process_event 在最终判定非 BLOCK 后执行（修复②）。
         prev_root = ctx.merkle_tree.root_hash()
-
-        msg = Message(**event.payload["message"])
-        ctx.merkle_tree.add(msg)
-        new_root = ctx.merkle_tree.root_hash()
 
         # 链式校验：上报方若有本地记录的 prev_root，必须与我们的 prev_root 一致。
         claimed_prev = event.payload.get("expected_prev_root")
@@ -44,6 +41,4 @@ class L2Hash:
                 f"链式根不一致：上报方上一条根 {str(claimed_prev)[:12]}… ≠ 实际 {prev_root[:12]}…",
             )
 
-        # 记录最新根，供审计与外部查询
-        ctx.last_root = new_root
         return LayerResult(Verdict.OK)

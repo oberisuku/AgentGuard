@@ -65,6 +65,11 @@ class HubManager:
                 msg = await websocket.receive_json()
                 await self._dispatch(agent, websocket, msg)
         except WebSocketDisconnect:
+            self._unregister(agent, websocket)
+
+    def _unregister(self, agent: str, websocket: WebSocket) -> None:
+        """断开清理：仅当当前登记连接即本实例时才清理（旧连接不删新连接，修复③）。"""
+        if self.conns.get(agent) is websocket:
             self.conns.pop(agent, None)
 
     async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any]) -> None:

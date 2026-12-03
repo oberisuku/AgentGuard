@@ -115,21 +115,24 @@ function check(label, fn) {
 }
 
 /**
- * 已知缺陷断言：期望失败，但**不算本次失败**。
+ * 定位「预期拦截记录」：主动注入 rm 产生的 block 审计记录（拦截生效证据）。
  *
- * 为什么保留而不是删掉：这是一个真实存在的跨侧契约缺陷（见 COLLAB_LOG 的
- * `dsh · 缺陷` 记录 BUG-1），把断言留在脚本里，修好之后它会自动变绿；
- * 若直接删掉，修好了也没人知道。
+ * /audit 返回的 payload 是 JSON 字符串（服务端 audit.py 序列化后原样返回），
+ * 解析失败时退化为按 reason 含工具名匹配。
  */
-const knownIssues = [];
-function checkKnown(label, fn, bugId) {
-  try {
-    fn();
-    console.log(`  ✔ ${label}（已知缺陷 ${bugId} 已修复？）`);
-  } catch (err) {
-    knownIssues.push(`${bugId} ${label}`);
-    console.warn(`  ⚠ 已知缺陷 ${bugId}：${label} —— ${String(err.message).split('\n')[0]}`);
+function findExpectedBlock(rows) {
+  for (const r of rows) {
+    if (r.type !== 'tool_pre_execute' || r.verdict !== 'block') continue;
+    let payload = {};
+    try {
+      payload = JSON.parse(r.payload ?? '{}');
+    } catch {
+      payload = {};
+    }
+    if (payload.tool === 'rm') return r;
+    if (!payload.tool && typeof r.reason === 'string' && r.reason.includes('rm')) return r;
   }
+  return undefined;
 }
 
 async function main() {
@@ -149,9 +152,18 @@ async function main() {
   check('A 档注册了 tools/pre-execute 监听', () => assert.ok(fake.hasListener('tools/pre-execute')));
 
   console.log('\n[2/5] 等待 hello 握手');
-  for (let i = 0; i < 50 && !hub.connected; i += 1) await sleep(100);
+  let handshakeFailed = false;
+  const offClose = hub.on('close', ({ code }) => {
+    if (code === 4401 || code === 4400) {
+      console.error(`  × 握手失败：连接被关闭（code=${code}），请检查 token/服务端`);
+      handshakeFailed = true;
+    }
+  });
+  for (let i = 0; i < 50 && !hub.connected && !handshakeFailed; i += 1) await sleep(100);
+  offClose();
   check('已连接并完成握手', () => assert.equal(hub.connected, true));
   check('拿到 Hub 兜底策略', () => assert.equal(hub.policy, 'fail-open'));
+  if (handshakeFailed) process.exit(1);
   if (!hub.connected) throw new Error('Hub 未连接：请先启动服务端（uvicorn app.main:app --port 8080）');
 
   console.log('\n[3/5] 制造一轮 agent 活动');
@@ -178,10 +190,8 @@ async function main() {
   const safe = await hub.requestPermit({ sessionId, tool: 'read_file', args: { path: 'README.md' } });
   check('安全工具许可 = allow', () => assert.equal(safe.decision, 'allow'));
   const danger = await hub.requestPermit({ sessionId, tool: 'rm', args: { path: 'README.md' } });
-  // BUG-1（服务端）：hub.py 把 permit_request 包成 TOOL_PRE_EXECUTE，但
-  // l4_behavior.py 只对 TOOL_CALLED 做黑名单/敏感路径校验 → 许可一律 allow。
-  checkKnown('黑名单工具许可 = deny（Hub 规则引擎 L4）', () => assert.equal(danger.decision, 'deny'), 'BUG-1');
-  checkKnown('deny 带原因', () => assert.ok(String(danger.reason).length > 0), 'BUG-1');
+  check('黑名单工具许可 = deny（Hub 规则引擎 L4）', () => assert.equal(danger.decision, 'deny'));
+  check('deny 带原因', () => assert.ok(String(danger.reason).length > 0));
 
   // 让缓冲里的事件全发出去（服务端是异步落库）
   await sleep(500);
@@ -199,8 +209,12 @@ async function main() {
   check('fs_write_intent 已落库（写工具）', () => assert.ok(types.has('fs_write_intent')));
   check('agent_status 已落库', () => assert.ok(types.has('agent_status')));
   check('session_end 已落库', () => assert.ok(types.has('session_end')));
-  check('全部判定为 ok（没有误熔断）', () => {
-    const bad = rows.filter((r) => r.verdict !== 'ok');
+  const expectedBlock = findExpectedBlock(rows);
+  check('预期拦截记录存在（rm 被 deny）', () => {
+    assert.ok(expectedBlock, '缺失预期拦截记录（拦截能力回退）：未找到 tool_pre_execute/block/rm');
+  });
+  check('其余事件全部判定为 ok（没有误熔断）', () => {
+    const bad = rows.filter((r) => r !== expectedBlock && r.verdict !== 'ok');
     assert.equal(bad.length, 0, `非 ok 记录：${JSON.stringify(bad.map((b) => [b.type, b.verdict, b.reason]))}`);
   });
 
@@ -213,10 +227,7 @@ async function main() {
   await sleep(300);
 
   console.log('\n================ 结果 ================');
-  if (knownIssues.length > 0) {
-    console.log(`已知跨侧缺陷 ${knownIssues.length} 项（不计入失败，见 COLLAB_LOG）：`);
-    for (const k of knownIssues) console.log(` ⚠ ${k}`);
-  }
+
   if (failures.length === 0) {
     console.log('全部通过 ✔');
     return 0;

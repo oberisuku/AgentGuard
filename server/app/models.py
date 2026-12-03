@@ -13,7 +13,7 @@ AgentGuard 的核心数据流是"事件流"。Agent 每做一件事（编辑文�
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -92,6 +92,43 @@ class Verdict(str, Enum):
     BLOCK = "block"          # 命中熔断，应阻止 Agent 继续
 
 
+class PermissionLevel(str, Enum):
+    """任务路径权限级别（创新点一）。"""
+    READ = "read"
+    WRITE = "write"
+    DENY = "deny"
+
+
+class Task(BaseModel):
+    """任务：一次工作目标，是权限约束的作用域。"""
+    task_id: str = Field(min_length=1, description="任务唯一 ID")
+    goal: str = Field(min_length=1, description="用户目标")
+    work_dir: str = Field(min_length=1, description="工作目录")
+
+
+class TaskPermission(BaseModel):
+    """任务的路径权限规则。"""
+    task_id: str = Field(min_length=1)
+    path: str = Field(min_length=1, description="路径规则，支持 * / ** 通配")
+    level: PermissionLevel
+
+
+class Authorization(BaseModel):
+    """越权操作的追加授权记录。"""
+    task_id: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    session_id: str | None = None
+    operation: str = Field(default="write", description="被授权的操作类型 read/write")
+    source: Literal["user", "agent_suggestion"]
+    reason: str = Field(default="")
+
+
+class SessionBinding(BaseModel):
+    """会话到任务的绑定。"""
+    session_id: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+
+
 class AuditRecord(BaseModel):
     """审计记录：每个事件处理完都存一条，可溯源。"""
     id: int | None = None
@@ -103,6 +140,10 @@ class AuditRecord(BaseModel):
     reason: str = Field(default="", description="判定理由，便于人看")
     payload: dict[str, Any] = Field(default_factory=dict)
     merkle_root: str | None = Field(default=None, description="处理后该会话的 Merkle 根哈希")
+    # --- 创新点一：任务权限溯源（可选，向后兼容） ---
+    task_id: str | None = Field(default=None)
+    permission_basis: str | None = Field(default=None, description="命中的权限规则或授权依据")
+    authorization_source: str | None = Field(default=None, description="若为授权放行，记录来源")
 
 
 class RollbackRequest(BaseModel):

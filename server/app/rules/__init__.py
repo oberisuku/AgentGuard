@@ -13,5 +13,6 @@ from .engine import RuleEngine
 from .l1_structure import L1Structure
 from .l2_hash import L2Hash
 from .l4_behavior import L4Behavior
+from .l5_task_permission import L5TaskPermission
 
-__all__ = ["RuleEngine", "L1Structure", "L2Hash", "L4Behavior"]
+__all__ = ["RuleEngine", "L1Structure", "L2Hash", "L4Behavior", "L5TaskPermission"]
