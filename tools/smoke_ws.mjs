@@ -67,7 +67,10 @@ ws.addEventListener('open', async () => {
   if (hello.ok !== true) {
     fail(`hello_ack 未确认成功：${JSON.stringify(hello)}`);
   }
-  log('hello_ack ok');
+  if (hello.policy !== 'fail-closed') {
+    fail(`hello_ack.policy 期望 fail-closed，实际 ${hello.policy}`);
+  }
+  log('hello_ack ok, policy =', hello.policy);
 
   // A 档：上报一条 message_added 事件
   ws.send(JSON.stringify({
@@ -82,7 +85,7 @@ ws.addEventListener('open', async () => {
   const checks = [];
 
   // B 档：许可（安全工具 -> allow）
-  let r = await rpc({ type: 'permit_request', request_id: uid('permit'), session_id: SESSION, tool: 'read_file', path: 'README.md', timeout_ms: 0 });
+  let r = await rpc({ type: 'permit_request', request_id: uid('permit'), session_id: SESSION, tool: 'read_file', path: 'README.md', operation: 'read', timeout_ms: 0 });
   checks.push({ label: 'permit(read_file)', actual: r.decision, expected: 'allow' });
   log('permit(read_file) =', r.decision);
 

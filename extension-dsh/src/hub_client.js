@@ -21,14 +21,14 @@ import { DOWN, POLICY, UP, digest, shortId } from './protocol.js';
 /** 默认能力声明（写进 hello，便于 Hub 侧按能力下发指令）。 */
 const DEFAULT_CAPABILITIES = Object.freeze({
   observability: true,
-  // B 档（许可转发）在阶段 2 打开；先声明 false，避免 Hub 高估我们的能力
-  intercept: false,
+  // B 档（许可转发）已接通：声明 true，Hub 会按 intercept 能力走许可请求
+  intercept: true,
   // C 档（pause/resume 无损暂停）在阶段 3 打开
   control: false,
 });
 
-/** 请求类消息的默认超时（0 = 不超时，靠 Hub 的 permit_response 决定）。 */
-const REQUEST_TIMEOUT_MS = 0;
+/** 请求类消息的默认超时（8s，与 CodeArts 侧对齐；超时按 fail-closed 阻断）。 */
+const REQUEST_TIMEOUT_MS = 8000;
 
 export class HubClient {
   /**
@@ -64,8 +64,8 @@ export class HubClient {
     /** @type {WebSocket | null} */
     this.ws = null;
     this.ready = false;
-    /** @type {string} Hub 声明的兜底策略 */
-    this.policy = POLICY.FAIL_OPEN;
+    /** @type {string} Hub 声明的兜底策略（默认 fail-closed，握手后以服务端下发为准） */
+    this.policy = POLICY.FAIL_CLOSED;
     this.hubVersion = null;
     /** @type {Set<string>} 已登记会话 id（心跳按会话续约租约） */
     this.sessions = new Set();
@@ -372,6 +372,7 @@ export class HubClient {
    * @param {string} req.tool
    * @param {unknown} [req.args]      只用来算摘要，原文不出本机
    * @param {string} [req.path]
+   * @param {'read'|'write'} [req.operation] 受支持的文件读写操作；缺省不补写（命令类工具）
    * @param {number} [req.timeoutMs]  0 = 无限期（无损暂停）
    * @param {AbortSignal} [req.signal] 用户 stop / 回合取消时中止等待
    * @returns {Promise<{decision: string, reason: string}>}
@@ -386,6 +387,7 @@ export class HubClient {
         tool: req.tool,
         args_digest: digest(req.args ?? null),
         ...(req.path ? { path: req.path } : {}),
+        ...(req.operation ? { operation: req.operation } : {}),
         timeout_ms: req.timeoutMs ?? REQUEST_TIMEOUT_MS,
       }),
       signal: req.signal,

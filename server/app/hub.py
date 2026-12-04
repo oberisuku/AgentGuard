@@ -57,7 +57,7 @@ class HubManager:
         agent = first.get("agent", "unknown")
         self.conns[agent] = websocket
         await websocket.send_json({
-            "type": "hello_ack", "ok": True, "hub_version": "0.1.0", "policy": "fail-open",
+            "type": "hello_ack", "ok": True, "hub_version": "0.1.0", "policy": "fail-closed",
         })
 
         try:
@@ -95,6 +95,8 @@ class HubManager:
                     payload["destructive"] = msg["destructive"]
                 if "risk_tokens" in msg:
                     payload["risk_tokens"] = msg["risk_tokens"]
+                if "operation" in msg:
+                    payload["operation"] = msg["operation"]
                 ev = Event(
                     session_id=msg.get("session_id", f"{agent}-session"),
                     agent=_to_agent(agent),
@@ -107,7 +109,7 @@ class HubManager:
                 decision = {"block": "deny", "suspicious": "ask"}.get(verdict, "allow")
                 reason = result.get("reason", "")
             except Exception as e:  # noqa: BLE001
-                decision, reason = "allow", f"hub error（fail-open）: {e}"
+                decision, reason = "deny", f"hub error（fail-closed）: {e}"
             print(f"[AgentGuard] permit from {agent}: decision={decision} reason={reason}")
             await ws.send_json({
                 "type": "permit_response",

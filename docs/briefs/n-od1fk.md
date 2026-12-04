@@ -1,6 +1,6 @@
 # 项目简报 · n-od1fk
 
-更新日期：2026-12-03。
+更新日期：2026-12-04。
 
 ## 1. 项目定位
 
@@ -34,16 +34,16 @@
 
 ## 5. 当前进度
 
-当前判断：**核心原型可运行，CodeArts 已有部分执行前拦截，DSH 已完成 A 档观测；任务绑定权限（创新点一）最小闭环已单测通过，完整授权、协同与恢复闭环仍待建设。**
+当前判断：**核心原型可运行，CodeArts 与 DSH 均已接通读写执行前拦截 + 会话绑定 + fail-closed + ask 追加授权闭环（实机待补）；任务绑定权限（创新点一）最小闭环已单测通过，完整授权、协同与恢复闭环仍待建设。**
 
 | 模块 | 当前依据与状态 |
 |---|---|
 | Hub | 已有事件接收、规则评估、SQLite 审计、快照、`/verify`、许可、控制发送与基础租约；WS 冒烟脚本已就绪且语法通过，实机联调待补 |
-| CodeArts | 已实现部分命令 / 写操作许可与消息上报；负责人简报记载真机拦截通过，本轮未重做宿主真机验收；尚未接入写操作租约 |
-| DSH | A 档观测已有真机通过记录；本轮模拟宿主联调完成握手并落库 11 条事件；B 档审批链、C 档暂停恢复尚未接入 |
+| CodeArts | 已实现读写执行前拦截（operation 保真）+ 会话绑定（缺陷修复第一轮补首次文件操作前绑定前置 + 失败 fail-closed，实机待补）+ fail-closed + ask 追加授权闭环（REST 三方法）；真机拦截与审批交互待本地实机验收；尚未接入写操作租约 |
+| DSH | A 档观测已有真机通过记录；本轮新增 B 档拦截（read/write await permit + deny 阻断 + ask 闭环）+ REST 会话绑定（缺陷修复第一轮补绑定前置 await + 空值 fail-closed，实机待补）+ fail-closed；C 档暂停恢复尚未接入；实机补跑待做 |
 | 上下文完整性 | 有 Merkle 与重放校验；DSH 缺 `message_added`，CodeArts 尚未上报 `expected_prev_root`，不能认定完整链路已验收 |
 | 恢复与协同 | `/rollback` 当前仅标记可信快照，文件恢复依赖 CodeArts Checkpoint；两端租约协同、可信状态交接尚未闭环 |
-| 任务绑定权限 | 新增 tasks/权限/授权/绑定四表 + `PermissionService` + L5 裁决层 + 5 个 REST，最小闭环（创建任务→配权限→绑会话→越权 deny→追加授权放行）已单测通过；WS 实机联调待补 |
+| 任务绑定权限 | 新增 tasks/权限/授权/绑定四表 + `PermissionService` + L5 裁决层 + 6 个 REST，最小闭环已单测通过；本轮加固（授权三重约束、模型建议人工确认门控、路径归一化与越界检测、租约键归一化、WS 操作类型透传、旧库迁移补齐、审计依据隔离）均已单测通过；缺陷修复第一轮加固（绑定可靠 + 服务端异常 fail-closed、命令类不误入文件裁决、相对路径相对 work_dir 解析、旧库 created_at/bound_at 迁移补齐、审计授权槽位事件隔离）均已单测通过；WS 实机联调待补 |
 | 扩展目标 | 双智能体动态授权、完整状态溯源图、异常归因、自适应验证、系统评估和 Web 平台尚待实现与验证 |
 
 本轮审查待交开发侧处理：
@@ -53,7 +53,30 @@
 - ~~Hook 上报的小写 PowerShell 风险 token 与规则中的大小写不一致，存在漏拦情况。~~ ✅ 已修复（2026-12-03）
 - DSH 本轮 `/verify=true` 比较的是空根，不能作为消息完整性已接通的证据。**（仍未闭环，待办）**
 
-### 基线修复记录（2026-12-03）
+### 第一轮：已实现内容（截至 2026-12-03，已提交 commit 75d34cf）
+
+从开始修改本项目到目前，已实现如下（详细改动见下方「详细记录 A / B」两节）：
+
+**Hub 服务端**（`server/app/`）
+- 事件接收、规则引擎评估、SQLite 审计、快照、`/verify` 校验、许可、控制发送。
+- 租约：多读者独立持有、按 owner 粒度释放/续约/过期、写锁独占、读锁升级写锁互斥。
+- 规则层：L1 结构校验、L2 链式校验（无副作用）、L4 行为黑名单（大小写归一）、L5 任务绑定权限。
+
+**创新点一 · 任务绑定权限（最小闭环）**
+- 数据模型 + tasks/task_permissions/task_authorizations/session_bindings 四表。
+- `PermissionService` 最长前缀 + `fnmatch` 裁决（allow/deny/ask），授权覆盖优先于 deny。
+- 5 个 REST 端点（创建任务 / 配权限 / 绑会话 / 追加授权）+ 审计溯源字段（task_id/permission_basis/authorization_source）落库。
+
+**5 项审查修复**
+- ① 读锁升级写锁绕过互斥；② 被拒消息写入 Merkle 树；③ 旧连接断开删除新连接；④ 服务重启后误报篡改；⑤ 冒烟脚本鉴权失败仍返回成功。
+
+**测试**
+- 35 用例全部通过；`tests/_sandbox_loop.py` 提供沙箱去 self-pipe 事件循环驱动异步用例。
+
+**尚未闭环**（待本地实机补跑）
+- WS 冒烟 / DSH e2e 联调、验收场景实机复跑、DSH `/verify=true` 空根问题。
+
+#### 详细记录 A · 基线修复（2026-12-03）
 
 完成 AgentGuard 基线修复，修改文件：
 
@@ -72,7 +95,7 @@
 
 环境备注：本机沙箱禁止 localhost socket，Windows 的 ProactorEventLoop 在构造时即用 `socket.socketpair()` 创建 self-pipe（`WinError 10051`），因此 `asyncio.run()` 在沙箱同样不可用（此前「asyncio.run + aiosqlite 可用」的结论有误）；uvicorn 也因此无法启动。异步用例改用 `tests/_sandbox_loop.py` 提供的去 self-pipe 事件循环驱动（置空 `_make_self_pipe`/`_close_self_pipe`/`_loop_self_reading` + 周期 keepalive 定时器唤醒 aiosqlite 后台线程经 `call_soon_threadsafe` 投递的跨线程回调）；pytest 采用 7.4.0 + pytest-asyncio 0.23.0。
 
-### 第二轮：5 项审查修复 + 创新点一闭环（2026-12-03）
+#### 详细记录 B · 审查修复 + 创新点一闭环（2026-12-03）
 
 **（一）5 项审查修复**
 
@@ -109,6 +132,120 @@
 - **WS 冒烟与 DSH 联调未能在本沙箱执行**（禁 localhost socket），需本地实机补跑：`node tools/smoke_ws.mjs`（含错误 token 场景，验证 4401 非零退出）、`node extension-dsh/test/e2e_hub.mjs`、及验收场景（创建任务→配权限→绑会话→改后端认证 deny→追加授权→重试 allow→回查 `/audit` 确认字段落库）。
 
 开发方案 §10.1 是较早的状态描述，其中“Hub 尚未实机运行、DSH 尚未实现”等内容已落后于本次代码与验证结果，不作为当前进度依据。
+
+### 第二轮：自最近 commit 之后的所有修改（2026-12-03 ~ 2026-12-04）
+
+> 基线：最新 commit = `75d34cf`「修复+创新点一部分功能」（2026-12-03 22:54，n-od1fk）。
+> 本「第二轮」为该 commit 之后所做的全部未提交修改，含三个子阶段：授权边界加固（2.1）、接通 CodeArts 真实执行链路（2.2）、缺陷修复第一轮（2.3）。
+
+**（一）三个子阶段**
+
+| 子阶段 | 内容 | 验证 |
+|---|---|---|
+| 2.1 授权边界加固 | 授权三重约束、人工确认门控、路径越界检测、租约键归一化、WS 操作透传、审计隔离 | pytest 55 passed |
+| 2.2 接通执行链路 | 会话绑定、读写执行前拦截、operation 保真、fail-closed、ask 追加授权闭环、审计对齐 | pytest 57 passed + node --check |
+| 2.3 缺陷修复第一轮 | 绑定可靠、服务端 fail-closed、命令类不误入文件裁决、相对路径解析、迁移补齐、审计槽位隔离 | pytest 66 passed + node --check |
+
+**（二）修改文件总清单（自 commit 75d34cf，共 28 个）**
+
+- 服务端 `server/app/`：修改 `audit.py`、`hub.py`、`lease.py`、`main.py`、`models.py`、`permission.py`、`rules/l5_task_permission.py`；新增 `pathutil.py`
+- 服务端测试 `server/tests/`：修改 `test_lease.py`、`test_permission.py`；新增 `test_audit_migration.py`、`test_hub_failclosed.py`、`test_main_authz.py`、`test_pathutil.py`、`test_permission_isolation.py`
+- CodeArts Hook `extension/hooks/src/`：修改 `hub_client.ts`、`index.ts`；新增 `rest_client.ts`
+- DSH `extension-dsh/`：修改 `cordis.patch.yml`、`src/hooks/observability.js`、`src/hub_client.js`、`src/index.js`、`src/protocol.js`、`test/e2e_hub.mjs`；新增 `src/hooks/intercept.js`、`src/rest_client.js`
+- 冒烟脚本 `tools/`：修改 `smoke_ws.mjs`
+- 文档 `docs/`：修改 `briefs/n-od1fk.md`
+
+**（三）最终验证结果（2026-12-04）**
+
+- `python -m py_compile app/hub.py app/main.py app/permission.py app/audit.py app/rules/l5_task_permission.py`：通过。
+- `python -m pytest tests/ -v`：**66 用例全部通过**。
+- `node --check extension-dsh/src/index.js extension-dsh/src/hooks/intercept.js`：通过。
+- **TS 编译 / WS 冒烟 / DSH e2e / 实机 REST 链路未能在本沙箱执行**，需本地实机补跑（详见 2.2、2.3 各节）。
+
+#### 2.1 授权边界加固（2026-12-03）
+
+针对「授权串用、模型建议未确认即生效、路径遍历、WS 操作类型丢失、旧库迁移不完整、审计依据串用」六项问题，完成如下加固（依据 `.codeartsdoer/specs/authz_boundary/` 的 spec/design/tasks）：
+
+**（一）六项能力闭环**
+
+| # | 能力 | 实现 |
+|---|---|---|
+| 1 | 授权三重约束（任务+会话+操作） | `permission.resolve` 授权命中升级为「session_id + operation + 确认门控 + 路径」多条件；存量缺 `session_id`/`operation` 记录安全默认不命中 |
+| 2 | 模型建议人工确认门控 | `task_authorizations` 新增 `confirmed`/`confirmed_by`/`confirmed_at` 三列；`insert_authorization` 按 `source` 初始化（user=1 / agent_suggestion=0）；新增 `confirm_authorization`/`reject_authorization`/`get_authorization` 存储方法与 `POST /tasks/{task_id}/authorizations/{auth_id}/confirm` REST |
+| 3 | 统一路径解析 + 越界检测 | 新增 `pathutil.normalize_path` / `is_escape`；`check` 先归一化再以任务 `work_dir` 为根做越界检测，越界 deny |
+| 4 | 租约键归一化 | `lease.acquire`/`release` 以归一化路径为键，等价路径共享同一租约 |
+| 5 | WS 操作类型透传 | `hub.permit_request` 分支补 `if "operation" in msg: payload["operation"] = msg["operation"]` |
+| 6 | 审计依据隔离 | `l5` 非文件事件显式清空 `ctx.extra["permission_decision"]`；`process_event` 仅对 `L5TaskPermission.FILE_TYPES` 读取溯源字段（双保险） |
+
+**（二）修改文件**
+
+- 新增：`server/app/pathutil.py`
+- 修改：`server/app/audit.py`（schema + 迁移 + 确认存储）、`server/app/models.py`（`Authorization` 确认字段）、`server/app/permission.py`（三重约束 + 确认门控 + 越界）、`server/app/lease.py`（键归一化）、`server/app/hub.py`（operation 透传）、`server/app/rules/l5_task_permission.py`（非文件清空槽位）、`server/app/main.py`（审计隔离 + 确认 REST）
+- 测试：新增 `server/tests/test_pathutil.py`、`test_audit_migration.py`、`test_permission_isolation.py`；扩展 `test_permission.py`（三重约束/确认门控/越界）、`test_lease.py`（租约键归一化）
+
+**（三）验证结果**
+
+- `python -m py_compile app/pathutil.py app/permission.py app/models.py app/lease.py app/hub.py app/rules/l5_task_permission.py app/audit.py app/main.py`：通过。
+- `python -m pytest tests/ -v`：**55 用例全部通过**（既有 35 + 本轮新增 20；异步用例经 `tests/_sandbox_loop.py` 去 self-pipe 循环驱动）。
+- **WS 冒烟 / DSH e2e / 实机确认 REST 未能在本沙箱执行**（禁 localhost socket），需本地实机补跑：`node tools/smoke_ws.mjs`、`node extension-dsh/test/e2e_hub.mjs`，并实机验证确认 REST 链路（authorize(agent_suggestion) → confirm → 裁决放行）。
+
+#### 2.2 接通 CodeArts 真实执行链路（2026-12-04）
+
+依据 `.codeartsdoer/specs/codearts_execution_link/` 的 spec/design/tasks，聚焦插件侧「接通」+ 两处服务端字段级补充（服务端裁决逻辑不重写只复用），完成六项能力：
+
+**（一）六项能力**
+
+| # | 能力 | 实现 |
+|---|---|---|
+| 1 | 会话绑定任务 | CodeArts Hook `rest_client.ts` + DSH `rest_client.js` 实现 `bindSession`；`index.ts`/`index.js` 在会话建立时经 `AGENTGUARD_TASK`/`taskId` 配置发起绑定，失败保持未绑定不阻断 |
+| 2 | 读写执行前拦截 | CodeArts `index.ts` 新增 `READ_TOOLS`/`resolveOperation`，read/write 均 await permit 带 operation；DSH 新增 `intercept.js` B 档监听器（`READ_TOOL_RE`/`WRITE_TOOL_RE` 判定 + deny/超时阻断） |
+| 3 | operation 保真 | `hub_client.ts` `permit()` 与 `hub_client.js` `requestPermit()` 补 `operation` 透传，read 不再被 write 兜底 |
+| 4 | fail-closed | 服务端 `hello_ack.policy` 改 fail-closed；两侧超时/断线兜底由 allow 改 deny；DSH `REQUEST_TIMEOUT_MS` 0→8000、`intercept=true`、`policy` 默认 FAIL_CLOSED |
+| 5 | ask 追加授权闭环 | 两侧 `createAuthorization`→`EscalationPrompt`→`confirmAuthorization`→重放 permit 状态机（替换直接 throw）；`source=agent_suggestion` 未确认不生效 |
+| 6 | 审计溯源对齐 | 服务端 `authorize` 返回 `auth_id`（依赖 `insert_authorization` lastrowid）；确认闭环落库 `confirmed`/`confirmed_by` |
+
+**（二）修改文件**
+
+- 服务端：`server/app/main.py`（authorize 返回 auth_id）、`server/app/hub.py`（hello_ack fail-closed）
+- CodeArts Hook：`extension/hooks/src/rest_client.ts`（新增）、`hub_client.ts`、`index.ts`
+- DSH：`extension-dsh/src/rest_client.js`（新增）、`hooks/intercept.js`（新增）、`hub_client.js`、`protocol.js`、`hooks/observability.js`（导出 WRITE_TOOL_RE）、`index.js`、`cordis.patch.yml`（新增 taskId）
+- 测试/冒烟：`server/tests/test_main_authz.py`（新增）、`tools/smoke_ws.mjs`、`extension-dsh/test/e2e_hub.mjs`
+
+**（三）验证结果**
+
+- `python -m py_compile app/main.py app/hub.py`：通过。
+- `python -m pytest tests/ -v`：**57 用例全部通过**（既有 55 + 新增 `test_main_authz.py` 2 用例；异步用例经 `tests/_sandbox_loop.py` 驱动）。
+- `node --check`（`extension-dsh/src/hub_client.js`、`protocol.js`、`rest_client.js`、`hooks/observability.js`、`hooks/intercept.js`、`index.js`、`tools/smoke_ws.mjs`、`extension-dsh/test/e2e_hub.mjs`）：全部通过。
+- **TS 编译 / WS 冒烟 / DSH e2e 未能在本沙箱执行**：CodeArts Hook 侧为 TS，本沙箱无 tsc/node_modules，`npm run build`（tsc）需本地实机补跑；WS 冒烟与 DSH e2e 禁 localhost socket，需本地实机补跑：`node tools/smoke_ws.mjs`（断言 hello_ack.policy=fail-closed 与 read operation 透传）、`node extension-dsh/test/e2e_hub.mjs`（policy=fail-closed、operation 透传、断线 fail-closed、会话绑定与 ask 闭环需实机预置任务/权限验证）。
+
+#### 2.3 缺陷修复第一轮（2026-12-04）
+
+依据 `.codeartsdoer/specs/defect_fix_round1/` 的 spec/design/tasks，修复执行链路接通后暴露的 5 类裁决与审计缺陷（原缺陷 6「人工审批接宿主界面」本轮明确跳过，待实机确认宿主审批 API 后单独立项）：
+
+**（一）五类修复**
+
+| # | 缺陷 | 修复 |
+|---|---|---|
+| 1 | 任务绑定不可靠（最高） | CodeArts `index.ts` 首次 read/write permit 前补 `await ensureBound` 且 `bindSession` 失败（`ok!==true`）抛错 fail-closed；DSH `index.js` 绑定改 Promise 缓存 + `ensureBound` 等待，`intercept.js` 执行前 `await ensureBoundOf`，空值 fail-closed 阻断 |
+| 2 | 服务端出错仍放行（最高） | `hub.py` permit_request 分支 `except` 由 `allow`（fail-open）改 `deny`（fail-closed），仍回送 permit_response |
+| 3a | 命令类工具误判为文件写入（高） | `l5_task_permission.py` 对「TOOL_PRE_EXECUTE 且无 operation」跳过 L5 交 L4 |
+| 3b | 相对路径误判越界（高） | `permission.py` 相对路径先 `join(work_dir)` 解析为绝对路径再做越界/规则匹配 |
+| 4 | 旧库迁移不完整（中） | `audit.py` 迁移段补 `tasks.created_at`、`session_bindings.bound_at` 幂等 ALTER |
+| 5 | 审计串用上次授权依据（中） | `main.py` 每次 `engine.evaluate` 前重置 `ctx.extra["permission_decision"]` |
+
+**（二）修改文件**
+
+- 服务端：`server/app/hub.py`、`server/app/main.py`、`server/app/rules/l5_task_permission.py`、`server/app/permission.py`、`server/app/audit.py`
+- CodeArts Hook：`extension/hooks/src/index.ts`
+- DSH：`extension-dsh/src/index.js`、`extension-dsh/src/hooks/intercept.js`
+- 测试：`server/tests/test_hub_failclosed.py`（新增）、`test_permission_isolation.py`（扩展）、`test_permission.py`（扩展）、`test_audit_migration.py`（扩展）
+
+**（三）验证结果**
+
+- `python -m py_compile app/hub.py app/main.py app/permission.py app/audit.py app/rules/l5_task_permission.py`：通过。
+- `python -m pytest tests/ -v`：**66 用例全部通过**（既有 57 + 本轮新增 9；异步用例经 `tests/_sandbox_loop.py` 驱动）。
+- `node --check extension-dsh/src/index.js extension-dsh/src/hooks/intercept.js`：通过。
+- **TS 编译 / WS 冒烟 / DSH e2e / 实机 REST 链路未能在本沙箱执行**：CodeArts Hook 侧 TS 无 tsc，`npm run build` 需本地实机补跑；WS 冒烟 / DSH e2e 禁 localhost socket，需本地实机补跑绑定前置 + fail-closed 生效验证。
 
 ## 6. 环境与约束
 

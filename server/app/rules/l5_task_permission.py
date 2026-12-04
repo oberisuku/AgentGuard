@@ -26,7 +26,14 @@ class L5TaskPermission:
         self.permission_service = permission_service
 
     async def __call__(self, event: Event, ctx: SessionContext) -> LayerResult:
+        if event.type == EventType.TOOL_PRE_EXECUTE and not event.payload.get("operation"):
+            # 命令类工具（无 operation）不进入文件裁决，交由 L4 危险检测（缺陷 3a）。
+            ctx.extra["permission_decision"] = None
+            return LayerResult(Verdict.OK)
+
         if event.type not in self.FILE_TYPES:
+            # 非文件事件显式清空裁决槽位，避免残留污染后续事件（审计隔离）。
+            ctx.extra["permission_decision"] = None
             return LayerResult(Verdict.OK)
 
         path = str(event.payload.get("path") or "")

@@ -30,3 +30,5 @@
         maxBuffer: 500
         # 是否上报 A 档事件（关掉只剩连接与心跳，便于排障对照）
         reportEvents: true
+        # 会话要绑定的任务标识；为空则不绑定（agent/created 时不会发起 REST bind）
+        taskId: ""

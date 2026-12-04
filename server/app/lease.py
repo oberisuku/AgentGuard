@@ -13,6 +13,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from .pathutil import normalize_path
+
 
 @dataclass
 class Lease:
@@ -40,13 +42,14 @@ class LeaseStore:
         """申请租约。返回 (是否授予, 到期时间)。拒绝时返回 (False, 0.0)。"""
         if mode not in ("read", "write"):
             return False, 0.0
+        key = normalize_path(path)
         self._expire()
         ttl = (ttl_ms / 1000.0) if ttl_ms else self.default_ttl_s
         now = time.time()
-        holders = self._leases.get(path)
+        holders = self._leases.get(key)
 
         if not holders:
-            self._leases[path] = {owner: Lease(path, owner, mode, now + ttl)}
+            self._leases[key] = {owner: Lease(key, owner, mode, now + ttl)}
             return True, now + ttl
 
         if owner in holders:  # 续约/升级：不新增记录，但读→写升级需互斥检查
@@ -63,15 +66,16 @@ class LeaseStore:
             return False, 0.0
         if any(l.mode == "write" for l in holders.values()):
             return False, 0.0
-        holders[owner] = Lease(path, owner, mode, now + ttl)
+        holders[owner] = Lease(key, owner, mode, now + ttl)
         return True, now + ttl
 
     def release(self, path: str, owner: str) -> bool:
-        holders = self._leases.get(path)
+        key = normalize_path(path)
+        holders = self._leases.get(key)
         if holders and owner in holders:
             del holders[owner]
             if not holders:
-                del self._leases[path]
+                del self._leases[key]
             return True
         return False
 

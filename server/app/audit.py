@@ -79,7 +79,10 @@ CREATE TABLE IF NOT EXISTS task_authorizations (
     operation TEXT,
     source TEXT NOT NULL CHECK(source IN ('user','agent_suggestion')),
     reason TEXT,
-    granted_at REAL
+    granted_at REAL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    confirmed_by TEXT,
+    confirmed_at REAL
 );
 CREATE TABLE IF NOT EXISTS session_bindings (
     session_id TEXT PRIMARY KEY,
@@ -123,6 +126,27 @@ class AuditStore:
                 await db.execute("ALTER TABLE audit_log ADD COLUMN permission_basis TEXT")
             if "authorization_source" not in audit_cols:
                 await db.execute("ALTER TABLE audit_log ADD COLUMN authorization_source TEXT")
+            # 兼容迁移：旧库 task_authorizations 早于 task_permission 阶段创建时缺
+            # session_id/operation，且缺确认三列；这里幂等补齐，保证存量行安全默认。
+            authz_cols = await _column_names(db, "task_authorizations")
+            if "session_id" not in authz_cols:
+                await db.execute("ALTER TABLE task_authorizations ADD COLUMN session_id TEXT")
+            if "operation" not in authz_cols:
+                await db.execute("ALTER TABLE task_authorizations ADD COLUMN operation TEXT")
+            if "confirmed" not in authz_cols:
+                await db.execute(
+                    "ALTER TABLE task_authorizations ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")
+            if "confirmed_by" not in authz_cols:
+                await db.execute("ALTER TABLE task_authorizations ADD COLUMN confirmed_by TEXT")
+            if "confirmed_at" not in authz_cols:
+                await db.execute("ALTER TABLE task_authorizations ADD COLUMN confirmed_at REAL")
+            # 兼容迁移：旧库 tasks / session_bindings 早于本轮创建时缺时间戳列，幂等补齐。
+            task_cols = await _column_names(db, "tasks")
+            if "created_at" not in task_cols:
+                await db.execute("ALTER TABLE tasks ADD COLUMN created_at REAL")
+            binding_cols = await _column_names(db, "session_bindings")
+            if "bound_at" not in binding_cols:
+                await db.execute("ALTER TABLE session_bindings ADD COLUMN bound_at REAL")
             await db.commit()
 
     async def insert_event(self, ev) -> int:
@@ -270,11 +294,12 @@ class AuditStore:
     async def insert_authorization(self, task_id: str, path: str, session_id: str | None,
                                    operation: str | None, source: str,
                                    reason: str | None) -> int:
+        confirmed = 1 if source == "user" else 0
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "INSERT INTO task_authorizations(task_id,path,session_id,operation,"
-                "source,reason,granted_at) VALUES(?,?,?,?,?,?,?)",
-                (task_id, path, session_id, operation, source, reason, time.time()),
+                "source,reason,granted_at,confirmed) VALUES(?,?,?,?,?,?,?,?)",
+                (task_id, path, session_id, operation, source, reason, time.time(), confirmed),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
@@ -287,6 +312,34 @@ class AuditStore:
             )
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
+
+    async def get_authorization(self, auth_id: int) -> dict | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM task_authorizations WHERE id=?", (auth_id,)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def confirm_authorization(self, auth_id: int, confirmed_by: str) -> bool:
+        """确认授权：confirmed_by 为空时拒绝落库并返回 False（spec 5.2.3-2）。"""
+        if not confirmed_by:
+            return False
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=? "
+                "WHERE id=?",
+                (confirmed_by, time.time(), auth_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def reject_authorization(self, auth_id: int) -> None:
+        """拒绝授权：作废该记录（删除方案，design 允许）。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM task_authorizations WHERE id=?", (auth_id,))
+            await db.commit()
 
     async def bind_session(self, session_id: str, task_id: str) -> None:
         async with aiosqlite.connect(self.db_path) as db:

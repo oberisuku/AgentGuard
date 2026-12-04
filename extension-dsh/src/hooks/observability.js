@@ -21,7 +21,7 @@
 import { EVENT_TYPE, digest } from '../protocol.js';
 
 /** 可能写文件的工具名特征（DSH 的写工具名不保证固定，用特征匹配 + path 参数双重判断）。 */
-const WRITE_TOOL_RE = /(write|edit|create|patch|replace|append|mkdir|remove|delete|move|rename)/i;
+export const WRITE_TOOL_RE = /(write|edit|create|patch|replace|append|mkdir|remove|delete|move|rename)/i;
 
 /** 参数里可能承载目标路径的键名（按优先级）。 */
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'target', 'file', 'filename'];

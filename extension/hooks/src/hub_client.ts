@@ -120,18 +120,18 @@ export class HubClient {
    */
   async permit(req: {
     tool: string; path?: string; argsDigest?: string; sessionId?: string; timeoutMs?: number;
-    destructive?: boolean; riskTokens?: string[];
+    destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
   }): Promise<{ decision: PermitDecision; reason: string }> {
     const request_id = this.nextId('permit');
     const p = new Promise<Record<string, unknown>>((resolve) => this.pending.set(request_id, resolve));
-    // 超时兜底：Hub 不可达/无响应时不无限挂起（demo fail-open 放行，防卡死）。
+    // 超时兜底：Hub 不可达/无响应时默认阻断（fail-closed），避免静默放行。
     const timeoutMs = req.timeoutMs ?? 0;
     if (timeoutMs > 0) {
       setTimeout(() => {
         const resolver = this.pending.get(request_id);
         if (resolver) {
           this.pending.delete(request_id);
-          resolver({ decision: 'allow', reason: 'permit timeout（fail-open）' });
+          resolver({ decision: 'deny', reason: 'permit timeout（fail-closed）' });
         }
       }, timeoutMs);
     }
@@ -141,6 +141,7 @@ export class HubClient {
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
       destructive: req.destructive, risk_tokens: req.riskTokens,
       timeout_ms: req.timeoutMs ?? 0,
+      ...(req.operation ? { operation: req.operation } : {}),
     });
     const resp = await p;
     return { decision: resp.decision as PermitDecision, reason: (resp.reason as string) ?? '' };

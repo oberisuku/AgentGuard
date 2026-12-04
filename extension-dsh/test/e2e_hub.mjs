@@ -145,6 +145,8 @@ async function main() {
     // 联调时把心跳调快，验证它不会打断连接
     heartbeatMs: 2000,
     reportEvents: true,
+    // 会话要绑定的任务标识；为空则不绑定（实机验证绑定需先 POST /tasks 创建该任务）
+    taskId: process.env.AGENTGUARD_TASK ?? '',
   });
 
   console.log(`  会话前缀 = ${baseSessionId}`);
@@ -162,7 +164,7 @@ async function main() {
   for (let i = 0; i < 50 && !hub.connected && !handshakeFailed; i += 1) await sleep(100);
   offClose();
   check('已连接并完成握手', () => assert.equal(hub.connected, true));
-  check('拿到 Hub 兜底策略', () => assert.equal(hub.policy, 'fail-open'));
+  check('拿到 Hub 兜底策略（fail-closed）', () => assert.equal(hub.policy, 'fail-closed'));
   if (handshakeFailed) process.exit(1);
   if (!hub.connected) throw new Error('Hub 未连接：请先启动服务端（uvicorn app.main:app --port 8080）');
 
@@ -187,8 +189,8 @@ async function main() {
   fake.emit('agent/status', { agent, status: 'idle' });
 
   console.log('\n[4/5] 校验 B 档传输通道（许可请求/响应配对）');
-  const safe = await hub.requestPermit({ sessionId, tool: 'read_file', args: { path: 'README.md' } });
-  check('安全工具许可 = allow', () => assert.equal(safe.decision, 'allow'));
+  const safe = await hub.requestPermit({ sessionId, tool: 'read_file', operation: 'read', args: { path: 'README.md' } });
+  check('安全工具许可 = allow（operation=read 透传）', () => assert.equal(safe.decision, 'allow'));
   const danger = await hub.requestPermit({ sessionId, tool: 'rm', args: { path: 'README.md' } });
   check('黑名单工具许可 = deny（Hub 规则引擎 L4）', () => assert.equal(danger.decision, 'deny'));
   check('deny 带原因', () => assert.ok(String(danger.reason).length > 0));
@@ -225,6 +227,22 @@ async function main() {
 
   fake.disposeAll();
   await sleep(300);
+
+  console.log('\n[5.5/5] fail-closed 兜底（断线后 requestPermit 拒绝）');
+  let offlineCode = null;
+  try {
+    await hub.requestPermit({ sessionId, tool: 'read', operation: 'read', timeoutMs: 1000 });
+  } catch (err) {
+    offlineCode = err?.code;
+  }
+  check('断线后 requestPermit 按 fail-closed 拒绝（HUB_OFFLINE）', () => assert.equal(offlineCode, 'HUB_OFFLINE'));
+
+  // 说明：会话绑定（agent/created → POST /sessions/{id}/bind）与 ask 闭环
+  // （createAuthorization → 用户确认 → confirm → 重放）依赖服务端预置任务/权限，
+  // 且默认 escalate 走 stdin（非 TTY 拒绝），本脚本无法自动化断言；实机补跑时：
+  //   1) 先 POST /tasks 创建任务并 POST /tasks/{tid}/permissions 设 read-only；
+  //   2) 设 AGENTGUARD_TASK=<tid> 启动本脚本；
+  //   3) 触发 write 工具即可观察 bind + ask 闭环。
 
   console.log('\n================ 结果 ================');
 

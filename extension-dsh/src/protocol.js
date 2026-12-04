@@ -70,6 +70,12 @@ export const POLICY = Object.freeze({
   FAIL_CLOSED: 'fail-closed',
 });
 
+/**
+ * 文件读类工具名特征（用于 operation='read' 判定，与 observability.js 的 WRITE_TOOL_RE 互补）。
+ * 具体词表待 DSH 实测确认。
+ */
+export const READ_TOOL_RE = /(read|get_file|open|cat|view|fetch|preview)/i;
+
 // ---------------------------------------------------------------------------
 // 工具函数
 // ---------------------------------------------------------------------------

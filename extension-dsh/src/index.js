@@ -20,6 +20,8 @@
 
 import { HubClient } from './hub_client.js';
 import { installObservability } from './hooks/observability.js';
+import { installIntercept } from './hooks/intercept.js';
+import { RestClient, restBaseUrlFromWs } from './rest_client.js';
 
 /** 插件在 hello 里声明的版本，同时用于日志排查。 */
 const PLUGIN_VERSION = '0.1.0';
@@ -35,7 +37,7 @@ export const inject = ['tools'];
  * @param {Record<string, unknown> | undefined} raw
  * @returns {{hubUrl: string, token: string, agentName: string, heartbeatMs: number,
  *            reconnectMinMs: number, reconnectMaxMs: number, maxBuffer: number,
- *            reportEvents: boolean}}
+ *            reportEvents: boolean, taskId: string}}
  */
 export function normalizeConfig(raw) {
   const cfg = raw ?? {};
@@ -57,6 +59,7 @@ export function normalizeConfig(raw) {
     reconnectMaxMs: num(cfg.reconnectMaxMs, 30_000),
     maxBuffer: num(cfg.maxBuffer, 500),
     reportEvents: cfg.reportEvents !== false,
+    taskId: String(cfg.taskId ?? ''),
   };
 }
 
@@ -112,9 +115,54 @@ export function apply(ctx, config) {
       reportEvents: cfg.reportEvents,
       logger: log,
     });
+    const rest = new RestClient({
+      baseUrl: process.env.AGENTGUARD_HTTP || restBaseUrlFromWs(cfg.hubUrl),
+      token: cfg.token,
+    });
+    // 会话 -> 绑定 Promise 缓存（resolve 为 taskId，失败/未绑定 resolve 为 ''）
+    const sessionBind = new Map();
+    const sessionIdOf = observability.sessionIdOf;
+
+    // 等待会话绑定完成；未配置任务或尚未发起绑定时返回 ''（按未绑定处理）
+    const ensureBound = async (sessionId) => {
+      if (!cfg.taskId) return '';
+      const pending = sessionBind.get(sessionId);
+      if (pending === undefined) return '';
+      return await pending;
+    };
+
+    // 会话建立时发起任务绑定（Promise 缓存；同一 session 只缓存一个 Promise，幂等）
+    const disposeBind = cfg.taskId
+      ? ctx.on('agent/created', ({ agent }) => {
+          const sessionId = sessionIdOf(agent);
+          if (sessionBind.has(sessionId)) return;
+          sessionBind.set(sessionId, rest.bindSession(sessionId, cfg.taskId)
+            .then((res) => {
+              if (res.ok) {
+                log('info', `[agentguard] 会话绑定成功 ${sessionId} -> ${cfg.taskId}`);
+                return cfg.taskId;
+              }
+              log('warn', `[agentguard] 会话绑定失败 ${sessionId}（保持未绑定）`);
+              return '';
+            })
+            .catch((err) => {
+              log('error', `[agentguard] 会话绑定异常 ${sessionId}：${err}`);
+              return '';
+            }));
+        })
+      : () => {};
+
+    const intercept = installIntercept(ctx, hub, rest, {
+      logger: log,
+      sessionIdOf,
+      ensureBoundOf: ensureBound,
+    });
+
     log('info', `[agentguard] 插件已启动：hub=${cfg.hubUrl} session=${baseSessionId}`);
     return () => {
       log('info', '[agentguard] 插件卸载中');
+      intercept.dispose();
+      if (typeof disposeBind === 'function') disposeBind();
       observability.dispose();
       hub.stop();
     };

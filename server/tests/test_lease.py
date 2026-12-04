@@ -159,3 +159,22 @@ def test_upgrade_rejected_keeps_other_reader():
     # B 仍可正常释放
     assert store.release("P", "B") is True
     assert len(holders(store, "P")) == 1
+
+def test_equivalent_paths_share_lease_key():
+    store = LeaseStore()
+    assert store.acquire("/a/./b/../c", "A", "write")[0] is True
+    # 等价路径同一键：不同 owner 申请 write 被拒
+    assert store.acquire("/a/c", "B", "write")[0] is False
+    # 状态中仅出现一个归一化键
+    status = store.status()
+    assert "/a/c" in status
+    assert "/a/./b/../c" not in status
+    # 释放等价路径也能命中同一键
+    assert store.release("/a/./b/../c", "A") is True
+    assert store.status() == {}
+
+
+def test_equivalent_paths_read_write_conflict():
+    store = LeaseStore()
+    assert store.acquire("a/../a/b", "A", "read")[0] is True
+    assert store.acquire("a/b", "B", "write")[0] is False

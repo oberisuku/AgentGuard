@@ -121,6 +121,9 @@ class Authorization(BaseModel):
     operation: str = Field(default="write", description="被授权的操作类型 read/write")
     source: Literal["user", "agent_suggestion"]
     reason: str = Field(default="")
+    confirmed: int = Field(default=0, description="是否已人工确认：user=1，agent_suggestion 待确认=0")
+    confirmed_by: str | None = None
+    confirmed_at: float | None = None
 
 
 class SessionBinding(BaseModel):

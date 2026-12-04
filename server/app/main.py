@@ -57,6 +57,11 @@ class AuthorizeBody(BaseModel):
     source: Literal["user", "agent_suggestion"]
     reason: str = ""
 
+
+class ConfirmBody(BaseModel):
+    action: Literal["confirm", "reject"]
+    confirmed_by: str = ""
+
 # ---- 全局单例 ----
 store = AuditStore(settings.db_path)
 permission_service = PermissionService(store)
@@ -110,6 +115,9 @@ async def process_event(ev: Event) -> dict:
     await ensure_ctx(ev.session_id)
     event_id = await store.insert_event(ev)
     ctx = _get_ctx(ev.session_id)
+    # 缺陷 5：每次事件裁决前重置权限裁决槽位，避免「被 L4 阻断的文件事件（L5 短路未运行）
+    # 」串用上一文件事件残留的授权依据。
+    ctx.extra["permission_decision"] = None
 
     verdict, reasons = await engine.evaluate(ev, ctx)
     reason_text = "; ".join(reasons)
@@ -123,15 +131,21 @@ async def process_event(ev: Event) -> dict:
 
     current_root = ctx.merkle_tree.root_hash() if ctx.merkle_tree else None
 
-    # 文件类事件携带任务权限溯源字段（创新点一）
-    perm = ctx.extra.get("permission_decision")
+    # 仅文件类事件读取任务权限溯源字段（双保险：非文件事件强制为空，避免跨事件残留）
+    if ev.type in L5TaskPermission.FILE_TYPES:
+        perm = ctx.extra.get("permission_decision")
+        task_id = perm.task_id if perm else None
+        permission_basis = perm.basis if perm else None
+        authorization_source = perm.authorization_source if perm else None
+    else:
+        task_id = permission_basis = authorization_source = None
     await store.insert_audit(AuditRecord(
         session_id=ev.session_id, agent=ev.agent, type=ev.type,
         timestamp=ev.timestamp, verdict=verdict, reason=reason_text,
         payload=ev.payload, merkle_root=current_root,
-        task_id=perm.task_id if perm else None,
-        permission_basis=perm.basis if perm else None,
-        authorization_source=perm.authorization_source if perm else None,
+        task_id=task_id,
+        permission_basis=permission_basis,
+        authorization_source=authorization_source,
     ))
 
     # 仅在放行消息追加后存快照（demo 简化；生产应降频）
@@ -275,9 +289,27 @@ async def authorize(task_id: str, req: AuthorizeBody,
     _check_auth(x_agentguard_token)
     if not await store.get_task(task_id):
         raise HTTPException(status_code=404, detail="task not found")
-    await store.insert_authorization(
+    auth_id = await store.insert_authorization(
         task_id, req.path, req.session_id, req.operation, req.source, req.reason)
-    return {"ok": True, "task_id": task_id, "path": req.path, "source": req.source}
+    return {"ok": True, "task_id": task_id, "path": req.path, "source": req.source,
+            "auth_id": auth_id}
+
+
+@app.post("/tasks/{task_id}/authorizations/{auth_id}/confirm")
+async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
+                                x_agentguard_token: str | None = Header(None)):
+    """人工确认/拒绝授权。确认缺 confirmed_by -> 422；不存在/跨任务 -> 404；鉴权 -> 401。"""
+    _check_auth(x_agentguard_token)
+    auth = await store.get_authorization(auth_id)
+    if auth is None or auth["task_id"] != task_id:
+        raise HTTPException(status_code=404, detail="authorization not found")
+    if req.action == "confirm":
+        if not req.confirmed_by:
+            raise HTTPException(status_code=422, detail="confirmed_by is required")
+        await store.confirm_authorization(auth_id, req.confirmed_by)
+    else:
+        await store.reject_authorization(auth_id)
+    return {"ok": True, "auth_id": auth_id, "action": req.action}
 
 
 @app.get("/health")
