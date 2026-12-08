@@ -15,7 +15,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class EventType(str, Enum):
@@ -83,6 +83,21 @@ class Event(BaseModel):
     # 事件载荷。不同 type 装不同内容，用 dict 保持开放。
     # MESSAGE_ADDED 可带 "expected_prev_root" 做链式完整性校验（见 l2_hash.py）。
     payload: dict[str, Any] = Field(default_factory=dict)
+    # F-002/M1a：客户端操作系统与工作区根（可选；旧客户端不传时按 legacy 处理）。
+    # 放在顶层便于 events 表落列，不等同于 payload 里的任意字段。
+    client_os: str | None = None
+    workspace_root: str | None = None
+    _permit_request: bool = PrivateAttr(default=False)
+
+
+class Operation(str, Enum):
+    """文件操作类型（F-016）。
+
+    只允许 read / write；未知值必须拒绝，不得默认 write。
+    命令工具不进入文件裁决，operation 对它们无意义。
+    """
+    READ = "read"
+    WRITE = "write"
 
 
 class Verdict(str, Enum):
@@ -104,6 +119,10 @@ class Task(BaseModel):
     task_id: str = Field(min_length=1, description="任务唯一 ID")
     goal: str = Field(min_length=1, description="用户目标")
     work_dir: str = Field(min_length=1, description="工作目录")
+    # 路径身份来源（M1a）：任务创建时登记客户端 OS，后续纯相对路径才有
+    # 确定的身份前缀；不传时该任务的文件操作在严格模式下会被拒绝。
+    client_os: str | None = None
+    workspace_root: str | None = None
 
 
 class TaskPermission(BaseModel):
@@ -130,6 +149,11 @@ class SessionBinding(BaseModel):
     """会话到任务的绑定。"""
     session_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
+    # M1a：绑定可覆盖任务的 client_os / 工作区根（优先级高于任务）。
+    principal: str | None = None
+    client_os: str | None = None
+    workspace_root: str | None = None
+    host: str | None = None
 
 
 class AuditRecord(BaseModel):
@@ -147,6 +171,35 @@ class AuditRecord(BaseModel):
     task_id: str | None = Field(default=None)
     permission_basis: str | None = Field(default=None, description="命中的权限规则或授权依据")
     authorization_source: str | None = Field(default=None, description="若为授权放行，记录来源")
+    # F-004/M5：审计记录与完整性头的版本对应关系，便于 verify 追溯。
+    error_code: str | None = None
+    head_stage: int | None = None
+    head_version: int | None = None
+    message_seq: int | None = None
+    recorded_root_source: str | None = None
+    principal: str | None = None
+    request_id: str | None = None
+    redacted: int = 0
+
+
+class SessionHead(BaseModel):
+    """会话完整性头（F-004 / M5）。
+
+    `head_stage` 表示这条头是旧数据推断（0）还是正式建立（1）；
+    `head_version` 每成功追加一条 admitted 消息就 +1，reconcile 不重置；
+    `algo_version` 才是哈希/树算法版本，三者语义分开，避免一个字段两种含义。
+    """
+    session_id: str
+    head_stage: int = 0
+    head_version: int = 0
+    message_seq: int = 0
+    root_hash: str = ""
+    algo_version: str = "sha256-dup-odd-v1"
+    state: str = "unknown"
+    trusted_root_hash: str | None = None
+    reconciled_at: float | None = None
+    root_version: int | None = None
+    updated_at: float = 0.0
 
 
 class RollbackRequest(BaseModel):

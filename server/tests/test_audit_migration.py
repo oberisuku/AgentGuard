@@ -128,7 +128,8 @@ async def _confirm_reject(tmp_path):
     store = AuditStore(str(tmp_path / "db.sqlite"))
     await store.init()
 
-    uid = await store.insert_authorization("t-1", "/repo/a.py", "s-1", "write", "user", "人工")
+    uid = await store.insert_authorization("t-1", "/repo/a.py", "s-1", "write", "user", "人工",
+                                           legacy_auto_confirm=True)
     sid = await store.insert_authorization("t-1", "/repo/b.py", "s-1", "write",
                                            "agent_suggestion", "建议")
 

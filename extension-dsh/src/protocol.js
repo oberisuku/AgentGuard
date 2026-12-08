@@ -34,6 +34,8 @@ export const DOWN = Object.freeze({
   HELLO_ACK: 'hello_ack',
   PERMIT_RESPONSE: 'permit_response',
   LEASE_RESULT: 'lease_result',
+  LEASE_RELEASE_ACK: 'lease_release_ack',
+  EVENT_ACK: 'event_ack',
   INSTRUCTION: 'instruction',
 });
 
@@ -75,6 +77,47 @@ export const POLICY = Object.freeze({
  * 具体词表待 DSH 实测确认。
  */
 export const READ_TOOL_RE = /(read|get_file|open|cat|view|fetch|preview)/i;
+
+/**
+ * 命令类工具名单（默认值）。D-6 裁决 A2：**只按工具名**判定，名单可配置。
+ * DSH 实测工具名是 `pwsh`（Windows）/ `bash`（Unix）；其余为常见别名兜底。
+ */
+export const DEFAULT_COMMAND_TOOLS = Object.freeze([
+  'pwsh', 'bash', 'shell', 'exec', 'run', 'command', 'terminal',
+]);
+
+/**
+ * 工具名是否在命令名单内（大小写不敏感、**只比工具名**）。
+ * @param {string} toolName
+ * @param {readonly string[]} [list] 自定义名单，缺省用 {@link DEFAULT_COMMAND_TOOLS}
+ * @returns {boolean}
+ */
+export function isCommandTool(toolName, list = DEFAULT_COMMAND_TOOLS) {
+  const name = String(toolName ?? '').trim().toLowerCase();
+  if (!name) return false;
+  return list.some((entry) => String(entry ?? '').trim().toLowerCase() === name);
+}
+
+/**
+ * 由真实宿主平台得出 `client_os`（§5.1 要求如实，不得写死 posix）。
+ * @param {string} [platform] 默认取 `process.platform`
+ * @returns {'windows'|'posix'}
+ */
+export function detectClientOs(platform = process.platform) {
+  return platform === 'win32' ? 'windows' : 'posix';
+}
+
+/**
+ * 规范化 `client_os` 取值：只接受 `windows`/`posix`，其它值按宿主真实平台兜底。
+ * @param {unknown} raw
+ * @param {string} [platform]
+ * @returns {'windows'|'posix'}
+ */
+export function normalizeClientOs(raw, platform = process.platform) {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (v === 'windows' || v === 'posix') return v;
+  return detectClientOs(platform);
+}
 
 // ---------------------------------------------------------------------------
 // 工具函数

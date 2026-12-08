@@ -27,6 +27,8 @@ docs/handoff/
 
 # 本地 CodeArts 运行配置（各人本地生成，不上传）
 .codeartsdoer/
+.agentguard.json
 
 # 测试残留探针
 agentguard_*_probe.txt
+.tmp_probe_*.txt

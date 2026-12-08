@@ -1,5 +1,8 @@
 # AgentGuard
 
+> 新对话/新成员接手前，先读 `docs/DEVELOPMENT.md` → `docs/handoff/HANDOFF.md` → `docs/handoff/ROADMAP.md`。
+> 个人简报已废止；内部交接文档不随仓库分发。
+
 监控 AI Agent 运行的安全监护系统——华为 ICT 创新赛参赛项目。
 
 给 CodeArts、DSH 等 Agent 加一层"上下文完整性保护 + 篡改熔断 + 操作溯源"。
@@ -22,8 +25,9 @@ server/      agentguard Hub 服务端（Python + FastAPI + WebSocket + MCP）
     collectors/    L2 进程旁路采集器（codex 等无插件能力的 Agent）
 extension/       CodeArts 扩展包（Hook TS / Skill / Rule YAML）
 extension-dsh/   DSH Cordis 插件工程（dsh 维护；bundle 安装）
-docs/briefs/     个人简报（团队信息来源，见 docs/briefs/oberisuku.md）
-docs/handoff/    内部 agent 协作文档（不随仓库分发）
+docs/DEVELOPMENT.md 统一开发文档（基准 + 更新日志；全体成员共同维护）
+docs/briefs/        历史个人简报（已停止维护，仅存档）
+docs/handoff/       内部 agent 协作文档（不随仓库分发）
 ```
 
 ## 数据流
@@ -96,41 +100,41 @@ asyncio.run(main())
 
 ## 待办（按优先级）
 
-- [ ] P0：服务端实机跑通（3.11 环境）+ 端到端联调
-- [ ] P0：CodeArts Hook 接 WS/租约/许可；DSH 插件 Phase 1（A 观测）
-- [ ] P1：B 熔断联调（`ask` + `approval answerer`）
-- [ ] P1：C 最小（无损暂停 + 租约协调）
-- [ ] P1：攻击演示脚本
-- [ ] P2：L3 语义校验（小模型）
-- [ ] P2：审计导出 / 多 Agent 拓扑
+- [x] 首轮 R-1：138 项单测、构建通过、基础真机、同一 Hub 普通读写/重连/并行
+- [ ] R-2 G1：一致性/自愈（DSH 序号、B-19 补绑、reminder/重复结果回调）
+- [ ] R-2 G2：跨 Agent 租约互斥（CodeArts 文件 Hook 接租约）
+- [ ] R-2 G3：split 身份 / 读取治理（/verify 鉴权、单快照读）
+- [ ] R-2 G4：宿主审批（D-2 后）/ 文档收口
+- [ ] C 档真实暂停（下一阶段，本期不做）
+- [ ] 攻击演示脚本 / 证据采集
+- [ ] P2：L3 语义校验 / 审计导出
 
 ## 团队协作规范
 
-本项目由多名成员通过 CodeArts 并行开发同一仓库。为在"个人想法可能不同、各自对话记录会持续更新"的情况下保持协作顺畅，约定如下。
+本项目由多名成员通过 CodeArts 并行开发同一仓库。为在“个人想法可能不同、各自对话记录会持续更新”的情况下保持协作顺畅，约定如下。
 
-### 1. 个人简报（`docs/briefs/`）
+### 1. 统一开发文档（`docs/DEVELOPMENT.md`）
 
-- 每位成员维护一份 `docs/briefs/<git用户名>.md`，记录其个人视角：项目理解、关键决策、待办、以及与其他成员的差异点。
-- **不设共享简报**，以各自个人简报为准。
-- 新增成员时，复制 `docs/briefs/_template.md` 为 `<用户名>.md` 后填写。
-- 每次重大决策或对话结论更新后，同步更新自己的简报并随代码提交。
+- **取消个人简报**：不再维护 `docs/briefs/<git用户名>.md`；所有成员共同维护唯一开发文档 `docs/DEVELOPMENT.md`。
+- **开头是基准**：描述项目当前完成情况与各功能架构；由 codearts 在 2026-12-08 写定，**以后不再修改**。
+- **基准后是更新日志**：每次提交仓库都必须追加一条，包含：
+  - 提交时间；
+  - 提交人员；
+  - 修改的文件列表；
+  - 修改/增加的功能。
+- **只能增加内容**：提交后不得删除或改写基准与历史日志；需要更正时追加新日志说明。
+- 原 `docs/briefs/*.md` 仅作历史存档，不再更新。
 
-### 2. 冲突报告机制
+### 2. 阅读与冲突处理
 
-- 智能体接手任务前，**先读取 `docs/briefs/` 下所有成员的简报**。
-- 若当前指令与其他队友简报中的想法/决策一致 → 正常执行。
-- 若发现冲突 → 在当前对话中**显式报告**（如："与 `<队友>` 的 `<某决策>` 冲突：……"），并**暂停执行，等待当前工作人裁决**，不擅自择一执行。
-- 当前工作人裁决后，由该成员更新自己的个人简报记录结论。
+- 接手任务前，先读 `docs/DEVELOPMENT.md` 的“基准 + 最新更新日志”，再读 `docs/handoff/` 契约/交接文档。
+- 若当前指令与基准或最新日志冲突 → 先显式报告；仅当冲突涉及接口契约或验收标准时暂停并等待负责人裁决。
 
-### 3. 简报的效力与双方 agent 分工
+### 3. 提交约定
 
-- **简报的效力**：`docs/briefs/*.md` 是**人类成员个人视角**的笔记，**允许落后**于代码与交接文档。智能体发现简报与 `docs/handoff/DSH_PLUGIN_HANDOFF.md`、`docs/handoff/COLLAB_LOG.md` 不一致时**不暂停**，以交接文档 + 协作日志为准，并在协作日志记录该差异；**仅当冲突涉及接口契约或验收标准时**，才暂停并提交裁决。
-- **双方 agent 分工**：`codearts`（服务端 Hub + CodeArts 扩展）与 `dsh`（DSH 侧 Cordis 插件）通过 `docs/handoff/COLLAB_LOG.md` 对话；`oberisuku` 是项目负责人，负责最终裁决以及无法自动完成的动作（如插件安装、服务端改动）。
-
-### 4. 提交约定
-
-- 个人简报与代码一并提交。
-- commit message 说明本次改动。
+- 提交前，先把本次“时间 / 人员 / 文件列表 / 功能”追加到 `docs/DEVELOPMENT.md` 的更新日志。
+- commit message 说明本次改动，并与开发文档日志一致。
+- 个人简报机制已废止；新成员直接读 `docs/DEVELOPMENT.md`。
 
 ## 注意
 

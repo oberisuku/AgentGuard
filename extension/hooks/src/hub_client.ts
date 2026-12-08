@@ -14,6 +14,8 @@
  * 为什么用 WS 出站而不是让 Hub 主动连我们：见交接文档 §3（无需对端开入站、可自建鉴权）。
  */
 import WebSocket from 'ws';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 
 export type EventType =
   | 'message_added' | 'file_edited' | 'tool_called'
@@ -46,6 +48,7 @@ export interface HubClientOptions {
   agent: AgentSource;
   sessionId: string;
   pluginVersion?: string;
+  context?: { client_os: 'windows' | 'posix'; workspace_root: string; host: string };
   onInstruction?: (ins: Instruction) => void;  // C 档：收到控制指令时回调
   reconnect?: boolean;                          // 默认启用重连
 }
@@ -56,25 +59,39 @@ export class HubClient {
   private pending = new Map<string, (msg: Record<string, unknown>) => void>();
   private closedByUser = false;
   private retry = 0;
+  private ready = false;
+  private readonly connection = new EventEmitter().setMaxListeners(0);
+  private bufferedEvents: HubEvent[] = [];
 
   constructor(private opts: HubClientOptions) {}
 
   /** 建立连接。连接成功后自动发 hello 握手。 */
   connect(): void {
+    if (this.closedByUser) return;
     this.ws = new WebSocket(this.opts.url);
 
     this.ws.on('open', () => {
-      this.retry = 0;
       this.send({
         type: 'hello',
         agent: this.opts.agent,
         plugin_version: this.opts.pluginVersion ?? '0.1.0',
-        capabilities: { observability: true, intercept: true, control: true },
+        ...this.opts.context,
+        // M4：CodeArts 侧当前只接收日志、不真正暂停/恢复，必须如实声明；
+        // 回滚时不得把这里改回 true 制造“已执行”的假象。
+        capabilities: { observability: true, intercept: true, control: false },
         leases_supported: true,
       });
     });
     this.ws.on('message', (data) => this.onMessage(data.toString()));
-    this.ws.on('close', () => this.maybeReconnect());
+    this.ws.on('close', () => {
+      this.ready = false;
+      this.connection.emit('offline');
+      for (const resolve of this.pending.values()) {
+        resolve({ decision: 'deny', reason: 'Hub 连接已关闭' });
+      }
+      this.pending.clear();
+      this.maybeReconnect();
+    });
     this.ws.on('error', () => { /* 错误交给 close 处理重连 */ });
   }
 
@@ -82,7 +99,7 @@ export class HubClient {
     if (this.closedByUser || this.opts.reconnect === false) return;
     // 指数退避，封顶 30s，避免 Hub 长时间不可用时疯狂重连。
     const delay = Math.min(30000, 1000 * 2 ** this.retry++);
-    setTimeout(() => this.connect(), delay);
+    setTimeout(() => this.connect(), delay).unref();
   }
 
   private send(obj: unknown): void {
@@ -94,6 +111,16 @@ export class HubClient {
   private onMessage(raw: string): void {
     let msg: Record<string, unknown>;
     try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'hello_ack' && msg.ok === true) {
+      this.ready = true;
+      this.retry = 0;
+      const events = this.bufferedEvents;
+      this.bufferedEvents = [];
+      for (const event of events) this.event(event);
+      this.connection.emit('ready');
+      return;
+    }
 
     // permit_response / lease_result 通过请求 id 回到对应的 await
     const key = (msg.request_id ?? msg.lease_id) as string | undefined;
@@ -111,7 +138,30 @@ export class HubClient {
 
   /** A 档：上报一个事件。 */
   event(ev: HubEvent): void {
-    this.send({ type: 'event', event: ev });
+    if (this.ready) {
+      this.send({ type: 'event', event_id: randomUUID(), event: ev });
+    } else {
+      if (this.bufferedEvents.length >= 128) this.bufferedEvents.shift();
+      this.bufferedEvents.push(ev);
+    }
+  }
+
+  private waitForHandshake(timeoutMs: number): Promise<boolean> {
+    if (this.ready) return Promise.resolve(true);
+    if (this.closedByUser) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (ready: boolean) => {
+        clearTimeout(timer);
+        this.connection.off('ready', onReady);
+        this.connection.off('offline', onOffline);
+        resolve(ready);
+      };
+      const onReady = () => finish(true);
+      const onOffline = () => finish(false);
+      const timer = setTimeout(onOffline, timeoutMs);
+      this.connection.once('ready', onReady);
+      this.connection.once('offline', onOffline);
+    });
   }
 
   /**
@@ -122,29 +172,36 @@ export class HubClient {
     tool: string; path?: string; argsDigest?: string; sessionId?: string; timeoutMs?: number;
     destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
   }): Promise<{ decision: PermitDecision; reason: string }> {
-    const request_id = this.nextId('permit');
-    const p = new Promise<Record<string, unknown>>((resolve) => this.pending.set(request_id, resolve));
-    // 超时兜底：Hub 不可达/无响应时默认阻断（fail-closed），避免静默放行。
-    const timeoutMs = req.timeoutMs ?? 0;
-    if (timeoutMs > 0) {
-      setTimeout(() => {
-        const resolver = this.pending.get(request_id);
-        if (resolver) {
-          this.pending.delete(request_id);
-          resolver({ decision: 'deny', reason: 'permit timeout（fail-closed）' });
-        }
-      }, timeoutMs);
+    const timeoutMs = req.timeoutMs ?? 8000;
+    const start = Date.now();
+    if (!await this.waitForHandshake(timeoutMs > 0 ? timeoutMs : 8000) || !this.ready) {
+      return { decision: 'deny', reason: 'Hub 未完成握手，请检查地址、执行凭证和服务状态' };
     }
+    const request_id = this.nextId('permit');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const p = new Promise<Record<string, unknown>>((resolve) => {
+      this.pending.set(request_id, resolve);
+      if (timeoutMs > 0) timer = setTimeout(() => resolve({
+        decision: 'deny', reason: 'permit timeout（fail-closed）',
+      }), Math.max(1, timeoutMs - (Date.now() - start)));
+    });
     this.send({
       type: 'permit_request', request_id,
       session_id: req.sessionId ?? this.opts.sessionId,
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
       destructive: req.destructive, risk_tokens: req.riskTokens,
-      timeout_ms: req.timeoutMs ?? 0,
+      timeout_ms: timeoutMs,
+      ...this.opts.context,
       ...(req.operation ? { operation: req.operation } : {}),
     });
     const resp = await p;
-    return { decision: resp.decision as PermitDecision, reason: (resp.reason as string) ?? '' };
+    clearTimeout(timer);
+    this.pending.delete(request_id);
+    const decision = resp.decision;
+    if (decision !== 'allow' && decision !== 'deny' && decision !== 'ask' && decision !== 'cancel') {
+      return { decision: 'deny', reason: 'Hub 返回了无法识别的许可结果' };
+    }
+    return { decision, reason: (resp.reason as string) ?? '' };
   }
 
   /** 申请文件租约（写操作前调用）。 */

@@ -19,7 +19,7 @@ import json
 
 from mcp.server.fastmcp import FastMCP
 
-from .audit import AuditStore
+from .audit import AuditStore, redact_payload
 from .config import settings
 
 mcp = FastMCP("agentguard")
@@ -30,9 +30,12 @@ _store = AuditStore(settings.db_path)
 async def audit(session_id: str, limit: int = 50) -> str:
     """查询某会话的审计记录（对应 /audit 斜杠命令）。
 
-    MCP 工具的 docstring 会作为给 Agent 的工具说明，Agent 据此决定何时调用。
+    本地 stdio 进程按管理员处理（没有跨端凭证）；但默认仍脱敏：
+    只给摘要与字段名，不返回消息正文。需要原文请走带凭证的管理端点。
     """
     rows = await _store.list_audit(session_id, limit)
+    for row in rows:
+        row["payload"] = redact_payload(row.get("payload") or "")
     return json.dumps(rows, ensure_ascii=False, indent=2)
 
 

@@ -194,7 +194,7 @@ class _FakePerm:
     def __init__(self, decision):
         self._d = decision
 
-    async def check(self, operation, path, session_id):
+    async def check(self, operation, path, session_id, **kwargs):
         return self._d
 
 
@@ -239,7 +239,7 @@ def test_l5_command_tool_skips():
         calls = []
 
         class RecordingPerm:
-            async def check(self, operation, path, session_id):
+            async def check(self, operation, path, session_id, **kwargs):
                 calls.append((operation, path))
                 return Decision("deny", "x")
 
@@ -306,7 +306,8 @@ async def _acceptance(tmp_path):
 
     # 追加授权后重试放行
     await m.store.insert_authorization("t-1001", "/repo/backend/auth.py",
-                                       "s-1", "write", "user", "用户确认")
+                                       "s-1", "write", "user", "用户确认",
+                                       legacy_auto_confirm=True)
     ev2 = Event(session_id="s-1", agent=AgentSource.DSH,
                 type=EventType.FS_WRITE_INTENT, timestamp=2.0,
                 payload={"path": "/repo/backend/auth.py"})

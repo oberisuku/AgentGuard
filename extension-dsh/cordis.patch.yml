@@ -30,5 +30,25 @@
         maxBuffer: 500
         # 是否上报 A 档事件（关掉只剩连接与心跳，便于排障对照）
         reportEvents: true
-        # 会话要绑定的任务标识；为空则不绑定（agent/created 时不会发起 REST bind）
+        # OQ-10 / D-12：是否上报 message_added（**会上报消息正文**，/verify 重放 Merkle 需要它）
+        # 负责人已决：**demo 开启 true**；生产默认保持 false（隐私口径）。
+        # 生效需重启 DSH（link 安装）。
+        reportMessages: true
+        # 会话要绑定的任务标识；为空则不绑定（权威裁决在 Hub：未绑定会被 deny）
         taskId: ""
+        # ---- D-01 路径上下文身份（必须如实；缺省按真实宿主推断）----
+        # client_os：windows | posix。**留空则按 process.platform 推断**，不要写死 posix
+        # clientOs: windows
+        # 工作区根：缺省用宿主 cwd，也可显式指定
+        # workspaceRoot: I:/ict26
+        # 宿主标识：缺省 <hostname>-dsh
+        # host: my-machine-dsh
+        # ---- D-06 命令工具边界（D-6 裁决 A2：工具名级、名单可配置；默认关闭）----
+        guardCommands: false
+        # 名单外的命令工具直接放行；名单内（guardCommands=true 时）请求许可。
+        # 默认值见 src/protocol.js 的 DEFAULT_COMMAND_TOOLS，可按需覆盖：
+        # commandGuardList: [pwsh, bash, shell, exec, run, command, terminal]
+        # ---- 绑定策略：false = 本地不擅自拒绝，交 Hub 裁决（推荐）----
+        requireBinding: false
+        # ---- D-05 许可缺省超时（毫秒）；0 = 无限期（无损暂停）----
+        permitTimeoutMs: 8000

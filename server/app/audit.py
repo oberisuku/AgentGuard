@@ -14,13 +14,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
 
 import aiosqlite
 
+from .config import settings
 from .models import AuditRecord
+from .pathutil import PathContext, canonicalize, normalize_os_family
+from .tx import StoreBusyError
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -30,7 +34,15 @@ CREATE TABLE IF NOT EXISTS events (
     type TEXT NOT NULL,
     timestamp REAL NOT NULL,
     payload TEXT NOT NULL,
-    admitted INTEGER NOT NULL DEFAULT 0
+    admitted INTEGER NOT NULL DEFAULT 0,
+    message_id TEXT,
+    message_seq INTEGER,
+    prev_root TEXT,
+    event_id TEXT,
+    identity_source TEXT,
+    error_code TEXT,
+    client_os TEXT,
+    workspace_root TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,7 +50,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
     root_hash TEXT NOT NULL,
     tree_json TEXT NOT NULL,
     created_at REAL NOT NULL,
-    trusted INTEGER NOT NULL DEFAULT 0
+    trusted INTEGER NOT NULL DEFAULT 0,
+    message_seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,7 +65,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     merkle_root TEXT,
     task_id TEXT,
     permission_basis TEXT,
-    authorization_source TEXT
+    authorization_source TEXT,
+    head_stage INTEGER,
+    head_version INTEGER,
+    root_version INTEGER,
+    message_seq INTEGER,
+    recorded_root_source TEXT,
+    error_code TEXT,
+    principal TEXT,
+    request_id TEXT,
+    redacted INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS baselines (
     session_id TEXT PRIMARY KEY,
@@ -63,7 +85,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
     goal TEXT NOT NULL,
     work_dir TEXT NOT NULL,
-    created_at REAL
+    created_at REAL,
+    client_os TEXT,
+    workspace_root TEXT
 );
 CREATE TABLE IF NOT EXISTS task_permissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,17 +106,76 @@ CREATE TABLE IF NOT EXISTS task_authorizations (
     granted_at REAL,
     confirmed INTEGER NOT NULL DEFAULT 0,
     confirmed_by TEXT,
-    confirmed_at REAL
+    confirmed_at REAL,
+    path_canonical TEXT,
+    canonical_status TEXT,
+    client_os TEXT,
+    workspace_root TEXT,
+    confirmation_provenance TEXT,
+    confirmed_by_principal TEXT
 );
 CREATE TABLE IF NOT EXISTS session_bindings (
     session_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
-    bound_at REAL
+    bound_at REAL,
+    principal TEXT,
+    client_os TEXT,
+    workspace_root TEXT,
+    host TEXT
+);
+CREATE TABLE IF NOT EXISTS session_heads (
+    session_id TEXT PRIMARY KEY,
+    head_stage INTEGER NOT NULL DEFAULT 0 CHECK(head_stage IN (0,1)),
+    head_version INTEGER NOT NULL DEFAULT 0,
+    message_seq INTEGER NOT NULL DEFAULT 0,
+    root_hash TEXT NOT NULL DEFAULT '',
+    algo_version TEXT NOT NULL DEFAULT 'sha256-dup-odd-v1',
+    state TEXT NOT NULL DEFAULT 'unknown' CHECK(state IN ('unknown','ok','tampered','locked')),
+    trusted_root_hash TEXT,
+    reconciled_at REAL,
+    last_event_id INTEGER,
+    root_version INTEGER,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS instructions (
+    instruction_id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    action TEXT NOT NULL,
+    scope TEXT,
+    args TEXT,
+    state TEXT NOT NULL DEFAULT 'accepted'
+        CHECK(state IN ('accepted','sent','executed','failed','timeout')),
+    error_code TEXT,
+    reason TEXT,
+    principal TEXT,
+    created_at REAL NOT NULL,
+    sent_at REAL,
+    finalized_at REAL,
+    late_ack INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    request_digest TEXT,
+    result TEXT,
+    error_code TEXT,
+    at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id);
 CREATE INDEX IF NOT EXISTS idx_task_permissions_task ON task_permissions(task_id);
 CREATE INDEX IF NOT EXISTS idx_task_authorizations_task ON task_authorizations(task_id);
+CREATE INDEX IF NOT EXISTS idx_heads_state ON session_heads(state);
+CREATE INDEX IF NOT EXISTS idx_heads_stage ON session_heads(head_stage);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit(target, at);
+CREATE INDEX IF NOT EXISTS idx_instructions_agent_state ON instructions(agent, state);
+CREATE INDEX IF NOT EXISTS idx_instructions_created ON instructions(created_at);
 """
 
 
@@ -101,6 +184,106 @@ async def _column_names(db: aiosqlite.Connection, table: str) -> set[str]:
     cur = await db.execute(f"PRAGMA table_info({table})")
     rows = await cur.fetchall()
     return {r[1] for r in rows}
+
+
+class MessageIdConflict(Exception):
+    """同一 message_id 但内容摘要不同（F-007），调用方应返回 409。"""
+
+    def __init__(self, message_id: str, existing_event_id: int):
+        super().__init__(f"message_id 冲突：{message_id}")
+        self.message_id = message_id
+        self.existing_event_id = existing_event_id
+
+
+def redact_payload(payload_text: str) -> str:
+    """读取默认脱敏：只返回摘要与字段名，不返回正文（F-006）。
+
+    放在 audit 模块，供 FastAPI 与 MCP（本地 stdio）共用，避免两套口径。
+    """
+    digest = "sha256:" + hashlib.sha256(
+        (payload_text or "").encode("utf-8")).hexdigest()
+    redacted = {
+        "_redacted": True,
+        "digest": digest,
+        "fields": ["message.role", "message.content", "path"],
+    }
+    return json.dumps(redacted, ensure_ascii=False)
+
+
+def _canonical_payload(text: str) -> str:
+    """把 payload 字符串规范化为可比较形式；解析失败退回原串。"""
+    try:
+        return json.dumps(json.loads(text), sort_keys=True, ensure_ascii=False)
+    except Exception:
+        return str(text)
+
+
+def _derive_message_id(ev, event_id: int) -> str:
+    """M7：缺 message_id 时由服务端派生，串里带落库行号，避免同秒碰撞。"""
+    msg = ev.payload.get("message") or {}
+    role = str(msg.get("role") or "")
+    content = str(msg.get("content") or "")
+    timestamp = str(msg.get("timestamp") or ev.timestamp)
+    raw = f"{role}|{content}|{timestamp}|{event_id}"
+    return "m_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+async def _ensure_columns(db: aiosqlite.Connection, table: str,
+                          columns: dict[str, str]) -> None:
+    """幂等补齐表列（旧库增量迁移用）。
+
+    SQLite 的 ``ALTER TABLE ADD COLUMN`` 不支持 ``IF NOT EXISTS``，所以先读
+    ``PRAGMA table_info`` 再逐列补齐；表名与列定义都来自本模块常量，不接受
+    外部输入，f-string 拼 SQL 在这里是安全的。
+    """
+    existing = await _column_names(db, table)
+    for name, ddl in columns.items():
+        if name not in existing:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+async def _backfill_path_canonical(db: aiosqlite.Connection) -> None:
+    """为旧授权记录回填规范路径身份（只做一次，幂等）。
+
+    M1a 口径：没有任务 ``client_os`` 时无法确定身份前缀，**不得默认 posix**，
+    该行标 ``canonical_status='legacy'``，由裁决侧回退旧匹配逻辑；只有任务
+    已登记操作系统、且路径可规范解析时才写 ``ok``。
+    """
+    cur = await db.execute(
+        "SELECT id, task_id, path FROM task_authorizations WHERE path_canonical IS NULL"
+    )
+    rows = await cur.fetchall()
+    if not rows:
+        return
+
+    task_cur = await db.execute("SELECT task_id, work_dir, client_os FROM tasks")
+    tasks = {row[0]: (row[1], row[2]) for row in await task_cur.fetchall()}
+
+    for auth_id, task_id, path in rows:
+        task_info = tasks.get(task_id) if task_id else None
+        os_family = normalize_os_family(task_info[1]) if task_info else None
+        if not task_info or os_family is None:
+            await db.execute(
+                "UPDATE task_authorizations SET canonical_status='legacy' WHERE id=?",
+                (auth_id,),
+            )
+            continue
+
+        resolved = canonicalize(path, PathContext(
+            os_family=os_family, workspace_root=task_info[0],
+        ))
+        if resolved.error_code or resolved.unresolved:
+            await db.execute(
+                "UPDATE task_authorizations SET canonical_status='legacy' WHERE id=?",
+                (auth_id,),
+            )
+            continue
+
+        await db.execute(
+            "UPDATE task_authorizations SET path_canonical=?, canonical_status='ok', "
+            "client_os=?, workspace_root=? WHERE id=?",
+            (resolved.identity, os_family, task_info[0], auth_id),
+        )
 
 
 class AuditStore:
@@ -112,50 +295,232 @@ class AuditStore:
     async def init(self) -> None:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
+            # WAL：读不阻塞写；busy_timeout：并发写等待而不是立刻报 database is locked；
+            # synchronous=NORMAL：WAL 下兼顾安全与写性能。
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute(f"PRAGMA busy_timeout={int(settings.tx_busy_timeout_ms)}")
+            await db.execute("PRAGMA synchronous=NORMAL")
             await db.executescript(_SCHEMA)
+
+            # 旧库增量补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+            # 因此新列必须在这里逐列幂等补齐（不重建表、不删旧列）。
+            await _ensure_columns(db, "events", {
+                "admitted": "INTEGER NOT NULL DEFAULT 0",
+                "message_id": "TEXT",
+                "message_seq": "INTEGER",
+                "prev_root": "TEXT",
+                "event_id": "TEXT",
+                "identity_source": "TEXT",
+                "error_code": "TEXT",
+                "client_os": "TEXT",
+                "workspace_root": "TEXT",
+            })
+            await _ensure_columns(db, "snapshots", {"message_seq": "INTEGER"})
+            await _ensure_columns(db, "audit_log", {
+                "task_id": "TEXT",
+                "permission_basis": "TEXT",
+                "authorization_source": "TEXT",
+                "head_stage": "INTEGER",
+                "head_version": "INTEGER",
+                "root_version": "INTEGER",
+                "message_seq": "INTEGER",
+                "recorded_root_source": "TEXT",
+                "error_code": "TEXT",
+                "principal": "TEXT",
+                "request_id": "TEXT",
+                "redacted": "INTEGER DEFAULT 0",
+            })
+            await _ensure_columns(db, "tasks", {
+                "created_at": "REAL",
+                "client_os": "TEXT",
+                "workspace_root": "TEXT",
+            })
+            await _ensure_columns(db, "task_authorizations", {
+                "session_id": "TEXT",
+                "operation": "TEXT",
+                "confirmed": "INTEGER NOT NULL DEFAULT 0",
+                "confirmed_by": "TEXT",
+                "confirmed_at": "REAL",
+                "path_canonical": "TEXT",
+                "canonical_status": "TEXT",
+                "client_os": "TEXT",
+                "workspace_root": "TEXT",
+                "confirmation_provenance": "TEXT",
+                "confirmed_by_principal": "TEXT",
+                "one_time": "INTEGER NOT NULL DEFAULT 0",
+                "consumed_at": "REAL",
+            })
+            await _ensure_columns(db, "session_bindings", {
+                "bound_at": "REAL",
+                "principal": "TEXT",
+                "client_os": "TEXT",
+                "workspace_root": "TEXT",
+                "host": "TEXT",
+            })
+            # session_heads 是新表；补列用于兼容“早期版本已建表但缺字段”的开发库。
+            await _ensure_columns(db, "session_heads", {
+                "last_event_id": "INTEGER",
+            })
+
+            # 依赖新列的索引必须在补列之后创建：旧库在 executescript 阶段
+            # 还没有这些列，提前建索引会报 "no such column"。
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_session_seq "
+                "ON events(session_id, message_seq)")
+            await db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_message_id "
+                "ON events(session_id, message_id) "
+                "WHERE message_id IS NOT NULL AND type='message_added'")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_session_error "
+                "ON audit_log(session_id, error_code)")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_authz_task_canonical "
+                "ON task_authorizations(task_id, path_canonical)")
+
+            # 旧授权回填规范身份；无法确定 client_os 的行标 legacy（M1a）。
+            await _backfill_path_canonical(db)
+
+            await db.execute(
+                "INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version','2')")
+            await db.execute(
+                "INSERT OR REPLACE INTO schema_meta(key,value) "
+                "VALUES('algo_version','sha256-dup-odd-v1')")
             await db.commit()
-            # 兼容迁移：旧库已存在 events/audit_log 时，CREATE IF NOT EXISTS 不会加列，
-            # 这里按需 ALTER TABLE ADD COLUMN，保证存量数据默认 admitted=0、新字段可空。
-            if "admitted" not in await _column_names(db, "events"):
+
+    async def apply_event(self, ev, verdict, admitted: bool, audit_rec,
+                          tree_json: str | None = None, *,
+                          one_time_authorization_id: int | None = None) -> tuple[int, bool]:
+        """单事务写入：events + admitted + head + audit + snapshot（F-010）。
+
+        返回 ``(event_id, deduped)``：
+        - `deduped=True` 表示同一 message_id、同一内容已存在，本次不追加；
+        - 同 message_id 但内容不同 → ``MessageIdConflict``（调用方转 409）。
+        其余语义：BEGIN IMMEDIATE、失败整体回滚、head 乐观校验、快照仅 admitted。
+        """
+        message_id = str(ev.payload.get("message_id") or "")
+        event_kind = getattr(ev.type, "value", str(ev.type))
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                if one_time_authorization_id is not None:
+                    consumed = await db.execute(
+                        "UPDATE task_authorizations SET consumed_at=? WHERE id=? "
+                        "AND one_time=1 AND confirmed=1 AND consumed_at IS NULL "
+                        "AND EXISTS (SELECT 1 FROM session_bindings b "
+                        "WHERE b.session_id=task_authorizations.session_id "
+                        "AND b.task_id=task_authorizations.task_id)",
+                        (time.time(), one_time_authorization_id))
+                    if consumed.rowcount != 1:
+                        raise StoreBusyError("本次授权已使用或失效，请重新申请")
+                # F-007 幂等：同一会话 + 同一 message_id 只追加一次。
+                if message_id and event_kind == "message_added":
+                    dup_cur = await db.execute(
+                        "SELECT id,payload FROM events WHERE session_id=? "
+                        "AND message_id=? AND type='message_added' LIMIT 1",
+                        (ev.session_id, message_id))
+                    dup = await dup_cur.fetchone()
+                    if dup is not None:
+                        current = json.dumps(ev.payload, ensure_ascii=False)
+                        if _canonical_payload(dup[1]) == _canonical_payload(current):
+                            await db.commit()
+                            return int(dup[0]), True
+                        await db.rollback()
+                        raise MessageIdConflict(message_id, int(dup[0]))
+
+                cur = await db.execute(
+                    "INSERT INTO events(session_id,agent,type,timestamp,payload,admitted,"
+                    "client_os,workspace_root,message_id) VALUES(?,?,?,?,?,0,?,?,?)",
+                    (ev.session_id, ev.agent.value, ev.type.value, ev.timestamp,
+                     json.dumps(ev.payload, ensure_ascii=False),
+                     getattr(ev, "client_os", None),
+                     getattr(ev, "workspace_root", None),
+                     message_id or None),
+                )
+                event_id = cur.lastrowid
+
+                # M7：缺 message_id 时服务端派生；串带落库行号，同秒同内容不碰撞。
+                if not message_id and event_kind == "message_added":
+                    derived = _derive_message_id(ev, event_id)
+                    await db.execute(
+                        "UPDATE events SET message_id=?, identity_source='server_derived' "
+                        "WHERE id=?", (derived, event_id))
+
+                if admitted:
+                    await db.execute(
+                        "UPDATE events SET admitted=1 WHERE id=?", (event_id,))
+                    head_cur = await db.execute(
+                        "SELECT head_stage, head_version FROM session_heads "
+                        "WHERE session_id=?", (ev.session_id,))
+                    head_row = await head_cur.fetchone()
+                    seq_cur = await db.execute(
+                        "SELECT COUNT(*) FROM events WHERE session_id=? "
+                        "AND type='message_added' AND admitted=1", (ev.session_id,))
+                    seq = (await seq_cur.fetchone())[0]
+                    root = audit_rec.merkle_root or ""
+                    now = time.time()
+                    if head_row is None:
+                        await db.execute(
+                            "INSERT INTO session_heads(session_id,head_stage,head_version,"
+                            "message_seq,root_hash,algo_version,state,reconciled_at,"
+                            "last_event_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (ev.session_id, 0, 1, seq, root,
+                             "sha256-dup-odd-v1", "ok", now, event_id, now),
+                        )
+                    else:
+                        old_version = int(head_row[1] or 0)
+                        upd = await db.execute(
+                            "UPDATE session_heads SET head_version=?, message_seq=?, "
+                            "root_hash=?, state='ok', last_event_id=?, updated_at=? "
+                            "WHERE session_id=? AND head_version=?",
+                            (old_version + 1, seq, root, event_id, now,
+                             ev.session_id, old_version),
+                        )
+                        if upd.rowcount == 0:
+                            raise StoreBusyError("head_version 冲突")
+
                 await db.execute(
-                    "ALTER TABLE events ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0")
-            audit_cols = await _column_names(db, "audit_log")
-            if "task_id" not in audit_cols:
-                await db.execute("ALTER TABLE audit_log ADD COLUMN task_id TEXT")
-            if "permission_basis" not in audit_cols:
-                await db.execute("ALTER TABLE audit_log ADD COLUMN permission_basis TEXT")
-            if "authorization_source" not in audit_cols:
-                await db.execute("ALTER TABLE audit_log ADD COLUMN authorization_source TEXT")
-            # 兼容迁移：旧库 task_authorizations 早于 task_permission 阶段创建时缺
-            # session_id/operation，且缺确认三列；这里幂等补齐，保证存量行安全默认。
-            authz_cols = await _column_names(db, "task_authorizations")
-            if "session_id" not in authz_cols:
-                await db.execute("ALTER TABLE task_authorizations ADD COLUMN session_id TEXT")
-            if "operation" not in authz_cols:
-                await db.execute("ALTER TABLE task_authorizations ADD COLUMN operation TEXT")
-            if "confirmed" not in authz_cols:
-                await db.execute(
-                    "ALTER TABLE task_authorizations ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")
-            if "confirmed_by" not in authz_cols:
-                await db.execute("ALTER TABLE task_authorizations ADD COLUMN confirmed_by TEXT")
-            if "confirmed_at" not in authz_cols:
-                await db.execute("ALTER TABLE task_authorizations ADD COLUMN confirmed_at REAL")
-            # 兼容迁移：旧库 tasks / session_bindings 早于本轮创建时缺时间戳列，幂等补齐。
-            task_cols = await _column_names(db, "tasks")
-            if "created_at" not in task_cols:
-                await db.execute("ALTER TABLE tasks ADD COLUMN created_at REAL")
-            binding_cols = await _column_names(db, "session_bindings")
-            if "bound_at" not in binding_cols:
-                await db.execute("ALTER TABLE session_bindings ADD COLUMN bound_at REAL")
-            await db.commit()
+                    "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,"
+                    "payload,merkle_root,task_id,permission_basis,authorization_source,"
+                    "head_stage,head_version,root_version,message_seq,"
+                    "recorded_root_source,error_code,principal,request_id,redacted) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (audit_rec.session_id, audit_rec.agent.value,
+                     audit_rec.type.value, audit_rec.timestamp,
+                     audit_rec.verdict.value, audit_rec.reason,
+                     json.dumps(audit_rec.payload, ensure_ascii=False),
+                     audit_rec.merkle_root, audit_rec.task_id,
+                     audit_rec.permission_basis,
+                     audit_rec.authorization_source,
+                     audit_rec.head_stage, audit_rec.head_version, None,
+                     audit_rec.message_seq, audit_rec.recorded_root_source,
+                     audit_rec.error_code, audit_rec.principal,
+                     audit_rec.request_id, audit_rec.redacted),
+                )
+
+                if admitted and tree_json is not None:
+                    await db.execute(
+                        "INSERT INTO snapshots(session_id,root_hash,tree_json,"
+                        "created_at,trusted,message_seq) VALUES(?,?,?,?,0,?)",
+                        (ev.session_id, audit_rec.merkle_root or "", tree_json,
+                         time.time(), seq),
+                    )
+                await db.commit()
+                return event_id, False
+            except MessageIdConflict:
+                raise
+            except Exception:
+                await db.rollback()
+                raise
 
     async def insert_event(self, ev) -> int:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
-                "INSERT INTO events(session_id,agent,type,timestamp,payload,admitted) "
-                "VALUES(?,?,?,?,?,0)",
+                "INSERT INTO events(session_id,agent,type,timestamp,payload,admitted,"
+                "client_os,workspace_root) VALUES(?,?,?,?,?,0,?,?)",
                 (ev.session_id, ev.agent.value, ev.type.value, ev.timestamp,
-                 json.dumps(ev.payload, ensure_ascii=False)),
+                 json.dumps(ev.payload, ensure_ascii=False),
+                 getattr(ev, "client_os", None), getattr(ev, "workspace_root", None)),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
@@ -219,12 +584,23 @@ class AuditStore:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,"
-                "payload,merkle_root,task_id,permission_basis,authorization_source) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "payload,merkle_root,task_id,permission_basis,authorization_source,"
+                "head_stage,head_version,root_version,message_seq,recorded_root_source,"
+                "error_code,principal,request_id,redacted) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rec.session_id, rec.agent.value, rec.type.value, rec.timestamp,
                  rec.verdict.value, rec.reason,
                  json.dumps(rec.payload, ensure_ascii=False), rec.merkle_root,
-                 rec.task_id, rec.permission_basis, rec.authorization_source),
+                 rec.task_id, rec.permission_basis, rec.authorization_source,
+                 getattr(rec, "head_stage", None),
+                 getattr(rec, "head_version", None),
+                 None,
+                 getattr(rec, "message_seq", None),
+                 getattr(rec, "recorded_root_source", None),
+                 getattr(rec, "error_code", None),
+                 getattr(rec, "principal", None),
+                 getattr(rec, "request_id", None),
+                 getattr(rec, "redacted", 0)),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
@@ -258,11 +634,14 @@ class AuditStore:
 
     # ---- 任务/权限/授权/绑定 存储（创新点一） ----
 
-    async def insert_task(self, task_id: str, goal: str, work_dir: str) -> None:
+    async def insert_task(self, task_id: str, goal: str, work_dir: str,
+                          client_os: str | None = None,
+                          workspace_root: str | None = None) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                "INSERT INTO tasks(task_id,goal,work_dir,created_at) VALUES(?,?,?,?)",
-                (task_id, goal, work_dir, time.time()),
+                "INSERT INTO tasks(task_id,goal,work_dir,created_at,client_os,workspace_root) "
+                "VALUES(?,?,?,?,?,?)",
+                (task_id, goal, work_dir, time.time(), client_os, workspace_root),
             )
             await db.commit()
 
@@ -293,16 +672,191 @@ class AuditStore:
 
     async def insert_authorization(self, task_id: str, path: str, session_id: str | None,
                                    operation: str | None, source: str,
-                                   reason: str | None) -> int:
-        confirmed = 1 if source == "user" else 0
+                                   reason: str | None,
+                                   legacy_auto_confirm: bool = False,
+                                   path_canonical: str | None = None,
+                                   client_os: str | None = None,
+                                   workspace_root: str | None = None,
+                                   confirmation_provenance: str | None = None) -> int:
+        """写入一条授权记录（默认不自动确认）。
+
+        M6 安全边界：`source="user"` 不再无条件置 confirmed=1。
+        - 默认 `legacy_auto_confirm=False`：来源即便写成 user，也必须走
+          `/confirm` 才能生效，生产路径不可能“自称用户即放行”；
+        - 仅既有测试为保持历史断言显式传 True；该开关是兼容口，不是业务默认。
+
+        F-009：`path_canonical` 在写入时由调用方用同一路径上下文算好，
+        重放时与原始相对/绝对写法无关。
+        """
+        confirmed = 1 if (source == "user" and legacy_auto_confirm) else 0
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
-                "INSERT INTO task_authorizations(task_id,path,session_id,operation,"
-                "source,reason,granted_at,confirmed) VALUES(?,?,?,?,?,?,?,?)",
-                (task_id, path, session_id, operation, source, reason, time.time(), confirmed),
+                "INSERT INTO task_authorizations("
+                "task_id,path,session_id,operation,source,reason,granted_at,confirmed,"
+                "path_canonical,canonical_status,client_os,workspace_root,"
+                "confirmation_provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, path, session_id, operation, source, reason, time.time(),
+                 confirmed, path_canonical, "ok" if path_canonical else None,
+                 client_os, workspace_root, confirmation_provenance),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
+
+    # ---- 指令状态机（F-011 / T-310） ----
+
+    async def insert_instruction(self, instruction_id: str, agent: str,
+                                 action: str, scope: str, args: dict,
+                                 principal: str | None = None) -> None:
+        """落一条 accepted 指令；调用方必须在能力/连接校验通过后调用。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO instructions(instruction_id,agent,action,scope,args,"
+                "state,principal,created_at) VALUES(?,?,?,?,?,'accepted',?,?)",
+                (instruction_id, agent, action, scope,
+                 json.dumps(args, ensure_ascii=False), principal, time.time()),
+            )
+            await db.commit()
+
+    async def mark_instruction_sent(self, instruction_id: str) -> bool:
+        """accepted -> sent；已不是 accepted 时不覆盖（幂等）。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "UPDATE instructions SET state='sent', sent_at=? "
+                "WHERE instruction_id=? AND state='accepted'",
+                (time.time(), instruction_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def finalize_instruction(self, instruction_id: str, state: str,
+                                   reason: str | None = None,
+                                   error_code: str | None = None) -> str:
+        """终态收口：executed / failed / timeout。
+
+        返回：updated | late_ack | orphan | idempotent
+        - 未知 id → orphan（调用方写 orphan 审计）；
+        - 已终态再 ack → late_ack（保留原状态，只记迟到）。
+        """
+        if state not in ("executed", "failed", "timeout"):
+            raise ValueError(f"非法终态：{state}")
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "SELECT state FROM instructions WHERE instruction_id=?",
+                (instruction_id,))
+            row = await cur.fetchone()
+            if row is None:
+                return "orphan"
+            if row[0] in ("executed", "failed", "timeout"):
+                await db.execute(
+                    "UPDATE instructions SET late_ack=late_ack+1 "
+                    "WHERE instruction_id=?", (instruction_id,))
+                await db.commit()
+                return "late_ack"
+            upd = await db.execute(
+                "UPDATE instructions SET state=?, reason=?, error_code=?, "
+                "finalized_at=? WHERE instruction_id=? AND state IN ('accepted','sent')",
+                (state, reason, error_code, time.time(), instruction_id),
+            )
+            await db.commit()
+            if upd.rowcount == 0:
+                return "idempotent"
+            return "updated"
+
+    async def get_instruction(self, instruction_id: str) -> dict | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM instructions WHERE instruction_id=?",
+                (instruction_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def expire_instructions(self, timeout_ms: int) -> int:
+        """把超时仍未回执的 accepted/sent 置为 timeout；返回条数。"""
+        cutoff = time.time() - max(timeout_ms, 1) / 1000
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "UPDATE instructions SET state='timeout', finalized_at=? "
+                "WHERE state IN ('accepted','sent') AND created_at < ?",
+                (time.time(), cutoff),
+            )
+            await db.commit()
+            return cur.rowcount
+
+    # ---- 完整性头（F-004 / M5） ----
+
+    async def insert_admin_audit(self, principal: str, action: str, target: str,
+                                 request_digest: str | None = None,
+                                 result: str = "ok",
+                                 error_code: str | None = None) -> int:
+        """管理面操作审计（只增不改不删）。F-006：敏感读取必须留痕。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "INSERT INTO admin_audit(principal,action,target,request_digest,"
+                "result,error_code,at) VALUES(?,?,?,?,?,?,?)",
+                (principal, action, target, request_digest, result,
+                 error_code, time.time()),
+            )
+            await db.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def get_head(self, session_id: str) -> dict | None:
+        """读取会话完整性头；无记录返回 None（首次访问会惰性建立）。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM session_heads WHERE session_id=?", (session_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def upsert_head(self, session_id: str, *, head_stage: int,
+                          head_version: int, message_seq: int, root_hash: str,
+                          state: str, algo_version: str = "sha256-dup-odd-v1",
+                          trusted_root_hash: str | None = None,
+                          reconciled_at: float | None = None,
+                          last_event_id: int | None = None,
+                          root_version: int | None = None) -> dict:
+        """写入/更新完整性头。head_version 只在消息追加时递增，reconcile 不重置。"""
+        now = time.time()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO session_heads(session_id,head_stage,head_version,message_seq,"
+                "root_hash,algo_version,state,trusted_root_hash,reconciled_at,last_event_id,"
+                "root_version,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "head_stage=excluded.head_stage, head_version=excluded.head_version, "
+                "message_seq=excluded.message_seq, root_hash=excluded.root_hash, "
+                "algo_version=excluded.algo_version, state=excluded.state, "
+                "trusted_root_hash=COALESCE(session_heads.trusted_root_hash, "
+                "excluded.trusted_root_hash), "
+                "reconciled_at=excluded.reconciled_at, "
+                "last_event_id=excluded.last_event_id, "
+                "root_version=excluded.root_version, updated_at=excluded.updated_at",
+                (session_id, head_stage, head_version, message_seq, root_hash,
+                 algo_version, state, trusted_root_hash, reconciled_at,
+                 last_event_id, root_version, now),
+            )
+            await db.commit()
+        head = await self.get_head(session_id)
+        assert head is not None
+        return head
+
+    async def mark_tampered(self, session_id: str, evidence: str = "") -> None:
+        """把会话标记为篡改；状态单调，不因自动核对成功而被洗白。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE session_heads SET state='tampered', reconciled_at=?, updated_at=? "
+                "WHERE session_id=?",
+                (time.time(), time.time(), session_id),
+            )
+            await db.commit()
+
+    async def list_sessions(self) -> list[str]:
+        """列出有事件的会话，供启动核对遍历。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute("SELECT DISTINCT session_id FROM events")
+            rows = await cur.fetchall()
+            return [r[0] for r in rows]
 
     async def list_authorizations(self, task_id: str) -> list[dict]:
         async with aiosqlite.connect(self.db_path) as db:
@@ -322,15 +876,25 @@ class AuditStore:
             row = await cur.fetchone()
             return dict(row) if row else None
 
-    async def confirm_authorization(self, auth_id: int, confirmed_by: str) -> bool:
-        """确认授权：confirmed_by 为空时拒绝落库并返回 False（spec 5.2.3-2）。"""
+    async def confirm_authorization(self, auth_id: int, confirmed_by: str,
+                                    *, confirmed_by_principal: str | None = None,
+                                    confirmation_provenance: str | None = None,
+                                    one_time: bool = False) -> bool:
+        """确认授权：confirmed_by 为空时拒绝落库并返回 False（spec 5.2.3-2）。
+
+        F-003：`confirmed_by_principal` 记录可信主体（来自凭证），
+        `confirmed_by` 只作展示；`confirmation_provenance` 区分
+        `endpoint`（split，主体派生）与 `legacy_body`（single，请求体）。
+        """
         if not confirmed_by:
             return False
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
-                "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=? "
-                "WHERE id=?",
-                (confirmed_by, time.time(), auth_id),
+                "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=?, "
+                "confirmed_by_principal=?, confirmation_provenance=?, one_time=? WHERE id=? "
+                "AND consumed_at IS NULL AND one_time=0 AND (?=0 OR confirmed=0)",
+                (confirmed_by, time.time(), confirmed_by_principal,
+                 confirmation_provenance, int(one_time), auth_id, int(one_time)),
             )
             await db.commit()
             return cur.rowcount > 0
@@ -341,12 +905,44 @@ class AuditStore:
             await db.execute("DELETE FROM task_authorizations WHERE id=?", (auth_id,))
             await db.commit()
 
-    async def bind_session(self, session_id: str, task_id: str) -> None:
+    async def delete_task(self, task_id: str) -> bool:
+        """删除任务及其权限/授权/绑定（应用层级联）。
+
+        返回 False 表示任务不存在（端点转 404）；整个过程单事务，失败不留半删状态。
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                cur = await db.execute(
+                    "SELECT 1 FROM tasks WHERE task_id=?", (task_id,))
+                if (await cur.fetchone()) is None:
+                    await db.rollback()
+                    return False
+                await db.execute(
+                    "DELETE FROM task_permissions WHERE task_id=?", (task_id,))
+                await db.execute(
+                    "DELETE FROM task_authorizations WHERE task_id=?", (task_id,))
+                await db.execute(
+                    "DELETE FROM session_bindings WHERE task_id=?", (task_id,))
+                await db.execute("DELETE FROM tasks WHERE task_id=?", (task_id,))
+                await db.commit()
+                return True
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def bind_session(self, session_id: str, task_id: str,
+                           principal: str | None = None,
+                           client_os: str | None = None,
+                           workspace_root: str | None = None,
+                           host: str | None = None) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                "INSERT OR REPLACE INTO session_bindings(session_id,task_id,bound_at) "
-                "VALUES(?,?,?)",
-                (session_id, task_id, time.time()),
+                "INSERT OR REPLACE INTO session_bindings("
+                "session_id,task_id,bound_at,principal,client_os,workspace_root,host) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (session_id, task_id, time.time(), principal, client_os,
+                 workspace_root, host),
             )
             await db.commit()
 

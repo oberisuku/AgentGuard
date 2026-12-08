@@ -16,7 +16,7 @@
  * 断线期间按 `policy` 兜底（demo 默认 fail-open），危险工具的本地 fail-closed 由上层决定。
  */
 
-import { DOWN, POLICY, UP, digest, shortId } from './protocol.js';
+import { DOWN, POLICY, UP, digest, normalizeClientOs, shortId } from './protocol.js';
 
 /** 默认能力声明（写进 hello，便于 Hub 侧按能力下发指令）。 */
 const DEFAULT_CAPABILITIES = Object.freeze({
@@ -27,7 +27,7 @@ const DEFAULT_CAPABILITIES = Object.freeze({
   control: false,
 });
 
-/** 请求类消息的默认超时（8s，与 CodeArts 侧对齐；超时按 fail-closed 阻断）。 */
+/** 请求类消息的默认超时（8s）；`timeout_ms=0` 表示无限期，不再套这个值（F-019）。 */
 const REQUEST_TIMEOUT_MS = 8000;
 
 export class HubClient {
@@ -41,6 +41,10 @@ export class HubClient {
    * @param {number} [opts.reconnectMinMs]
    * @param {number} [opts.reconnectMaxMs]
    * @param {number} [opts.maxBuffer]     未连接时事件缓冲上限
+   * @param {'windows'|'posix'} [opts.clientOs]     真实宿主平台（§5.1，缺省按 process.platform 推断）
+   * @param {string} [opts.workspaceRoot] 本次工作区根（§5.1，缺省空串则不上报，由服务端判断）
+   * @param {string} [opts.host]          宿主标识（§5.1）
+   * @param {number} [opts.permitTimeoutMs] 许可请求缺省超时（F-019：仅用于缺省，0 表示无限期）
    * @param {(level: string, msg: string) => void} [opts.logger]
    * @param {(instruction: object) => Promise<boolean>|boolean} [opts.onInstruction]
    *        C 档入口：返回 true 表示已执行（会 ack ok:true），false/抛错 → ack ok:false
@@ -57,6 +61,14 @@ export class HubClient {
     this.reconnectMinMs = opts.reconnectMinMs ?? 1_000;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? 30_000;
     this.maxBuffer = opts.maxBuffer ?? 500;
+    // D-01：路径上下文身份。值必须来自真实宿主/配置，不得写死 posix。
+    this.clientOs = normalizeClientOs(opts.clientOs);
+    this.workspaceRoot = String(opts.workspaceRoot ?? '');
+    this.host = String(opts.host ?? '');
+    // D-05：许可缺省超时（单次请求可覆盖）
+    this.permitTimeoutMs = Number.isFinite(opts.permitTimeoutMs)
+      ? Number(opts.permitTimeoutMs)
+      : REQUEST_TIMEOUT_MS;
     this.capabilities = { ...DEFAULT_CAPABILITIES, ...(opts.capabilities ?? {}) };
     this.onInstruction = opts.onInstruction;
     this.log = opts.logger ?? (() => {});
@@ -74,6 +86,15 @@ export class HubClient {
     this.dropped = 0;
     /** @type {Map<string, {resolve: (v: any) => void, reject: (e: Error) => void, timer: any}>} */
     this.pending = new Map();
+    /**
+     * D-04：已获得的租约（服务端生成的 lease_id → 租约详情）。
+     * 注意：`lease_result` 里回的是**服务端生成**的 `lease_id`，不是我们请求里的 id，
+     * 因此租约请求按 FIFO 配对（同一连接同一时刻只允许一个在途租约请求）。
+     * @type {Map<string, {path?: string, mode?: string, expiresAt?: number, resourceIdentity?: string}>}
+     */
+    this.leases = new Map();
+    /** @type {Array<{resolve: Function, reject: Function, timer: any}>} 在途租约请求队列（FIFO） */
+    this._leaseWaiters = [];
 
     this._started = false;
     this._stopping = false;
@@ -190,6 +211,10 @@ export class HubClient {
         agent: this.agentName,
         plugin_version: this.pluginVersion,
         capabilities: this.capabilities,
+        // D-01：路径裁决的身份来源，必须如实（缺失时服务端 fail-closed）
+        client_os: this.clientOs,
+        ...(this.workspaceRoot ? { workspace_root: this.workspaceRoot } : {}),
+        ...(this.host ? { host: this.host } : {}),
         leases_supported: true,
       });
     });
@@ -278,21 +303,108 @@ export class HubClient {
         this._settle(msg.request_id, {
           decision: msg.decision ?? 'ask',
           reason: msg.reason ?? '',
+          errorCode: msg.error_code ?? null,
         });
         break;
       case DOWN.LEASE_RESULT:
-        this._settle(msg.lease_id, {
-          granted: Boolean(msg.granted),
-          mode: msg.mode ?? 'write',
-          expiresAt: msg.expires_at ?? null,
-        });
+        // D-04：服务端回的是它自己生成的 lease_id，因此按 FIFO 配对而非按 id 查表
+        this._settleLease(msg);
+        break;
+      case DOWN.LEASE_RELEASE_ACK:
+        this.log('info', `[hub] 租约释放回执 lease_id=${msg.lease_id ?? ''} released=${Boolean(msg.released)}`);
+        if (msg.lease_id) this.leases.delete(String(msg.lease_id));
+        this._emit('lease_release_ack', msg);
+        break;
+      case DOWN.EVENT_ACK:
+        // D-03：回执只用于观测/排障，成功记 info；失败记 error_code/reason 但不抛、不断线
+        this._handleEventAck(msg);
         break;
       case DOWN.INSTRUCTION:
         void this._handleInstruction(msg);
         break;
       default:
-        this.log('warn', `[hub] 未知下行消息 type=${String(msg?.type)}，忽略`);
+        // 未知帧一律忽略（不报错、不断线），只留一条 debug 级日志
+        this.log('info', `[hub] 忽略未知下行帧 type=${String(msg?.type)}`);
     }
+  }
+
+  /**
+   * D-03：处理 `event_ack`。
+   * `ok:false` 表示服务端拒绝了该事件（如字段非法）；本插件**不因此中断宿主**，
+   * 只记录 `error_code` / `reason` 供排障，并把结果广播给内部监听者。
+   */
+  _handleEventAck(msg) {
+    const ok = msg?.ok === true;
+    const eventId = msg?.event_id ?? null;
+    if (ok) {
+      this.log('info', `[hub] event_ack ok id=${eventId ?? '-'} verdict=${msg?.verdict ?? '-'}`);
+    } else {
+      this.log(
+        'warn',
+        `[hub] event_ack 失败 id=${eventId ?? '-'} code=${msg?.error_code ?? '-'} reason=${String(msg?.reason ?? '')}`,
+      );
+    }
+    this._emit('event_ack', {
+      eventId,
+      ok,
+      verdict: msg?.verdict ?? null,
+      reason: msg?.reason ?? '',
+      errorCode: msg?.error_code ?? null,
+    });
+  }
+
+  /**
+   * D-04：处理 `lease_result`（FIFO 配对）。
+   * 成功时保存服务端生成的 `lease_id` 与 `resource_identity`，供释放与排障使用；
+   * 失败时把 `error_code` 一并交回调用方，**不静默**。
+   */
+  _settleLease(msg) {
+    // D-09：优先按回显的 request_id 精确配对；旧服务端不回显时回退 FIFO 队首
+    const echoRequestId = msg?.request_id != null ? String(msg.request_id) : '';
+    let index = -1;
+    if (echoRequestId) {
+      index = this._leaseWaiters.findIndex((w) => w.requestId === echoRequestId);
+      if (index < 0) {
+        this.log('warn', `[hub] lease_result 的 request_id 无匹配（${echoRequestId}），按 FIFO 兜底`);
+        index = 0;
+      }
+    } else {
+      index = 0;
+    }
+    const waiter = index >= 0 ? this._leaseWaiters.splice(index, 1)[0] : undefined;
+    if (!waiter) {
+      this.log('warn', '[hub] 收到无在途请求的 lease_result，忽略');
+      return;
+    }
+    if (waiter.timer) clearTimeout(waiter.timer);
+    const leaseId = String(msg?.lease_id ?? '');
+    const granted = msg?.granted === true;
+    const result = {
+      granted,
+      mode: msg?.mode ?? waiter.mode ?? 'write',
+      expiresAt: msg?.expires_at ?? null,
+      leaseId,
+      resourceIdentity: msg?.resource_identity ?? '',
+      errorCode: msg?.error_code ?? null,
+      // 配对自检：调用方可断言 echoRequestId === requestId（e2e 用）
+      requestId: waiter.requestId,
+      echoRequestId: echoRequestId || null,
+      path: waiter.path,
+    };
+    if (granted && leaseId) {
+      this.leases.set(leaseId, {
+        mode: result.mode,
+        expiresAt: result.expiresAt,
+        resourceIdentity: result.resourceIdentity,
+      });
+      this.log('info', `[hub] 租约已授予 lease_id=${leaseId} identity=${result.resourceIdentity || '-'}`);
+    } else {
+      this.log(
+        'warn',
+        `[hub] 租约未授予 code=${result.errorCode ?? '-'} identity=${result.resourceIdentity || '-'}`,
+      );
+    }
+    waiter.resolve(result);
   }
 
   /**
@@ -303,22 +415,29 @@ export class HubClient {
    */
   async _handleInstruction(instr) {
     let ok = false;
-    let reason = 'control 档未实现（阶段 3）';
+    let reason = 'C 档未实现：本插件不执行 pause/resume（control=false）';
+    let errorCode = 'E_CAPABILITY_UNSUPPORTED';
     if (typeof this.onInstruction === 'function') {
       try {
         ok = await this.onInstruction(instr);
-        if (ok) reason = 'executed';
+        if (ok) {
+          reason = 'executed';
+          errorCode = null;
+        }
       } catch (err) {
         reason = `执行失败：${String(err)}`;
+        errorCode = 'E_INSTRUCTION_FAILED';
       }
     }
+    // D-03：回执必须如实（能执行 ok:true；做不到 ok:false + reason + error_code）
     this._sendRaw({
       type: UP.INSTRUCTION_ACK,
       instruction_id: instr?.instruction_id,
       ok,
       reason,
+      ...(errorCode ? { error_code: errorCode } : {}),
     });
-    this._emit('instruction', { instruction: instr, ok, reason });
+    this._emit('instruction', { instruction: instr, ok, reason, errorCode });
   }
 
   // -------------------------------------------------------------------------
@@ -355,7 +474,8 @@ export class HubClient {
    * @returns {boolean} 是否已直接发出（false = 进了缓冲）
    */
   sendEvent(event) {
-    const msg = { type: UP.EVENT, event };
+    // §5.2：event 帧带 event_id，服务端在 event_ack 里回传同一个 id，便于排障对齐
+    const msg = { type: UP.EVENT, event_id: shortId('ev'), event };
     if (this.ready && this._sendRaw(msg)) return true;
     if (this.buffer.length >= this.maxBuffer) {
       this.buffer.shift();
@@ -371,60 +491,127 @@ export class HubClient {
    * @param {string} req.sessionId
    * @param {string} req.tool
    * @param {unknown} [req.args]      只用来算摘要，原文不出本机
-   * @param {string} [req.path]
-   * @param {'read'|'write'} [req.operation] 受支持的文件读写操作；缺省不补写（命令类工具）
-   * @param {number} [req.timeoutMs]  0 = 无限期（无损暂停）
+   * @param {string} [req.path]       文件类必填（D-02：缺 path 不要发空 path permit）
+   * @param {'read'|'write'} [req.operation] 文件类必填；命令类可省略
+   * @param {boolean} [req.destructive] 命令类危险特征（OQ-11 方案 b，不含原文）
+   * @param {string[]} [req.riskTokens] 命中的危险 token 列表（不含完整命令串）
+   * @param {number} [req.timeoutMs]  0 = 无限期（无损暂停）；缺省用 permitTimeoutMs
    * @param {AbortSignal} [req.signal] 用户 stop / 回合取消时中止等待
-   * @returns {Promise<{decision: string, reason: string}>}
+   * @returns {Promise<{decision: string, reason: string, errorCode: string|null}>}
    */
   requestPermit(req) {
+    const timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
     return this._request({
-      idField: 'request_id',
+      what: 'permit',
+      timeoutMs,
+      signal: req.signal,
       build: (id) => ({
         type: UP.PERMIT_REQUEST,
         request_id: id,
         session_id: req.sessionId,
         tool: req.tool,
         args_digest: digest(req.args ?? null),
-        ...(req.path ? { path: req.path } : {}),
+        // D-01：路径上下文随帧上报（服务端仍可用同一连接 hello 的声明兜底）
+        client_os: this.clientOs,
+        ...(this.workspaceRoot ? { workspace_root: this.workspaceRoot } : {}),
+        // D-02：文件类必须带 operation 与 path；命令类两者都可省略
         ...(req.operation ? { operation: req.operation } : {}),
-        timeout_ms: req.timeoutMs ?? REQUEST_TIMEOUT_MS,
+        ...(req.path ? { path: req.path } : {}),
+        // OQ-11 方案 b：只上报危险特征，不含命令原文
+        ...(req.destructive !== undefined ? { destructive: Boolean(req.destructive) } : {}),
+        ...(Array.isArray(req.riskTokens) ? { risk_tokens: req.riskTokens } : {}),
+        timeout_ms: timeoutMs,
       }),
-      signal: req.signal,
-      what: 'permit',
     });
   }
 
   /**
    * C 档：申请文件租约（写操作前必须调用，§5.4）。
-   * @returns {Promise<{granted: boolean, mode: string, expiresAt: number|null}>}
+   *
+   * 注意：服务端 `lease_result` 返回的是**它自己生成的** `lease_id`（不是请求里的 id），
+   * 因此这里用 FIFO 队列配对——同一时刻只允许一个在途租约请求。
+   *
+   * @returns {Promise<{granted: boolean, mode: string, expiresAt: number|null,
+   *                    leaseId: string, resourceIdentity: string, errorCode: string|null}>}
    */
   requestLease(req) {
-    return this._request({
-      idField: 'lease_id',
-      build: (id) => ({
-        type: UP.LEASE_REQUEST,
-        lease_id: id,
-        session_id: req.sessionId,
-        path: req.path,
-        mode: req.mode ?? 'write',
-        ttl_ms: req.ttlMs ?? 30_000,
-      }),
-      signal: req.signal,
-      what: 'lease',
+    const timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+    if (!this.ready) {
+      const err = new Error('hub 未连接，无法发起 lease 请求');
+      err.code = 'HUB_OFFLINE';
+      return Promise.reject(err);
+    }
+    if (req.signal?.aborted) {
+      const err = new Error('lease 请求已被取消');
+      err.code = 'ABORTED';
+      return Promise.reject(err);
+    }
+    const requestId = shortId('lease');
+    const msg = {
+      type: UP.LEASE_REQUEST,
+      // D-09 / D-4：请求级 id，服务端在 lease_result 里原样回显，用于精确配对
+      request_id: requestId,
+      session_id: req.sessionId,
+      path: req.path,
+      mode: req.mode ?? 'write',
+      ttl_ms: req.ttlMs ?? 30_000,
+      client_os: this.clientOs,
+      ...(this.workspaceRoot ? { workspace_root: this.workspaceRoot } : {}),
+    };
+    return new Promise((resolve, reject) => {
+      const waiter = { requestId, resolve, reject, timer: null, path: req.path, mode: msg.mode };
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          this._dropLeaseWaiter(waiter);
+          const err = new Error('lease 请求超时');
+          err.code = 'TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+      }
+      this._leaseWaiters.push(waiter);
+      if (!this._sendRaw(msg)) {
+        this._dropLeaseWaiter(waiter);
+        const err = new Error('hub 未连接，lease 请求发送失败');
+        err.code = 'HUB_OFFLINE';
+        reject(err);
+      }
     });
   }
 
-  /** 释放文件租约。 */
-  releaseLease({ sessionId, path }) {
-    this._sendRaw({ type: UP.LEASE_RELEASE, session_id: sessionId, path });
+  /**
+   * 释放文件租约：**优先按编号**（D-04），没有编号时回退 `path + session_id`。
+   * @returns {boolean} 是否已发出（回执见 `lease_release_ack`）
+   */
+  releaseLease({ leaseId, sessionId, path } = {}) {
+    if (leaseId) {
+      return this._sendRaw({ type: UP.LEASE_RELEASE, lease_id: leaseId });
+    }
+    return this._sendRaw({
+      type: UP.LEASE_RELEASE,
+      session_id: sessionId,
+      path: path ?? '',
+    });
+  }
+
+  /** 已持有的租约快照（排障用）。 */
+  listLeases() {
+    return [...this.leases.entries()].map(([leaseId, info]) => ({ leaseId, ...info }));
+  }
+
+  /** 从在途队列里移除一个租约等待者（不 resolve/reject）。 */
+  _dropLeaseWaiter(waiter) {
+    const idx = this._leaseWaiters.indexOf(waiter);
+    if (idx >= 0) this._leaseWaiters.splice(idx, 1);
+    if (waiter.timer) clearTimeout(waiter.timer);
   }
 
   /**
-   * 统一「发请求 + 等同 id 响应」。
-   * 未连接时立即拒绝（带 `code`），由上层按 policy 决定放行/拒绝，避免永久挂起。
+   * 统一「发请求 + 等同 id 响应」。未连接时立即拒绝（带 `code`），由上层按 policy 收口。
+   *
+   * F-019 超时语义：`timeoutMs === 0` → **不设定时器**（无损暂停，可无限期）；
+   * `> 0` → 按该期限收口；负数/非数由 `normalizeTimeout` 回落缺省并告警。
    */
-  _request({ idField, build, signal, what }) {
+  _request({ build, signal, what, timeoutMs }) {
     if (!this.ready) {
       const err = new Error(`hub 未连接，无法发起 ${what} 请求`);
       err.code = 'HUB_OFFLINE';
@@ -444,13 +631,13 @@ export class HubClient {
         err.code = 'ABORTED';
         reject(err);
       };
-      const timer = REQUEST_TIMEOUT_MS
+      const timer = timeoutMs > 0
         ? setTimeout(() => {
             this._cleanupPending(id);
-            const err = new Error(`${what} 请求超时`);
+            const err = new Error(`${what} 请求超时（${timeoutMs}ms）`);
             err.code = 'TIMEOUT';
             reject(err);
-          }, REQUEST_TIMEOUT_MS)
+          }, timeoutMs)
         : null;
       this.pending.set(id, { resolve, reject, timer, signal, onAbort });
       signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -489,5 +676,34 @@ export class HubClient {
       err.code = 'HUB_DISCONNECTED';
       entry.reject(err);
     }
+    // D-04：断线时在途租约请求也要收口，否则调用方永久挂起
+    for (const waiter of [...this._leaseWaiters]) {
+      this._dropLeaseWaiter(waiter);
+      const err = new Error(reason);
+      err.code = 'HUB_DISCONNECTED';
+      waiter.reject(err);
+    }
   }
+}
+
+/**
+ * F-019：归一化超时参数。
+ * - `undefined` / `null` → 缺省值；
+ * - `0` → 无限期（调用方不再挂定时器）；
+ * - `> 0` → 原值；
+ * - 负数 / NaN / 非数 → 回落缺省并告警（不静默）。
+ *
+ * @param {unknown} raw
+ * @param {number} fallback 缺省毫秒数
+ * @param {(level: string, msg: string) => void} log
+ * @returns {number}
+ */
+function normalizeTimeout(raw, fallback, log) {
+  if (raw === undefined || raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    log('warn', `[hub] 非法 timeout_ms=${String(raw)}，回落到缺省 ${fallback}ms`);
+    return fallback;
+  }
+  return n;
 }
