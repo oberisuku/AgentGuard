@@ -199,3 +199,18 @@ codex 等 ────── collectors（进程旁路 /events）─────
   - 但 R-1 重构（`9e87a58`）已删除 `promptLine`/stdin 读取逻辑，改为 `requestApproval()` 抛错交由管理终端审批，`readSync` 已不存在；
   - 故合并无代码净变化，冲突按“保留 main 重构版”解决；
   - 目的：将分支正式并入 main 历史，便于后续删除该分支。
+## [2026-12-08] 新增权限交互体验需求规格与三人分工任务清单
+
+- 提交时间：2026-12-08（本地，未推送）
+- 提交人员：oberisuku（负责人）/ codearts（撰写）
+- 修改文件列表：
+  - 新增 `.codeartsdoer/specs/permission_ux/spec.md`（权限交互与交付验收需求规格，含第 9 章决策落定表）
+  - 新增 `.codeartsdoer/specs/permission_ux/tasks-backlog.md`（28 项任务索引 + 依赖分组 + 深度分档）
+  - 新增 `.codeartsdoer/specs/permission_ux/tasks-detailed.md`（T01–T19、M01–M09 共 28 张自解释任务卡）
+  - 新增 `.codeartsdoer/specs/permission_ux/ROADMAP_ALIGNMENT.md`（原规划路线↔任务映射）
+  - 新增 `.codeartsdoer/specs/permission_ux/CONTRIBUTION_GUIDE.md`（认领/分支/更新日志/验收自检规范）
+- 修改/增加的功能：
+  - 明确“即时审批=弹窗优先、Web 页面=总体配置”两条链路；新增 CodeArts 左侧边栏快捷入口（T19，兼本地 Web 启动入口）；
+  - 命令工具默认纳管 + 危险 token 风险特征 + 命中提醒（B1）；
+  - 固化全部任务取值，供三人分工认领；约定“架构仅为建议，须在更新日志记录采用的架构与成果”；
+  - 本次仅新增规划文档，未改动任何业务代码。
