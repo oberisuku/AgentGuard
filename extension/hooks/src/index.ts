@@ -161,8 +161,15 @@ function promptLine(prompt: string): string {
     return '';
   }
   const buf = Buffer.alloc(1024);
-  const n = readSync(0, buf, 0, buf.length);
-  return buf.toString('utf8', 0, n).trim();
+  try {
+    // position 传 null：从 stdin 当前位置读（5 参重载，修复 TS2575）
+    const n = readSync(0, buf, 0, buf.length, null);
+    return buf.toString('utf8', 0, n).trim();
+  } catch (e) {
+    // EAGAIN / EOF 等读失败一律按拒绝处理（fail-closed）
+    process.stderr.write(`[AgentGuard] 读取 stdin 失败，默认拒绝（fail-closed）：${e}\n`);
+    return '';
+  }
 }
 
 let escalation: EscalationPrompt = {
