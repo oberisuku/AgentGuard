@@ -187,3 +187,15 @@ codex 等 ────── collectors（进程旁路 /events）─────
   - 真机验证成果固化：单端读写 + 人工审批、同 Hub 双端读写、停机重连、普通并行；
   - 建立 `docs/DEVELOPMENT.md` 统一开发文档机制；
   - 排除本地运行配置与测试探针，避免上传绝对路径与残留数据。
+## [2026-12-08] 合并 fix/codearts-hook-readsync 分支
+
+- 提交时间：2026-12-08
+- 提交人员：oberisuku（负责人）/ codearts
+- 修改文件列表：
+  - 合并 `origin/fix/codearts-hook-readsync`（提交 `8f5392e`，作者 anreacska18-dotcom）：仅涉及 `extension/hooks/src/index.ts`
+  - 冲突处理：`extension/hooks/src/index.ts` 保留 main 版本
+- 修改/增加的功能：
+  - 该分支原意修复 `promptLine` 中 `readSync` 缺参导致的 TS2575 编译错误；
+  - 但 R-1 重构（`9e87a58`）已删除 `promptLine`/stdin 读取逻辑，改为 `requestApproval()` 抛错交由管理终端审批，`readSync` 已不存在；
+  - 故合并无代码净变化，冲突按“保留 main 重构版”解决；
+  - 目的：将分支正式并入 main 历史，便于后续删除该分支。
