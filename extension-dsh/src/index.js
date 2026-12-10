@@ -25,9 +25,13 @@ import { installObservability } from './hooks/observability.js';
 import { installIntercept } from './hooks/intercept.js';
 import { RestClient, normalizeRestBase, restBaseUrlFromWs } from './rest_client.js';
 import { DEFAULT_COMMAND_TOOLS, detectClientOs, normalizeClientOs } from './protocol.js';
+import { CommandPolicyStore } from './command_policy.js';
+import { RISK_TOKENS_VERSION } from './command_risk.js';
 
-/** 插件在 hello 里声明的版本，同时用于日志排查。 */
-const PLUGIN_VERSION = '0.1.0';
+/** 插件在 hello 里声明的版本，同时用于日志排查。
+ *  0.3.0：B17f（命令三态词表对齐 + permit 帧三态字段 + 引号/参数位误报修复）。
+ *  0.3.1：AC11 离线兜底 + AC2/AC10 命令级审批重放 + TC-C2/C5 审批事实注入（agent.inject）。 */
+const PLUGIN_VERSION = '0.3.1';
 
 /**
  * 可选服务：`tools` 服务提供 `tools/pre-execute` / `tools/result` 事件。
@@ -38,13 +42,17 @@ export const inject = ['tools'];
 /**
  * 归一化 + 校验配置（手写而非 schemastery，理由见文件头）。
  *
- * 新增（R-1 / D-01、D-06）：
+ * 新增（R-1 / D-01、D-06、B07、B15）：
  *   - `clientOs`：`windows`|`posix`；缺省按**真实平台**推断，绝不写死 posix
  *   - `workspaceRoot`：本次工作区根；缺省按宿主 cwd
  *   - `host`：宿主标识；缺省 `os.hostname()`
- *   - `guardCommands`：是否把命令类工具纳入 B 档（默认 false，D-6 未裁决）
+ *   - `guardCommands`：命令类工具是否纳入 B 档（**B15 起默认 true**，显式 false 才关闭）
  *   - `requireBinding`：是否要求本地绑定成功才放行（默认 false，权威判定在 Hub）
  *   - `permitTimeoutMs`：许可缺省超时；0 = 无限期
+ *   - `approvalWaitMs`：ask 停等的审批等待上限（B07，默认 120000；超时按 E_APPROVAL_TIMEOUT）
+ *   - `approvalPollMs`：审批结论轮询间隔（默认 1500）
+ *   - `hostApproval`：是否用宿主审批 seam（`ctx.get('approval')`，默认 true）
+ *   - `confirmedBy`：人工批准回写授权行时的确认主体名（single 模式审计用，默认 `op`）
  *
  * @param {Record<string, unknown> | undefined} raw
  */
@@ -64,6 +72,22 @@ export function normalizeConfig(raw) {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? n : fallback;
   };
+  /** 取第一个存在的数组配置（snake_case 与 camelCase 都接受）。 */
+  const tokenList = (...names) => {
+    for (const n of names) {
+      const v = cfg[n];
+      if (Array.isArray(v)) return v.map((x) => String(x));
+    }
+    return undefined;
+  };
+  /** 取第一个存在的字符串配置（snake_case 与 camelCase 都接受）。 */
+  const stringOf = (...names) => {
+    for (const n of names) {
+      const v = cfg[n];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
   return {
     hubUrl,
     // token 优先取配置，其次环境变量，最后 demo 默认值（生产务必换）
@@ -81,15 +105,41 @@ export function normalizeConfig(raw) {
     clientOs: normalizeClientOs(cfg.clientOs),
     workspaceRoot: String(cfg.workspaceRoot ?? process.env.AGENTGUARD_WORKSPACE ?? process.cwd()),
     host: String(cfg.host ?? `${os.hostname()}-dsh`),
-    // D-06 / 绑定策略
-    guardCommands: cfg.guardCommands === true,
+    // B15（T09）：命令纳管**默认开**（用户已拍板）；显式 false 才关闭
+    guardCommands: cfg.guardCommands !== false,
     // D-6 裁决 A2：命令工具按**工具名**判定，名单可配置（默认见 protocol.js）
     commandGuardList: Array.isArray(cfg.commandGuardList) && cfg.commandGuardList.length > 0
       ? cfg.commandGuardList.map((x) => String(x))
       : DEFAULT_COMMAND_TOOLS,
     requireBinding: cfg.requireBinding === true,
+    // AC11：Hub 不可达时命令类按本地策略兜底（默认开；显式 false 恢复"一律 fail-closed"）
+    offlineFallback: cfg.offlineFallback !== false,
+    // B17f：命令三态分级策略的**本地兜底配置**（字段与 spec 10.4.2 同名同义；
+    // 在线时以服务端 CommandPolicy 为准，本地只在服务端不可达/未实现时生效）
+    commandPolicyLocal: {
+      deny_tokens: tokenList('deny_tokens', 'denyTokens'),
+      ask_tokens: tokenList('ask_tokens', 'askTokens'),
+      allow_tokens: tokenList('allow_tokens', 'allowTokens'),
+      unknown_action: stringOf('unknown_action', 'unknownAction'),
+      out_of_list_action: stringOf('out_of_list_action', 'outOfListAction'),
+      readonly_task_command_action: stringOf(
+        'readonly_task_command_action', 'readonlyTaskCommandAction',
+      ),
+      unparsable_action: stringOf('unparsable_action', 'unparsableAction'),
+      risk_tokens_version: stringOf('risk_tokens_version', 'riskTokensVersion', 'RISK_TOKENS_VERSION')
+        ?? RISK_TOKENS_VERSION,
+    },
+    // 策略轮询：0 = 只在握手时拉一次；缺省 5 分钟（发现服务端热更新，AC8）
+    commandPolicyRefreshMs: timeout(cfg.commandPolicyRefreshMs, 300_000),
+    // 是否允许向服务端拉取策略（默认 true；纯离线/演示环境可关）
+    commandPolicyFetch: cfg.commandPolicyFetch !== false,
     // D-05：许可缺省超时（0 = 无限期）
     permitTimeoutMs: timeout(cfg.permitTimeoutMs, 8000),
+    // B07：ask 停等的审批等待上限与轮询间隔
+    approvalWaitMs: num(cfg.approvalWaitMs, 120_000),
+    approvalPollMs: num(cfg.approvalPollMs, 1_500),
+    hostApproval: cfg.hostApproval !== false,
+    confirmedBy: String(cfg.confirmedBy ?? 'op'),
     _detectedOs: detectClientOs(),
   };
 }
@@ -103,6 +153,40 @@ function makeLogger(ctx) {
     else if (level === 'error') console.error(line);
     else if (level === 'warn') console.warn(line);
     else console.log(line);
+  };
+}
+
+/**
+ * 宿主提示通道（B15 验收：DSH 侧提醒须"可感知"）。
+ *
+ * 实测约束（2026-12-09）：本版 DSH 组合里**没有**独立的 notification/toast 宿主服务，
+ * 因此这里做"机会式"适配：若宿主装配了 `notifications` 服务（`notify/push/send/info`
+ * 任一方法），就调它；否则退到插件日志（DSH 的插件日志/输出面板可见）。
+ * **不宣称**已接入原生通知气泡——真实可见性需在装有对应服务的宿主上复验。
+ *
+ * @param {object} ctx
+ * @param {(level: string, msg: string) => void} log
+ * @returns {(msg: string) => void}
+ */
+function makeNotifier(ctx, log) {
+  let service;
+  try {
+    service = typeof ctx?.get === 'function' ? ctx.get('notifications') : undefined;
+  } catch {
+    service = undefined;
+  }
+  const method = service
+    ? ['notify', 'push', 'send', 'info'].find((m) => typeof service[m] === 'function')
+    : undefined;
+  return (msg) => {
+    if (service && method) {
+      try {
+        service[method]({ level: 'warn', source: 'agentguard', message: String(msg) });
+      } catch {
+        /* 宿主通知失败不能影响工具调用 */
+      }
+    }
+    log('warn', msg);
   };
 }
 
@@ -147,16 +231,37 @@ export function apply(ctx, config) {
    */
   const install = () => {
     hub.start();
-    const observability = installObservability(ctx, hub, {
-      baseSessionId,
-      reportEvents: cfg.reportEvents,
-      reportMessages: cfg.reportMessages,
-      logger: log,
-    });
     const rest = new RestClient({
       // D-13：REST 基地址统一 127.0.0.1（禁止 localhost，避免 Windows IPv6）
       baseUrl: normalizeRestBase(process.env.AGENTGUARD_HTTP || restBaseUrlFromWs(cfg.hubUrl)),
       token: cfg.token,
+    });
+    // B17f：命令三态词表的**单一来源**（服务端 CommandPolicy 优先 → 本地 config → 内置默认）。
+    // 拦截层与观测层都通过下面这个 getter 取同一份快照，避免两处词表漂移。
+    const commandPolicy = new CommandPolicyStore({
+      local: cfg.commandPolicyLocal,
+      rest,
+      logger: log,
+      refreshMs: cfg.commandPolicyRefreshMs,
+      fetchEnabled: cfg.commandPolicyFetch,
+      localGuardCommands: cfg.guardCommands,
+      localGuardList: cfg.commandGuardList,
+    });
+    const commandPolicyOf = () => commandPolicy.current();
+    // 决定 2-C：生效的"管不管/管哪些"由 store 单调合并（服务端只能更严），
+    // 因此拦截层与观测层都传**函数**而不是快照值。
+    const guardCommandsOf = () => commandPolicy.effectiveGuardCommands();
+    const commandGuardListOf = () => commandPolicy.effectiveCommandGuardList();
+
+    const observability = installObservability(ctx, hub, {
+      baseSessionId,
+      reportEvents: cfg.reportEvents,
+      reportMessages: cfg.reportMessages,
+      // B15/B17f：命令纳管状态、名单与三态词表必须进审计，且与拦截层同一口径
+      guardCommands: guardCommandsOf,
+      commandGuardList: commandGuardListOf,
+      commandPolicy: commandPolicyOf,
+      logger: log,
     });
     // 会话 -> 绑定 Promise 缓存（resolve 为 taskId；**失败不缓存**，等下次重试）
     const sessionBind = new Map();
@@ -170,11 +275,13 @@ export function apply(ctx, config) {
       if (!sessionId || !cfg.taskId) return Promise.resolve('');
       knownAgents.set(sessionId, agent);
       if (sessionBind.has(sessionId)) return sessionBind.get(sessionId);
+      const title = agent?.session?.title;
       const pending = rest
         .bindSession(sessionId, cfg.taskId, {
           clientOs: cfg.clientOs,
           workspaceRoot: cfg.workspaceRoot,
           host: cfg.host,
+          ...(typeof title === 'string' && title.trim() ? { conversationTitle: title.trim().slice(0, 160) } : {}),
         })
         .then((res) => {
           if (res.ok) {
@@ -230,6 +337,12 @@ export function apply(ctx, config) {
 
     // Hub 每次握手成功（首次 / 重连）都补一次绑定，避免"Hub 后启动 → 永远未绑定"
     const offReady = hub.on('ready', rebindAll);
+    // B17f：握手成功（含重连）时刷新一次命令分级策略（服务端策略可能已热更新）
+    const offReadyPolicy = hub.on('ready', () => {
+      void commandPolicy.refresh();
+    });
+    // 启动即拉一次 + 按间隔轮询（服务端未实现时 404 → 本地兜底，只记一条日志）
+    commandPolicy.start();
 
     // 插件可能在**会话中途**启用，`agent/created` 不会重放；这里给既有 agent 补绑定
     if (cfg.taskId) {
@@ -244,11 +357,22 @@ export function apply(ctx, config) {
       logger: log,
       sessionIdOf,
       ensureBoundOf: ensureBound,
-      // D-06：命令类默认不纳入 B 档；D-02 的绑定校验默认关闭（权威在 Hub）
-      guardCommands: cfg.guardCommands,
-      commandGuardList: cfg.commandGuardList,
+      // B15：命令类**默认纳管**（工具名级）；B07：ask 走停等
+      guardCommands: guardCommandsOf,
+      commandGuardList: commandGuardListOf,
+      // B17f：三态词表（服务端优先/本地兜底）——与观测层同一份快照
+      commandPolicy: commandPolicyOf,
+      // AC11：Hub 不可达时命令类按本地策略兜底
+      offlineFallback: cfg.offlineFallback,
       requireBinding: cfg.requireBinding,
       timeoutMs: cfg.permitTimeoutMs,
+      // B07：审批停等（宿主 approval seam > answerer > Hub 轮询，超时收口）
+      approvalWaitMs: cfg.approvalWaitMs,
+      approvalPollMs: cfg.approvalPollMs,
+      hostApproval: cfg.hostApproval,
+      confirmedBy: cfg.confirmedBy,
+      // B15：宿主提示（宿主通知服务不可用则退到插件日志）
+      notify: makeNotifier(ctx, log),
       // 复用 A 档通道上报 approval_asked / approval_decided
       reportEvent: observability.report,
     });
@@ -256,13 +380,19 @@ export function apply(ctx, config) {
     log(
       'info',
       `[agentguard] 插件已启动：hub=${cfg.hubUrl} session=${baseSessionId} `
-      + `client_os=${cfg.clientOs} workspace=${cfg.workspaceRoot} guardCommands=${cfg.guardCommands}`,
+      + `client_os=${cfg.clientOs} workspace=${cfg.workspaceRoot} `
+      + `guardCommands=${guardCommandsOf() ? 'on' : 'off'} `
+      + `commandGuardList=[${(commandGuardListOf() ?? cfg.commandGuardList).join(',')}] `
+      + `commandPolicy=${commandPolicy.current().source}/${commandPolicy.current().version} `
+      + `approvalWait=${Math.round(cfg.approvalWaitMs / 1000)}s hostApproval=${cfg.hostApproval}`,
     );
     return () => {
       log('info', '[agentguard] 插件卸载中');
       intercept.dispose();
+      commandPolicy.stop();
       if (typeof disposeBind === 'function') disposeBind();
       if (typeof offReady === 'function') offReady();
+      if (typeof offReadyPolicy === 'function') offReadyPolicy();
       observability.dispose();
       hub.stop();
     };

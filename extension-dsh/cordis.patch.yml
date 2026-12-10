@@ -43,12 +43,45 @@
         # workspaceRoot: I:/ict26
         # 宿主标识：缺省 <hostname>-dsh
         # host: my-machine-dsh
-        # ---- D-06 命令工具边界（D-6 裁决 A2：工具名级、名单可配置；默认关闭）----
-        guardCommands: false
+        # ---- B15 / T09：命令工具纳管（**默认开**，工具名级 + 风险特征级）----
+        # 名单内工具请求许可（Hub 用 destructive/risk_tokens 判定），名单外只观测放行；
+        # 命中/放行都通过宿主提示告诉用户"工具名/风险特征/纳管状态/结论"。
+        guardCommands: true
         # 名单外的命令工具直接放行；名单内（guardCommands=true 时）请求许可。
         # 默认值见 src/protocol.js 的 DEFAULT_COMMAND_TOOLS，可按需覆盖：
         # commandGuardList: [pwsh, bash, shell, exec, run, command, terminal]
+        # 关闭方式：guardCommands: false（关闭后仅观测，不宣称拦截）
+        # ---- B17f：命令三态分级策略（本地兜底；在线以服务端 /policy/command-guard 为准）----
+        # 字段与 docs/handoff/COLLAB_LOG.md / spec.md 10.4.2 **同名同义**，缺省即内置默认。
+        # 词表内容不在本文件重复维护；需要离线覆盖时取消注释并填写：
+        # deny_tokens: [rm, rmdir, del, format, shutdown, remove-item, iex]
+        # ask_tokens: [mv, cp, chmod, curl, wget, ssh, install, pip, npm, apt, yum]
+        # allow_tokens: [ls, dir, cat, type, pwd, echo, head, tail, grep, find, "git status"]
+        # 四个默认动作（只影响插件本地兜底/提示，不改写服务端裁决）：
+        # unknown_action: ask            # 名单内未知：allow | ask | deny
+        # out_of_list_action: allow     # 名单外：allow | ask | deny
+        # readonly_task_command_action: ask   # 只读任务跑写类命令：ask | deny
+        # unparsable_action: ask        # 命令串空/不可解析：ask | deny
+        # 词表版本：服务端下发时以服务端为准；本地缺省 dsh-risk-2026-12
+        # risk_tokens_version: dsh-risk-2026-12
+        # 策略拉取：握手（含重连）时拉一次 + 按间隔轮询热更新；0 = 只在握手时拉
+        # commandPolicyRefreshMs: 300000
+        # 纯离线/演示环境可关闭拉取（只用本地/内置词表）
+        # commandPolicyFetch: false
+        # ---- AC11：Hub 不可达时的命令离线兜底（默认开）----
+        # true = 高危命令仍 deny、只读命令 allow、可疑命令走本地人工审批，事件标 offline_fallback；
+        # false = 恢复旧行为（Hub 不可达时一律 fail-closed）。文件类始终 fail-closed。
+        offlineFallback: true
         # ---- 绑定策略：false = 本地不擅自拒绝，交 Hub 裁决（推荐）----
         requireBinding: false
         # ---- D-05 许可缺省超时（毫秒）；0 = 无限期（无损暂停）----
         permitTimeoutMs: 8000
+        # ---- B07 / T03：ask 停等（宿主审批弹窗 > answerer > Hub 轮询，超时收口）----
+        # 审批等待上限（毫秒）：超时按 E_APPROVAL_TIMEOUT 收口，**默认不放行**。
+        approvalWaitMs: 120000
+        # 审批结论轮询间隔（毫秒）：轮询既有授权行 / B05 `GET /approvals/{id}`
+        approvalPollMs: 1500
+        # 是否使用宿主审批 seam（ctx.get('approval')）。false = 只走 answerer/轮询
+        hostApproval: true
+        # 人工批准后回写授权行时的确认主体名（single 模式审计用）
+        confirmedBy: op

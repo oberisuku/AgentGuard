@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
     merkle_root TEXT,
     task_id TEXT,
     permission_basis TEXT,
+    default_hit INTEGER NOT NULL DEFAULT 0,
     authorization_source TEXT,
     head_stage INTEGER,
     head_version INTEGER,
@@ -186,6 +187,16 @@ async def _column_names(db: aiosqlite.Connection, table: str) -> set[str]:
     return {r[1] for r in rows}
 
 
+async def mark_authorization_confirmed(db, auth_id, confirmed_by, principal, provenance, one_time):
+    cursor = await db.execute(
+        "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=?, "
+        "confirmed_by_principal=?, confirmation_provenance=?, one_time=? WHERE id=? "
+        "AND consumed_at IS NULL AND one_time=0 AND suggestion_state IS NULL AND (?=0 OR confirmed=0)",
+        (confirmed_by, time.time(), principal, provenance, int(one_time), auth_id, int(one_time)),
+    )
+    return cursor.rowcount > 0
+
+
 class MessageIdConflict(Exception):
     """同一 message_id 但内容摘要不同（F-007），调用方应返回 409。"""
 
@@ -300,7 +311,32 @@ class AuditStore:
             await db.execute("PRAGMA journal_mode=WAL")
             await db.execute(f"PRAGMA busy_timeout={int(settings.tx_busy_timeout_ms)}")
             await db.execute("PRAGMA synchronous=NORMAL")
-            await db.executescript(_SCHEMA)
+            from .permission_reviews import SCHEMA as review_schema
+
+            from .policy import SCHEMA as policy_schema, initialize_policy
+
+            from .preferences import SCHEMA as preference_schema
+            from .suggestions import SCHEMA as suggestion_schema
+
+            await db.executescript(_SCHEMA + review_schema + policy_schema + preference_schema + suggestion_schema)
+            await initialize_policy(db)
+            await _ensure_columns(db, 'approvals', {
+                'target_type': "TEXT NOT NULL DEFAULT 'file'", 'request_digest': 'TEXT',
+                'call_id': 'TEXT', 'command_basis': 'TEXT', 'consumed_at': 'REAL',
+                'has_digest': 'INTEGER NOT NULL DEFAULT 0',
+            })
+            # The legacy file index also covered command targets. Split their identities.
+            await db.execute('DROP INDEX IF EXISTS idx_approval_waiting')
+            await db.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_waiting_file '
+                'ON approvals(session_id,task_id,agent,operation,path_canonical) '
+                "WHERE state='Waiting' AND target_type='file'"
+            )
+            await db.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_waiting_tool '
+                "ON approvals(session_id,task_id,agent,tool,request_digest,COALESCE(call_id,'')) "
+                "WHERE state='Waiting' AND target_type='tool'"
+            )
 
             # 旧库增量补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
             # 因此新列必须在这里逐列幂等补齐（不重建表、不删旧列）。
@@ -319,6 +355,7 @@ class AuditStore:
             await _ensure_columns(db, "audit_log", {
                 "task_id": "TEXT",
                 "permission_basis": "TEXT",
+                "default_hit": "INTEGER NOT NULL DEFAULT 0",
                 "authorization_source": "TEXT",
                 "head_stage": "INTEGER",
                 "head_version": "INTEGER",
@@ -335,6 +372,7 @@ class AuditStore:
                 "client_os": "TEXT",
                 "workspace_root": "TEXT",
             })
+            await _ensure_columns(db, "task_permissions", {"updated_by": "TEXT", "updated_at": "REAL"})
             await _ensure_columns(db, "task_authorizations", {
                 "session_id": "TEXT",
                 "operation": "TEXT",
@@ -349,6 +387,8 @@ class AuditStore:
                 "confirmed_by_principal": "TEXT",
                 "one_time": "INTEGER NOT NULL DEFAULT 0",
                 "consumed_at": "REAL",
+                "suggestion_state": "TEXT",
+                "grant_scope": "TEXT",
             })
             await _ensure_columns(db, "session_bindings", {
                 "bound_at": "REAL",
@@ -356,6 +396,7 @@ class AuditStore:
                 "client_os": "TEXT",
                 "workspace_root": "TEXT",
                 "host": "TEXT",
+                "conversation_title": "TEXT",
             })
             # session_heads 是新表；补列用于兼容“早期版本已建表但缺字段”的开发库。
             await _ensure_columns(db, "session_heads", {
@@ -378,6 +419,9 @@ class AuditStore:
                 "CREATE INDEX IF NOT EXISTS idx_authz_task_canonical "
                 "ON task_authorizations(task_id, path_canonical)")
 
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_default_hits ON audit_log(task_id,id) WHERE default_hit=1")
+
             # 旧授权回填规范身份；无法确定 client_os 的行标 legacy（M1a）。
             await _backfill_path_canonical(db)
 
@@ -388,9 +432,25 @@ class AuditStore:
                 "VALUES('algo_version','sha256-dup-odd-v1')")
             await db.commit()
 
+    @staticmethod
+    def _observation_key(ev, event_kind: str) -> str | None:
+        # 许可重试必须重新裁决，只有带宿主调用标识的观测事件参与去重。
+        if ev._permit_request or event_kind not in ("tool_result", "fs_write_intent"):
+            return None
+        call_id = ev.payload.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            return None
+        path = ev.payload.get("path") if event_kind == "fs_write_intent" else None
+        if event_kind == "fs_write_intent" and not isinstance(path, str):
+            return None
+        return json.dumps([call_id, path], ensure_ascii=False)
+
     async def apply_event(self, ev, verdict, admitted: bool, audit_rec,
                           tree_json: str | None = None, *,
-                          one_time_authorization_id: int | None = None) -> tuple[int, bool]:
+                          one_time_authorization_id: int | None = None,
+                          command_approval: tuple[int, int] | None = None,
+                          once_preference_id: int | None = None,
+                          managed_suggestion_id: int | None = None) -> tuple[int, bool]:
         """单事务写入：events + admitted + head + audit + snapshot（F-010）。
 
         返回 ``(event_id, deduped)``：
@@ -400,9 +460,35 @@ class AuditStore:
         """
         message_id = str(ev.payload.get("message_id") or "")
         event_kind = getattr(ev.type, "value", str(ev.type))
+        observation_key = self._observation_key(ev, event_kind)
         async with aiosqlite.connect(self.db_path) as db:
             try:
                 await db.execute("BEGIN IMMEDIATE")
+                if observation_key is not None:
+                    async with db.execute(
+                        "SELECT id FROM events WHERE session_id=? AND agent=? AND type=? AND event_id=?",
+                        (ev.session_id, ev.agent.value, event_kind, observation_key),
+                    ) as cursor:
+                        duplicate = await cursor.fetchone()
+                    if duplicate:
+                        await db.commit()
+                        return int(duplicate[0]), True
+
+                if command_approval is not None:
+                    approval_id, version = command_approval
+                    now = time.time()
+                    replay = await db.execute(
+                        "UPDATE approvals SET consumed_at=CASE WHEN scope='once' THEN ? ELSE NULL END "
+                        "WHERE id=? AND state='Approved' AND target_type='tool' AND consumed_at IS NULL "
+                        'AND expires_at>? AND session_id=? '
+                        'AND EXISTS (SELECT 1 FROM session_bindings b WHERE b.session_id=approvals.session_id '
+                        'AND b.task_id=approvals.task_id AND b.principal IS approvals.principal) '
+                        'AND EXISTS (SELECT 1 FROM command_policy WHERE id=1 AND policy_version=?)',
+                        (now, approval_id, now, ev.session_id, version),
+                    )
+                    if replay.rowcount != 1:
+                        raise StoreBusyError('命令审批已使用或失效，请重新申请')
+
                 if one_time_authorization_id is not None:
                     consumed = await db.execute(
                         "UPDATE task_authorizations SET consumed_at=? WHERE id=? "
@@ -413,6 +499,23 @@ class AuditStore:
                         (time.time(), one_time_authorization_id))
                     if consumed.rowcount != 1:
                         raise StoreBusyError("本次授权已使用或失效，请重新申请")
+                if managed_suggestion_id is not None:
+                    async with db.execute(
+                        "SELECT 1 FROM task_authorizations a JOIN session_bindings b "
+                        "ON b.session_id=a.session_id AND b.task_id=a.task_id "
+                        "WHERE a.id=? AND a.session_id=? AND a.confirmed=1 AND a.suggestion_state IS NULL",
+                        (managed_suggestion_id, ev.session_id),
+                    ) as active:
+                        if await active.fetchone() is None:
+                            raise StoreBusyError("建议授权已撤销或会话已变更，请重新申请")
+                if once_preference_id is not None:
+                    consumed = await db.execute(
+                        "UPDATE preferences SET consumed_at=? WHERE id=? AND scope='once' AND consumed_at IS NULL "
+                        "AND session_id=? AND EXISTS(SELECT 1 FROM session_bindings b "
+                        "WHERE b.session_id=preferences.session_id AND b.task_id=preferences.task_id)",
+                        (time.time(), once_preference_id, ev.session_id))
+                    if consumed.rowcount != 1:
+                        raise StoreBusyError("本次偏好已使用或失效，请重新申请")
                 # F-007 幂等：同一会话 + 同一 message_id 只追加一次。
                 if message_id and event_kind == "message_added":
                     dup_cur = await db.execute(
@@ -430,12 +533,12 @@ class AuditStore:
 
                 cur = await db.execute(
                     "INSERT INTO events(session_id,agent,type,timestamp,payload,admitted,"
-                    "client_os,workspace_root,message_id) VALUES(?,?,?,?,?,0,?,?,?)",
+                    "client_os,workspace_root,message_id,event_id) VALUES(?,?,?,?,?,0,?,?,?,?)",
                     (ev.session_id, ev.agent.value, ev.type.value, ev.timestamp,
                      json.dumps(ev.payload, ensure_ascii=False),
                      getattr(ev, "client_os", None),
                      getattr(ev, "workspace_root", None),
-                     message_id or None),
+                     message_id or None, observation_key),
                 )
                 event_id = cur.lastrowid
 
@@ -450,8 +553,8 @@ class AuditStore:
                     await db.execute(
                         "UPDATE events SET admitted=1 WHERE id=?", (event_id,))
                     head_cur = await db.execute(
-                        "SELECT head_stage, head_version FROM session_heads "
-                        "WHERE session_id=?", (ev.session_id,))
+                        "SELECT head_stage,head_version,message_seq,root_hash,last_event_id,state "
+                        "FROM session_heads WHERE session_id=?", (ev.session_id,))
                     head_row = await head_cur.fetchone()
                     seq_cur = await db.execute(
                         "SELECT COUNT(*) FROM events WHERE session_id=? "
@@ -460,31 +563,41 @@ class AuditStore:
                     root = audit_rec.merkle_root or ""
                     now = time.time()
                     if head_row is None:
+                        stage = int(seq == 1)
+                        version = 1
                         await db.execute(
                             "INSERT INTO session_heads(session_id,head_stage,head_version,"
                             "message_seq,root_hash,algo_version,state,reconciled_at,"
                             "last_event_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                            (ev.session_id, 0, 1, seq, root,
+                            (ev.session_id, stage, version, seq, root,
                              "sha256-dup-odd-v1", "ok", now, event_id, now),
                         )
                     else:
-                        old_version = int(head_row[1] or 0)
+                        stage, old_version, old_seq, old_root, old_event, old_state = head_row
+                        if (seq == 1 and old_version == 0 and old_seq == 0 and old_root == ""
+                                and old_event is None and old_state in ("unknown", "ok")):
+                            # Reconcile may have reserved an empty head before the first message.
+                            stage = 1
+                        version = old_version + 1
                         upd = await db.execute(
-                            "UPDATE session_heads SET head_version=?, message_seq=?, "
+                            "UPDATE session_heads SET head_stage=?, head_version=?, message_seq=?, "
                             "root_hash=?, state='ok', last_event_id=?, updated_at=? "
                             "WHERE session_id=? AND head_version=?",
-                            (old_version + 1, seq, root, event_id, now,
+                            (stage, version, seq, root, event_id, now,
                              ev.session_id, old_version),
                         )
                         if upd.rowcount == 0:
                             raise StoreBusyError("head_version 冲突")
+                    audit_rec.head_stage = stage
+                    audit_rec.head_version = version
+                    audit_rec.message_seq = seq
 
                 await db.execute(
                     "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,"
                     "payload,merkle_root,task_id,permission_basis,authorization_source,"
                     "head_stage,head_version,root_version,message_seq,"
-                    "recorded_root_source,error_code,principal,request_id,redacted) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "recorded_root_source,error_code,principal,request_id,redacted,default_hit) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (audit_rec.session_id, audit_rec.agent.value,
                      audit_rec.type.value, audit_rec.timestamp,
                      audit_rec.verdict.value, audit_rec.reason,
@@ -495,7 +608,7 @@ class AuditStore:
                      audit_rec.head_stage, audit_rec.head_version, None,
                      audit_rec.message_seq, audit_rec.recorded_root_source,
                      audit_rec.error_code, audit_rec.principal,
-                     audit_rec.request_id, audit_rec.redacted),
+                     audit_rec.request_id, audit_rec.redacted, audit_rec.default_hit),
                 )
 
                 if admitted and tree_json is not None:
@@ -586,8 +699,8 @@ class AuditStore:
                 "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,"
                 "payload,merkle_root,task_id,permission_basis,authorization_source,"
                 "head_stage,head_version,root_version,message_seq,recorded_root_source,"
-                "error_code,principal,request_id,redacted) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "error_code,principal,request_id,redacted,default_hit) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rec.session_id, rec.agent.value, rec.type.value, rec.timestamp,
                  rec.verdict.value, rec.reason,
                  json.dumps(rec.payload, ensure_ascii=False), rec.merkle_root,
@@ -600,7 +713,7 @@ class AuditStore:
                  getattr(rec, "error_code", None),
                  getattr(rec, "principal", None),
                  getattr(rec, "request_id", None),
-                 getattr(rec, "redacted", 0)),
+                 getattr(rec, "redacted", 0), rec.default_hit),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
@@ -652,11 +765,12 @@ class AuditStore:
             row = await cur.fetchone()
             return dict(row) if row else None
 
-    async def insert_permission(self, task_id: str, path: str, level: str) -> int:
+    async def insert_permission(self, task_id: str, path: str, level: str, *,
+                                updated_by: str | None = None) -> int:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
-                "INSERT INTO task_permissions(task_id,path,level) VALUES(?,?,?)",
-                (task_id, path, level),
+                "INSERT INTO task_permissions(task_id,path,level,updated_by,updated_at) VALUES(?,?,?,?,?)",
+                (task_id, path, level, updated_by, time.time()),
             )
             await db.commit()
             return cur.lastrowid  # type: ignore[return-value]
@@ -889,15 +1003,11 @@ class AuditStore:
         if not confirmed_by:
             return False
         async with aiosqlite.connect(self.db_path) as db:
-            cur = await db.execute(
-                "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=?, "
-                "confirmed_by_principal=?, confirmation_provenance=?, one_time=? WHERE id=? "
-                "AND consumed_at IS NULL AND one_time=0 AND (?=0 OR confirmed=0)",
-                (confirmed_by, time.time(), confirmed_by_principal,
-                 confirmation_provenance, int(one_time), auth_id, int(one_time)),
+            changed = await mark_authorization_confirmed(
+                db, auth_id, confirmed_by, confirmed_by_principal, confirmation_provenance, one_time,
             )
             await db.commit()
-            return cur.rowcount > 0
+            return changed
 
     async def reject_authorization(self, auth_id: int) -> None:
         """拒绝授权：作废该记录（删除方案，design 允许）。"""
@@ -923,7 +1033,12 @@ class AuditStore:
                 await db.execute(
                     "DELETE FROM task_authorizations WHERE task_id=?", (task_id,))
                 await db.execute(
+                    "UPDATE approvals SET state='Cancelled',decided_at=? "
+                    "WHERE task_id=? AND state='Waiting'", (time.time(), task_id))
+                await db.execute(
                     "DELETE FROM session_bindings WHERE task_id=?", (task_id,))
+                await db.execute("DELETE FROM automation_boundaries WHERE task_id=?", (task_id,))
+                await db.execute("DELETE FROM preferences WHERE task_id=?", (task_id,))
                 await db.execute("DELETE FROM tasks WHERE task_id=?", (task_id,))
                 await db.commit()
                 return True
@@ -935,16 +1050,32 @@ class AuditStore:
                            principal: str | None = None,
                            client_os: str | None = None,
                            workspace_root: str | None = None,
-                           host: str | None = None) -> None:
+                           host: str | None = None, *, restrict_owner: bool = False,
+                           conversation_title: str | None = None) -> bool:
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "INSERT OR REPLACE INTO session_bindings("
-                "session_id,task_id,bound_at,principal,client_os,workspace_root,host) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (session_id, task_id, time.time(), principal, client_os,
-                 workspace_root, host),
+            cursor = await db.execute(
+                "INSERT INTO session_bindings(session_id,task_id,bound_at,principal,client_os,"
+                "workspace_root,host,conversation_title) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+                "task_id=excluded.task_id,bound_at=excluded.bound_at,principal=excluded.principal,"
+                "client_os=excluded.client_os,workspace_root=excluded.workspace_root,host=excluded.host, "
+                "conversation_title=CASE WHEN session_bindings.task_id=excluded.task_id "
+                "AND session_bindings.principal IS excluded.principal "
+                "THEN coalesce(excluded.conversation_title,session_bindings.conversation_title) "
+                "ELSE excluded.conversation_title END "
+                "WHERE ?=0 OR session_bindings.principal=excluded.principal OR "
+                "(session_bindings.principal IS NULL AND session_bindings.task_id=excluded.task_id)",
+                (session_id, task_id, time.time(), principal, client_os, workspace_root,
+                 host, conversation_title, int(restrict_owner)),
             )
+            updated = cursor.rowcount == 1
+            if updated:
+                await db.execute(
+                    "UPDATE approvals SET state='Cancelled',decided_at=? "
+                    "WHERE session_id=? AND state='Waiting' AND (task_id<>? OR principal IS NOT ?)",
+                    (time.time(), session_id, task_id, principal),
+                )
             await db.commit()
+            return updated
 
     async def get_binding(self, session_id: str) -> dict | None:
         async with aiosqlite.connect(self.db_path) as db:

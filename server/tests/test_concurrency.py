@@ -54,7 +54,7 @@ async def _same_session():
         m.process_event(_msg("s1", "b", 2.0)),
     )
     assert len(await m.store.list_events("s1")) == 2
-    verify = await m.verify("s1")
+    verify = await m.verify("s1", x_agentguard_token=settings.auth_token)
     assert verify["ok"] is True
     assert verify["head_version"] == 2
 
@@ -70,7 +70,7 @@ async def _different_sessions():
         m.process_event(_msg(f"s{i}", "x", 1.0)) for i in range(3)
     ])
     for i in range(3):
-        assert (await m.verify(f"s{i}"))["ok"] is True
+        assert (await m.verify(f"s{i}", x_agentguard_token=settings.auth_token))["ok"] is True
 
 
 def test_write_coordinator_timeout():

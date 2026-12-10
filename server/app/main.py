@@ -23,16 +23,20 @@ import hashlib
 import json
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 
 from .audit import AuditStore, MessageIdConflict, redact_payload
+from .audit_presentation import build_audit_presentation_router
 from .auth import Principal, require_role, resolve_principal
+from .command_decision import soft_risk_features
 from .config import settings
 from .control import build_router
 from .hub import HubManager
@@ -41,8 +45,13 @@ from .lease import LeaseStore
 from .merkle import MerkleTree
 from .models import (AgentSource, AuditRecord, Event, EventType, Message,
                      PermissionLevel, RollbackRequest, Task, Verdict)
-from .pathutil import PathContext, PathError, canonicalize, resolve_path_context
 from .permission import PermissionService
+from .onboarding import build_onboarding_router
+from .preferences import build_preferences_router
+from .suggestions import build_suggestions_router, submit_suggestion
+from .policy import PolicyService, build_policy_router
+from .session_view import build_session_view_router
+from .permission_reviews import build_review_router, command_replay, request_approval
 from .rules import L1Structure, L2Hash, L4Behavior, L5TaskPermission, RuleEngine
 from .rules.engine import SessionContext
 from .tx import StoreBusyError, WriteCoordinator
@@ -62,6 +71,7 @@ class BindBody(BaseModel):
     client_os: str | None = None
     workspace_root: str | None = None
     host: str | None = None
+    conversation_title: str | None = Field(default=None, max_length=160)
 
 
 class AuthorizeBody(BaseModel):
@@ -82,11 +92,12 @@ class ConfirmBody(BaseModel):
 
 # ---- 全局单例 ----
 store = AuditStore(settings.db_path)
+policy_service = PolicyService(lambda: store)
 permission_service = PermissionService(store)
 engine = RuleEngine(layers=[
     L1Structure(),
     L2Hash(),
-    L4Behavior(rules_path=f"{settings.rules_dir}/agentguard.yaml"),
+    L4Behavior(rules_path=f"{settings.rules_dir}/agentguard.yaml", policy_provider=policy_service.current),
     L5TaskPermission(permission_service),
 ])
 # 每会话运行时上下文（demo 内存；生产应落 Redis/DB）
@@ -137,7 +148,8 @@ def _redact_payload(payload_text: str) -> str:
     return redact_payload(payload_text)
 
 
-async def _check_session_scope(principal: Principal, session_id: str) -> None:
+async def _check_session_scope(principal: Principal, session_id: str, *,
+                               allow_legacy_binding: bool = True) -> None:
     """会话作用域：admin 全量；exec/reader 只能读自己绑定的会话（F-006）。"""
     if "admin" in principal.roles:
         return
@@ -146,7 +158,7 @@ async def _check_session_scope(principal: Principal, session_id: str) -> None:
         raise HTTPException(status_code=403, detail="E_SESSION_SCOPE")
     owner = binding.get("principal")
     # 旧绑定没有 principal 时不阻断（兼容存量），有则必须一致。
-    if owner and owner != principal.subject:
+    if owner != principal.subject and (owner or not allow_legacy_binding):
         raise HTTPException(status_code=403, detail="E_SESSION_SCOPE")
 
 
@@ -166,6 +178,15 @@ async def process_event(ev: Event) -> dict:
 
 
 async def _process_event_locked(ev: Event) -> dict:
+    if ev._principal and "admin" not in ev._principal.roles:
+        binding = await store.get_binding(ev.session_id)
+        if binding and binding.get("principal") != ev._principal.subject:
+            return {"verdict": "block", "error_code": "E_SESSION_SCOPE", "reason": "会话不属于当前执行凭证"}
+
+    if 'soft_risk_tokens' in ev.payload:
+        ev.payload['soft_risk_tokens'] = soft_risk_features(
+            ev.payload['soft_risk_tokens'], policy_service.current())
+
     # F-004：先与已确认存证核对；tampered 状态不允许新事件“洗白”。
     head = await reconcile_session(store, ev.session_id)
     if head.get("state") == "tampered" and settings.integrity_strict:
@@ -188,13 +209,33 @@ async def _process_event_locked(ev: Event) -> dict:
     ctx = _get_ctx(ev.session_id)
     # 缺陷 5：每次事件裁决前重置权限裁决槽位，避免串用上一文件事件的授权依据。
     ctx.extra["permission_decision"] = None
+    ctx.extra["command_decision"] = None
 
     verdict, reasons = await engine.evaluate(ev, ctx)
+    command = ctx.extra["command_decision"]
+    perm = ctx.extra["permission_decision"]
+    command_task_id = None
+    if command and not perm:
+        command_task_id, command.readonly_task = await permission_service.command_task_access(ev.session_id)
+    replay = None
+    if (ev._permit_request and command and perm and perm.task_id
+            and command.action == 'ask' and verdict == Verdict.SUSPICIOUS):
+        replay = await command_replay(store, ev, perm.task_id, command)
+        if replay:
+            verdict = Verdict.OK
+            command.action, command.basis = 'allow', 'command_approval'
+            perm.decision, perm.basis, perm.authorization_source = 'allow', command.basis, 'user'
+            reasons = [command.basis]
+    if command:
+        ev.payload['command_decision'] = command.audit()
+        if 'soft_risk_tokens' in ev.payload:
+            ev.payload['command_decision']['soft_risk_tokens'] = ev.payload['soft_risk_tokens']
 
     # F-007 序号缺口：客户端上报 sequence 时，必须与 head.message_seq+1 对齐；
     # 不连续只记可疑（E_SEQ_GAP），不阻断，避免网络乱序被误熔断。
+    chain_message = ev.type == EventType.MESSAGE_ADDED and not ev.is_reminder
     seq_raw = ev.payload.get("sequence")
-    if ev.type == EventType.MESSAGE_ADDED and seq_raw is not None:
+    if chain_message and seq_raw is not None:
         expected = int(head.get("message_seq") or 0) + 1
         try:
             seq_value = int(seq_raw)
@@ -208,7 +249,7 @@ async def _process_event_locked(ev: Event) -> dict:
 
     # 判定与副作用分离（修复②）：仅最终 verdict 非 BLOCK 的 message_added 进树。
     admitted = False
-    if ev.type == EventType.MESSAGE_ADDED and verdict != Verdict.BLOCK:
+    if chain_message and verdict != Verdict.BLOCK:
         ctx.merkle_tree.add(Message(**ev.payload["message"]))
         admitted = True
 
@@ -220,6 +261,9 @@ async def _process_event_locked(ev: Event) -> dict:
         task_id = perm.task_id if perm else None
         permission_basis = perm.basis if perm else None
         authorization_source = perm.authorization_source if perm else None
+        if command and not perm:
+            task_id = command_task_id
+            permission_basis = command.basis
     else:
         perm = None
         task_id = permission_basis = authorization_source = None
@@ -229,9 +273,11 @@ async def _process_event_locked(ev: Event) -> dict:
         timestamp=ev.timestamp, verdict=verdict, reason=reason_text,
         payload=ev.payload, merkle_root=current_root,
         task_id=task_id,
+        default_hit=bool(perm and perm.default_hit),
         permission_basis=permission_basis,
         authorization_source=authorization_source,
         recorded_root_source="session_head",
+        principal=ev._principal.subject if ev._principal else None,
     )
     tree_json = (
         json.dumps(ctx.merkle_tree.to_dict(), ensure_ascii=False)
@@ -239,8 +285,14 @@ async def _process_event_locked(ev: Event) -> dict:
     )
     try:
         options = {}
+        if replay:
+            options['command_approval'] = (replay['id'], command.policy.policy_version)
         if ev._permit_request and verdict == Verdict.OK and perm and perm.one_time_authorization_id:
             options["one_time_authorization_id"] = perm.one_time_authorization_id
+        if ev._permit_request and verdict == Verdict.OK and perm and perm.managed_suggestion_id:
+            options["managed_suggestion_id"] = perm.managed_suggestion_id
+        if perm and perm.once_preference_id and ev._permit_request:
+            options["once_preference_id"] = perm.once_preference_id
         _event_id, deduped = await store.apply_event(
             ev, verdict, admitted, audit_rec, tree_json, **options)
     except Exception:
@@ -255,7 +307,17 @@ async def _process_event_locked(ev: Event) -> dict:
                 "action": "continue", "deduped": True}
 
     action = "freeze" if verdict == Verdict.BLOCK else "continue"
-    return {"verdict": verdict.value, "reason": reason_text, "action": action}
+    result = {"verdict": verdict.value, "reason": reason_text, "action": action}
+    if ev._permit_request and perm:
+        result['default_hit'] = perm.default_hit
+        if perm.error_code == "E_UNBOUND_SESSION":
+            result.update(error_code=perm.error_code,
+                          hint="请配置任务 ID，并将当前对话的 session_id 绑定到该任务。")
+        if verdict == Verdict.SUSPICIOUS and perm.decision == "ask":
+            approval = await request_approval(store, ev, perm.task_id, command)
+            if approval:
+                result.update(approval)
+    return result
 
 
 # Hub 需要 process_event，但 main 又要用 hub；这里先建 hub 再注册路由。
@@ -267,6 +329,7 @@ hub = HubManager(token=settings.auth_token, event_handler=process_event,
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await store.init()
+    await policy_service.load()
     # F-004：启动先核对所有会话；篡改/超时保持异常，不能因重启而“洗白”。
     await reconcile_all(store)
     # F-011：启动清扫超时未回执的指令，避免“永远停在 sent”。
@@ -361,13 +424,20 @@ async def rollback(req: RollbackRequest, x_agentguard_token: str | None = Header
 
 
 @app.get("/verify/{session_id}")
-async def verify(session_id: str):
+async def verify(session_id: str, x_agentguard_token: str | None = Header(None)):
     """完整性校验：重放 admitted 消息，与明确版本的存证根比对。
 
     F-004 / M5：优先使用 `session_heads` 的根（明确版本 + 消息序号）；
     无 head 时才回退最后一条审计根，并标 `degraded=true`；
     任何 tampered/unknown 状态都不得返回“正常”。
     """
+    principal = _check_auth(x_agentguard_token, roles=("admin", "exec", "reader"))
+    try:
+        await _check_session_scope(principal, session_id, allow_legacy_binding=False)
+    except HTTPException:
+        await store.insert_admin_audit(principal.subject, "verify", session_id, result="denied")
+        raise
+
     events = await store.list_admitted_messages(session_id)
     tree = MerkleTree()
     for e in events:
@@ -395,6 +465,7 @@ async def verify(session_id: str):
     if state in ("tampered", "unknown"):
         ok = False
 
+    await store.insert_admin_audit(principal.subject, "verify", session_id, result="ok")
     return {
         "session_id": session_id,
         "ok": ok,
@@ -476,10 +547,10 @@ async def delete_task(task_id: str,
 async def add_permission(task_id: str, req: PermissionBody,
                          x_agentguard_token: str | None = Header(None)):
     """配置路径权限。任务不存在 -> 404；非法 level -> 422；鉴权 -> 401。"""
-    _check_auth(x_agentguard_token)
+    principal = _check_auth(x_agentguard_token)
     if not await store.get_task(task_id):
         raise HTTPException(status_code=404, detail="task not found")
-    await store.insert_permission(task_id, req.path, req.level.value)
+    await store.insert_permission(task_id, req.path, req.level.value, updated_by=principal.subject)
     return {"ok": True, "task_id": task_id, "path": req.path, "level": req.level.value}
 
 
@@ -491,12 +562,17 @@ async def bind_session(session_id: str, req: BindBody,
     if not session_id.strip() or session_id.startswith("<") or req.task_id.startswith("<"):
         raise HTTPException(status_code=422, detail="E_BIND_PLACEHOLDER")
     if not await store.get_task(req.task_id):
-        raise HTTPException(status_code=404, detail="task not found")
-    await store.bind_session(session_id, req.task_id,
-                             principal=principal.subject,
-                             client_os=req.client_os,
-                             workspace_root=req.workspace_root,
-                             host=req.host)
+        raise HTTPException(404, {"code": "E_TASK_NOT_FOUND", "missing": ["task_id"],
+                                  "hint": "请先建立任务，再绑定当前对话的 session_id。"})
+    bound = await store.bind_session(session_id, req.task_id,
+                                     principal=principal.subject,
+                                     client_os=req.client_os,
+                                     workspace_root=req.workspace_root,
+                                     host=req.host,
+                                     conversation_title=(req.conversation_title or '').strip() or None,
+                                     restrict_owner="admin" not in principal.roles)
+    if not bound:
+        raise HTTPException(403, detail="E_SESSION_SCOPE")
     return {"ok": True, "session_id": session_id, "task_id": req.task_id}
 
 
@@ -520,7 +596,7 @@ async def get_agents(x_agentguard_token: str | None = Header(None)):
 async def authorize(task_id: str, req: AuthorizeBody,
                     x_agentguard_token: str | None = Header(None)):
     """追加授权。任务不存在 -> 404；source=user -> 403；鉴权 -> 401/403。"""
-    _check_auth(x_agentguard_token, roles=("exec", "admin"))
+    principal = _check_auth(x_agentguard_token, roles=("exec", "admin"))
     task = await store.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
@@ -529,30 +605,7 @@ async def authorize(task_id: str, req: AuthorizeBody,
     if req.source == "user":
         raise HTTPException(status_code=403, detail="E_SOURCE_FORBIDDEN")
 
-    # F-009：写入即计算规范身份；重放时与原始相对/绝对写法无关。
-    # 工作区根按「请求 → 会话绑定 → 任务」逐级兜底（与裁决同一函数）。
-    binding = await store.get_binding(req.session_id) if req.session_id else None
-    ctx_or_error = resolve_path_context(
-        {"client_os": req.client_os, "workspace_root": req.workspace_root},
-        binding, task,
-    )
-    path_canonical = None
-    canonical_os = None
-    canonical_root = None
-    if isinstance(ctx_or_error, PathContext):
-        resolved = canonicalize(req.path, ctx_or_error)
-        if not resolved.error_code and not resolved.unresolved:
-            path_canonical = resolved.identity
-            canonical_os = ctx_or_error.os_family
-            canonical_root = ctx_or_error.workspace_root
-
-    auth_id = await store.insert_authorization(
-        task_id, req.path, req.session_id, req.operation, req.source, req.reason,
-        path_canonical=path_canonical, client_os=canonical_os,
-        workspace_root=canonical_root,
-    )
-    return {"ok": True, "task_id": task_id, "path": req.path, "source": req.source,
-            "auth_id": auth_id, "path_canonical": path_canonical}
+    return await submit_suggestion(store, task, req, principal)
 
 
 @app.post("/tasks/{task_id}/authorizations/{auth_id}/confirm")
@@ -616,3 +669,25 @@ async def health():
     # F-017：采集器指标（lazy import，避免 main 启动即依赖 watchdog/psutil）。
     from .collectors.process_sidecar import collector_stats
     return {"status": "ok", "time": time.time(), **collector_stats}
+
+
+@app.get("/ui/auth", include_in_schema=False)
+async def console_auth(response: Response, x_agentguard_token: str | None = Header(None)):
+    principal = _check_auth(x_agentguard_token, roles=("admin", "exec", "reader"))
+    response.headers["Cache-Control"] = "no-store"
+    return {"roles": sorted(principal.roles)}
+
+
+app.include_router(build_review_router(lambda: store, _check_auth))
+app.include_router(build_audit_presentation_router(lambda: store, _check_auth))
+app.include_router(build_session_view_router(lambda: store, _check_auth))
+app.include_router(build_policy_router(policy_service, _check_auth))
+
+
+app.include_router(build_onboarding_router(lambda: store, _check_auth))
+app.include_router(build_suggestions_router(lambda: store, _check_auth))
+app.include_router(build_preferences_router(lambda: store, _check_auth))
+
+
+app.mount("/ui", StaticFiles(directory=Path(__file__).resolve().parent.parent / "web",
+                             html=True), name="web_console")

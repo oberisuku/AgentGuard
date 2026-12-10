@@ -4,6 +4,22 @@ interface PathContext {
   host: string;
 }
 
+/** 审批记录（B05）在客户端的只读视图（契约见 design §2.2.2 ②）。 */
+export interface ApprovalView {
+  approval_id: string | number;
+  session_id?: string;
+  task_id?: string;
+  agent?: string;
+  tool?: string;
+  operation?: 'read' | 'write' | string;
+  target?: string;
+  reason?: string;
+  state?: string; // Waiting | Approved | Rejected | Cancelled | Expired
+  created_at?: number;
+  expires_at?: number;
+  scope?: string;
+}
+
 export class RestClient {
   constructor(private opts: { baseUrl: string; token: string }) {}
 
@@ -34,5 +50,64 @@ export class RestClient {
     });
     if (typeof result.auth_id !== 'number') throw new Error('AgentGuard 授权响应缺少 auth_id');
     return result.auth_id;
+  }
+
+  /** 通用 GET（带 token，8s 超时）。B08/B09 只读查询用。 */
+  private async getJson(path: string, query?: Record<string, string>): Promise<Record<string, unknown>> {
+    let url = this.opts.baseUrl + path;
+    if (query && Object.keys(query).length > 0) {
+      const qs = new URLSearchParams(query).toString();
+      url += (url.includes('?') ? '&' : '?') + qs;
+    }
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { 'X-AgentGuard-Token': this.opts.token },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      const err = new Error(`AgentGuard ${path} 返回 HTTP ${response.status}`) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
+    }
+    return await response.json() as Record<string, unknown>;
+  }
+
+  /** B08：读取单个审批记录（GET /approvals/{id}）。 */
+  async getApproval(approvalId: string): Promise<Record<string, unknown>> {
+    return await this.getJson(`/approvals/${encodeURIComponent(approvalId)}`);
+  }
+
+  /** B08：列出未处理审批（GET /approvals/pending），用于无 approval_id 时兜底匹配。 */
+  async listPendingApprovals(params: { sessionId?: string } = {}): Promise<{ items: ApprovalView[] }> {
+    const query: Record<string, string> = {};
+    if (params.sessionId) query.session_id = params.sessionId;
+    const body = await this.getJson('/approvals/pending', query);
+    const items = Array.isArray(body.items) ? body.items as ApprovalView[] : [];
+    return { items };
+  }
+
+  async countPending(path: '/approvals/pending' | '/denied', sessionId: string): Promise<number> {
+    const query: Record<string, string> = { session_id: sessionId, limit: '100' };
+    if (path === '/denied') query.status = 'pending';
+    let total = 0;
+    for (;;) {
+      const page = await this.getJson(path, query);
+      if (!Array.isArray(page.items)) throw new Error('AgentGuard 查询响应缺少 items');
+      total += page.items.length;
+      if (page.next_cursor == null) return total;
+      const next = String(page.next_cursor);
+      if (query.cursor && Number(next) >= Number(query.cursor)) throw new Error('AgentGuard 分页游标无效');
+      query.cursor = next;
+    }
+  }
+
+  /** B09：健康探测（GET /health），判断 Web/Hub 是否已启动。 */
+  async health(): Promise<boolean> {
+    try {
+      const body = await this.getJson('/health');
+      return body.ok === true || body.status === 'ok';
+    } catch {
+      return false;
+    }
   }
 }

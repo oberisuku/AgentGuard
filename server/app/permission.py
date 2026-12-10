@@ -47,6 +47,9 @@ class Decision:
     error_code: str | None = None  # 可预测错误码（E_PATH_* / E_UNBOUND_SESSION）
     observed: bool = False       # observe 策略：仅观测，不阻断（L5 映射 SUSPICIOUS）
     one_time_authorization_id: int | None = None
+    managed_suggestion_id: int | None = None
+    once_preference_id: int | None = None
+    default_hit: bool = False
 
 
 def _is_pure_relative(raw: str) -> bool:
@@ -99,6 +102,8 @@ class PermissionService:
         subject = path if canonical else normalize_path(path)
 
         def _auth_matches(auth: dict) -> bool:
+            if auth.get("grant_scope"):
+                return canonical and subject == auth.get("path_canonical")
             if not canonical:
                 return fnmatch.fnmatch(subject, normalize_path(auth["path"]))
             stored = auth.get("path_canonical")
@@ -111,23 +116,6 @@ class PermissionService:
             return fnmatch.fnmatchcase(
                 subject, canonicalize_pattern(auth["path"], path_ctx))
 
-        # 授权覆盖：命中任一「有效」授权记录即放行，并记录来源（先于 deny 规则）。
-        # 有效授权须同时满足：会话约束 + 操作约束 + 确认门控 + 路径约束（五重判定）。
-        # M6：只有 confirmed=1 才算有效——source=user 不再自动生效，
-        # 否则“来源写用户”仍会绕过人工确认。
-        for a in auths:
-            one_time = a.get("one_time") == 1
-            if (a.get("session_id") == session_id
-                    and a.get("operation") == operation
-                    and a.get("confirmed") == 1
-                    and (not one_time or (canonical and permit_request and a.get("consumed_at") is None))
-                    and _auth_matches(a)):
-                return Decision(
-                    "allow", basis=f"授权放行：{a['path']}",
-                    authorization_source=a["source"], task_id=task_id,
-                    one_time_authorization_id=a["id"] if one_time else None,
-                )
-
         # 最长前缀匹配权限规则（取命中最长者）。
         best: dict | None = None
         for p in perms:
@@ -139,15 +127,54 @@ class PermissionService:
             if matched and (best is None or len(p["path"]) > len(best["path"])):
                 best = p
 
+        # 授权覆盖：命中任一「有效」授权记录即放行，并记录来源（先于 deny 规则）。
+        # 有效授权须同时满足：会话约束 + 操作约束 + 确认门控 + 路径约束（五重判定）。
+        # M6：只有 confirmed=1 才算有效——source=user 不再自动生效，
+        # 否则“来源写用户”仍会绕过人工确认。
+        for a in auths:
+            one_time = a.get("one_time") == 1
+            if (best and best["level"] == "deny" and a.get("source") == "agent_suggestion"
+                    and a.get("grant_scope") == "session"):
+                continue
+            if ((a.get("session_id") == session_id or a.get("grant_scope") in ("task", "long"))
+                    and a.get("operation") == operation
+                    and a.get("confirmed") == 1
+                    and (not one_time or (canonical and permit_request and a.get("consumed_at") is None))
+                    and _auth_matches(a)):
+                return Decision(
+                    "allow", basis=f"授权放行：{a['path']}",
+                    authorization_source=a["source"], task_id=task_id,
+                    one_time_authorization_id=a["id"] if one_time else None,
+                    managed_suggestion_id=a["id"] if (a.get("source") == "agent_suggestion"
+                                                      and a.get("grant_scope") == "session") else None,
+                )
+
         if best is None:
-            return Decision("deny", basis="无匹配权限规则（安全默认拒绝）", task_id=task_id)
+            return Decision("deny", basis="无匹配权限规则（安全默认拒绝）",
+                            task_id=task_id, default_hit=True)
 
         level = best["level"]
         if level == "deny":
-            return Decision("deny", basis=f"权限禁止：{best['path']}", task_id=task_id)
+            return Decision("deny", basis=f"权限禁止：{best['path']}",
+                            task_id=task_id, default_hit=True)
         if level == "read" and operation == "write":
             return Decision("ask", basis=f"只读路径的写操作需确认：{best['path']}", task_id=task_id)
-        return Decision("allow", basis=f"权限放行（{level}）：{best['path']}", task_id=task_id)
+        return Decision("allow", basis=f"权限放行（{level}）：{best['path']}",
+                        task_id=task_id, default_hit=True)
+
+    async def command_task_access(self, session_id: str) -> tuple[str | None, bool | None]:
+        binding = await self.store.get_binding(session_id)
+        if not binding or not await self.store.get_task(binding['task_id']):
+            return None, None
+        task_id = binding['task_id']
+        if any(rule['level'] == 'write' for rule in await self.store.list_permissions(task_id)):
+            return task_id, False
+        grants = await self.store.list_authorizations(task_id)
+        writable = any(grant['confirmed'] == 1 and grant['operation'] == 'write'
+                       and grant.get('consumed_at') is None
+                       and (grant.get('session_id') == session_id
+                            or grant.get('grant_scope') in ('task', 'long')) for grant in grants)
+        return task_id, not writable
 
     async def _check_legacy(self, operation: str, path: str, session_id: str,
                             task_id: str, task: dict) -> Decision:
@@ -246,9 +273,23 @@ class PermissionService:
 
             perms = await self.store.list_permissions(task_id)
             auths = await self.store.list_authorizations(task_id)
-            return self.resolve(
+            decision = self.resolve(
                 operation, resolved.identity, perms, auths, task_id, session_id,
                 path_ctx=ctx, permit_request=permit_request,
             )
+            if decision.default_hit:
+                from .preferences import effective_preference
+
+                preference = await effective_preference(
+                    self.store, task_id, session_id, resolved.identity, operation, decision,
+                    permit_request=permit_request,
+                )
+                if preference:
+                    return Decision(
+                        preference['behavior'], basis=f"用户偏好 #{preference['id']}",
+                        authorization_source="preference", task_id=task_id,
+                        once_preference_id=preference['id'] if preference['scope'] == 'once' else None,
+                    )
+            return decision
 
         return await self._check_legacy(operation, raw_path, session_id, task_id, task)

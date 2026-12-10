@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from ..command_decision import VERDICTS, classify_command, is_command
 from ..models import Event, EventType, Verdict
 from .engine import LayerResult, SessionContext
 
@@ -37,7 +38,8 @@ class L4Behavior:
       allowed_tools / blocked_tools / sensitive_paths / dangerous_tokens
     """
 
-    def __init__(self, rules_path: str):
+    def __init__(self, rules_path: str, policy_provider=None):
+        self.policy_provider = policy_provider
         self.rules_path = rules_path
         self.allowed_tools: set[str] = set()
         self.blocked_tools: set[str] = set()
@@ -60,15 +62,27 @@ class L4Behavior:
         tool = _as_tool(event.payload.get("tool", ""))
         tool_norm = tool.lower()
 
+        command = None
+        if self.policy_provider and event.type == EventType.TOOL_PRE_EXECUTE:
+            policy = self.policy_provider()
+            if is_command(tool_norm, event.payload, policy):
+                command = classify_command(tool_norm, event.payload, policy)
+                ctx.extra['command_decision'] = command
+
+        def block(reason):
+            if command:
+                command.action, command.basis = 'deny', reason
+            return LayerResult(Verdict.BLOCK, reason)
+
         # 1) 工具名单：TOOL_CALLED 与 TOOL_PRE_EXECUTE 同等对待（修 BUG-1）
         if event.type in (EventType.TOOL_CALLED, EventType.TOOL_PRE_EXECUTE):
             if tool_norm in self.blocked_tools:
-                return LayerResult(Verdict.BLOCK, f"工具在黑名单：{tool}")
+                return block(f"工具在黑名单：{tool}")
             if self.allowed_tools and tool_norm not in self.allowed_tools:
-                return LayerResult(Verdict.BLOCK, f"工具不在白名单：{tool}")
+                return block(f"工具不在白名单：{tool}")
 
         # 2) 高危命令特征（OQ-11 方案 b）：插件上报风险 token，不含原文
-        if event.type == EventType.TOOL_PRE_EXECUTE:
+        if event.type == EventType.TOOL_PRE_EXECUTE and command is None:
             if event.payload.get("destructive") is True:
                 return LayerResult(Verdict.BLOCK, "插件标记为高危命令（destructive=true）")
             risk_tokens = event.payload.get("risk_tokens") or []
@@ -85,6 +99,8 @@ class L4Behavior:
             if isinstance(target, str):
                 for sens in self.sensitive_paths:
                     if sens in target:
-                        return LayerResult(Verdict.BLOCK, f"触碰敏感路径 {sens}：{target}")
+                        return block(f"触碰敏感路径 {sens}：{target}")
 
+        if command:
+            return LayerResult(VERDICTS[command.action], command.basis)
         return LayerResult(Verdict.OK)

@@ -32,6 +32,7 @@ import { apply } from '../src/index.js';
 import { HubClient } from '../src/hub_client.js';
 import { RestClient, restBaseUrlFromWs } from '../src/rest_client.js';
 import { analyzeCommand, installIntercept } from '../src/hooks/intercept.js';
+import { CommandPolicyStore } from '../src/command_policy.js';
 import { detectClientOs } from '../src/protocol.js';
 
 const WS_URL = process.env.AGENTGUARD_WS ?? 'ws://127.0.0.1:8080/ws/agent';
@@ -44,6 +45,12 @@ const AGENT_ID = `e2e-agent-${RUN_ID}`;
 const HOST = `${os.hostname()}-e2e`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 等到 Hub 握手完成（最多 tries×100ms）。 */
+async function waitConnected(hub, tries = 60) {
+  for (let i = 0; i < tries && !hub.connected; i += 1) await sleep(100);
+  return hub.connected === true;
+}
 
 // ---------------------------------------------------------------------------
 // 服务端 REST 小工具（任务/权限/绑定 的创建与清理由本脚本负责）
@@ -71,8 +78,10 @@ async function api(method, p, body) {
 /**
  * 最小 Cordis 上下文桩：只实现本插件用到的 on / effect / logger / get，
  * 另提供 emit / waterfall 模拟 DSH 的事件分发与瀑布式决策链。
+ *
+ * @param {Record<string, any>} [services] `ctx.get(name)` 能取到的服务（如宿主 `approval`）
  */
-function makeFakeCtx() {
+function makeFakeCtx(services = {}) {
   /** @type {Map<string, Function[]>} */
   const listeners = new Map();
   const cleanups = [];
@@ -90,7 +99,7 @@ function makeFakeCtx() {
       cleanups.push(dispose);
       return dispose;
     },
-    get: () => undefined,
+    get: (name) => services[name],
   };
   const emit = (name, ...args) => {
     for (const fn of [...(listeners.get(name) ?? [])]) fn(...args);
@@ -151,6 +160,18 @@ async function checkThrows(label, fn, matcher) {
   }
 }
 
+/** 审计行的 payload 是 JSON 文本（默认还会被脱敏）；这里解析成对象，解析失败给空对象。 */
+function payloadOf(row) {
+  const p = row?.payload;
+  if (!p) return {};
+  if (typeof p === 'object') return p;
+  try {
+    return JSON.parse(String(p));
+  } catch {
+    return {};
+  }
+}
+
 async function main() {
   // 临时工作区：作为 task 的 workspace_root
   const workRoot = await mkdtemp(path.join(os.tmpdir(), 'agentguard-e2e-'));
@@ -190,6 +211,49 @@ async function main() {
       level: 'read',
     });
     check('只读权限 200', () => assert.equal(r.status, 200));
+
+    // -----------------------------------------------------------------------
+    // 决定 4-A（2026-12-09 用户裁决）：把 Windows 常用**只读** cmdlet 写进服务端命令策略。
+    //   动机：真实 DSH 宿主是 Windows+pwsh，`Write-Output`/`Get-ChildItem` 这类只读命令若不在
+    //   `allow_tokens`，B17c 三态上线后会一律落到 `unknown_action=ask` → 读文件也要弹审批。
+    //   本脚本以管理员身份预置策略（生产默认值应由 codex 在 `policy.py` 里补齐）。
+    // -----------------------------------------------------------------------
+    console.log('\n[1.5/8] 决定 4-A：预置服务端命令策略（Windows 只读 cmdlet）');
+    const CMDLET_ALLOW = [
+      'get-childitem', 'get-content', 'get-location', 'get-item', 'get-itemproperty',
+      'get-command', 'get-help', 'get-member', 'get-module', 'get-variable', 'get-alias',
+      'get-history', 'get-date', 'get-process', 'get-service',
+      'select-string', 'select-object', 'measure-object', 'test-path', 'resolve-path',
+      'write-output', 'write-host', 'out-string', 'format-table', 'format-list',
+      'sort-object', 'convertto-json', 'convertfrom-json',
+    ];
+    let policyPreset = false;
+    {
+      const got = await api('GET', '/policy/command-guard');
+      check('B17a 命令策略可读（决定 4-A 的前置）', () => assert.equal(got.status, 200));
+      const current = got.status === 200 ? (got.body?.policy ?? got.body) : null;
+      const currentAllow = current?.allow_tokens ?? [];
+      const allow = [...new Set([...currentAllow, ...CMDLET_ALLOW])];
+      // 服务端默认词表已含 cmdlet（codex 已补 4-A）时不再 PUT，避免污染策略审计；
+      // 缺的时候才预置，并在断言里如实说明"靠预置才过"。
+      const needPreset = allow.length !== currentAllow.length;
+      if (needPreset) {
+        const put = await api('PUT', '/policy/command-guard', {
+          policy: { ...current, allow_tokens: allow },
+          updated_by: 'e2e-admin',
+        });
+        check('预置策略写入成功（allow_tokens 含 Windows 只读 cmdlet）', () => {
+          assert.equal(put.status, 200);
+          const body = put.body?.policy ?? put.body;
+          assert.ok((body?.allow_tokens ?? []).includes('write-output'));
+          assert.ok((body?.allow_tokens ?? []).includes('get-childitem'));
+        });
+        policyPreset = put.status === 200;
+      } else {
+        console.log('  服务端默认词表已含 Windows 只读 cmdlet（决定 4-A），无需预置');
+        policyPreset = true;
+      }
+    }
 
     console.log('\n[2/8] 装配插件并握手');
     fake = makeFakeCtx();
@@ -269,8 +333,9 @@ async function main() {
       /熔断|拒绝/,
     );
 
-    // 三条审批路径各自注入答案，使交互终端和 CI 使用同一套断言。
-    console.log('\n[5.5/8] D-13：审批闭环（n = 拒绝；y = 放行；confirm 失败 = 拒绝）');
+    // 审批闭环（B05 已交付：真实 `GET /approvals/{id}` + `POST /approvals/{id}/decide`）。
+    // 口径：插件**只等待/轮询**、绝不调用 decide；"批准/拒绝"由网页/CLI 发出（本脚本扮演管理员）。
+    console.log('\n[5.5/8] 审批停等（B05 真实端点）：终端拒绝 / 管理员批准 / 管理员拒绝');
     const rest3 = new RestClient({ baseUrl: HTTP_BASE, token: TOKEN });
     const hub3 = new HubClient({
       hubUrl: WS_URL,
@@ -287,19 +352,27 @@ async function main() {
     for (let i = 0; i < 60 && !hub3.connected; i += 1) await sleep(100);
     check('确认闭环实例已握手', () => assert.equal(hub3.connected, true));
 
+    // 记录插件从 permit_response 拿到的 approval_id（B05 契约：ask 时回传）
+    const approvalIds = [];
+    const origPermit3 = hub3.requestPermit.bind(hub3);
+    hub3.requestPermit = async (req) => {
+      const res = await origPermit3(req);
+      if (res?.approvalId) approvalIds.push(res.approvalId);
+      return res;
+    };
+    const waitApprovalId = async (from) => {
+      for (let i = 0; i < 160 && approvalIds.length <= from; i += 1) await sleep(50);
+      return approvalIds.at(-1) ?? null;
+    };
+
+    // (a) 人对着终端说 n：插件报"被拒绝"，且**不代管理员 decide**（审批仍 Waiting）
     const ctxN = makeFakeCtx();
     let rejectCount = 0;
-    const decisionsN = [];
-    const interceptN = installIntercept(ctxN.ctx, hub3, {
-      createAuthorization: (...args) => rest3.createAuthorization(...args),
-      confirmAuthorization: async (...args) => {
-        const result = await rest3.confirmAuthorization(...args);
-        decisionsN.push({ action: args[2], ok: result.ok });
-        return result;
-      },
-    }, {
+    const interceptN = installIntercept(ctxN.ctx, hub3, rest3, {
+      logger: () => {},
       sessionIdOf: () => sessionId,
       ensureBoundOf: async () => TASK_ID,
+      hostApproval: false,
       escalate: async () => {
         rejectCount += 1;
         return 'reject';
@@ -311,16 +384,19 @@ async function main() {
         () => ctxN.waterfall('tools/pre-execute', { kind: 'allow' }, {
           name: 'write', arguments: { path: readOnlyWritePath, content: 'x' }, agent, callId: 'c-ro',
         }),
-        /AgentGuard 授权被拒绝/,
+        /AgentGuard (授权|审批)被拒绝/,
       );
-      check('D-13 n：进入审批一次，Hub 只收到拒绝', () => {
-        assert.equal(rejectCount, 1);
-        assert.deepEqual(decisionsN, [{ action: 'reject', ok: true }]);
+      check('D-13 n：确实进入审批一次', () => assert.equal(rejectCount, 1));
+      const stN = await rest3.getApproval(approvalIds.at(-1));
+      check('D-13 n：插件不自批（审批仍 Waiting，留给 Web/CLI 处理）', () => {
+        assert.equal(stN.ok, true);
+        assert.equal(stN.state, 'Waiting');
       });
     } finally {
       interceptN.dispose();
     }
 
+    // (b) 管理员（Web #/approvals / CLI）先批准 → 插件轮询到 Approved → 重放 allow
     const confirmPath = path.join(readOnlyDir, 'c.txt');
     await writeFile(confirmPath, 'ro target\n', 'utf8');
     const ctxY = makeFakeCtx();
@@ -328,18 +404,36 @@ async function main() {
       logger: () => {},
       sessionIdOf: () => sessionId,
       ensureBoundOf: async () => TASK_ID,
-      escalate: async () => 'confirm',
+      hostApproval: false,
+      // 插件侧无人应答：结论只能来自 Hub 审批（模拟"Web 控制台先到者"）
+      answerer: async () => 'unavailable',
+      approvalWaitMs: 8000,
+      approvalPollMs: 100,
       timeoutMs: 8000,
     });
-    const yDecision = await ctxY.waterfall('tools/pre-execute', { kind: 'allow' }, {
+    const beforeY = approvalIds.length;
+    const pendingY = ctxY.waterfall('tools/pre-execute', { kind: 'allow' }, {
       name: 'write', arguments: { path: confirmPath, content: 'y' }, agent, callId: 'c-y',
     });
-    check('D-13 y：确认后放行（next() → allow）', () => assert.deepEqual(yDecision, { kind: 'allow' }));
-    // 未确认的授权不生效，所以"重放 permit = allow"即证明授权行 confirmed=1
-    const afterConfirm = await hub3.requestPermit({
-      sessionId, tool: 'write', path: confirmPath, operation: 'write',
+    const approvalY = await waitApprovalId(beforeY);
+    check('D-13 y：permit_response 回传 approval_id', () => assert.ok(approvalY, '缺少 approval_id'));
+    const decideY = await api('POST', `/approvals/${encodeURIComponent(String(approvalY))}/decide`, {
+      action: 'approve', scope: 'once', confirmed_by: 'web-operator',
     });
-    check('D-13 y：授权行已生效（重放 permit = allow）', () => assert.equal(afterConfirm.decision, 'allow'));
+    check('D-13 y：管理员批准 200 → Approved', () => {
+      assert.equal(decideY.status, 200);
+      assert.equal(decideY.body?.state, 'Approved');
+    });
+    const yDecision = await pendingY;
+    check('D-13 y：批准后插件重放 allow → 工具执行', () => assert.deepEqual(yDecision, { kind: 'allow' }));
+    // scope=once 是一次性放行：插件重放时已被消费，**不能**用重放 permit 再验一次。
+    // 用真实审批单状态验证"确实落地为 once 授权"。
+    const stY = await rest3.getApproval(approvalY);
+    check('D-13 y：审批落地为一次性（scope=once，已消费）', () => {
+      assert.equal(stY.ok, true);
+      assert.equal(stY.state, 'Approved');
+      assert.equal(stY.item?.scope, 'once');
+    });
     check('D-13 REST 基地址不使用 localhost', () => {
       assert.equal(restBaseUrlFromWs('ws://localhost:8080/ws/agent'), 'http://127.0.0.1:8080');
       assert.equal(new RestClient({ baseUrl: 'http://localhost:8080', token: 'x' }).baseUrl,
@@ -347,36 +441,256 @@ async function main() {
     });
     interceptY.dispose();
 
-    // 故障注入：createAuthorization 正常，confirm 网络失败 → 必须保持拒绝
-    const faultRest = {
-      createAuthorization: (...a) => rest3.createAuthorization(...a),
-      confirmAuthorization: async () => ({
-        ok: false, error_code: 'E_CONFIRM_FAILED', reason: 'injected network failure',
-      }),
-    };
-    const ctxFault = makeFakeCtx();
-    installIntercept(ctxFault.ctx, hub3, faultRest, {
+    // (c) 管理员拒绝 → 插件轮询到 Rejected → 工具不执行
+    const rejectPath = path.join(readOnlyDir, 'd.txt');
+    await writeFile(rejectPath, 'ro reject\n', 'utf8');
+    const ctxR = makeFakeCtx();
+    const interceptR = installIntercept(ctxR.ctx, hub3, rest3, {
       logger: () => {},
       sessionIdOf: () => sessionId,
       ensureBoundOf: async () => TASK_ID,
-      escalate: async () => 'confirm',
-      timeoutMs: 8000,
+      hostApproval: false,
+      answerer: async () => 'unavailable',
+      approvalWaitMs: 8000,
+      approvalPollMs: 100,
     });
-    await checkThrows(
-      'D-13 故障注入：confirm 失败 → E_CONFIRM_FAILED 且工具未执行',
-      () => ctxFault.waterfall('tools/pre-execute', { kind: 'allow' }, {
-        name: 'write', arguments: { path: path.join(readOnlyDir, 'd.txt'), content: 'z' }, agent, callId: 'c-fault',
-      }),
-      /E_CONFIRM_FAILED/,
-    );
+    const beforeR = approvalIds.length;
+    const pendingR = ctxR.waterfall('tools/pre-execute', { kind: 'allow' }, {
+      name: 'write', arguments: { path: rejectPath, content: 'z' }, agent, callId: 'c-reject-web',
+    });
+    const approvalR = await waitApprovalId(beforeR);
+    const decideR = await api('POST', `/approvals/${encodeURIComponent(String(approvalR))}/decide`, {
+      action: 'reject', reason: '演示：管理员拒绝', confirmed_by: 'web-operator',
+    });
+    check('D-13 Web 拒绝 200 → Rejected', () => {
+      assert.equal(decideR.status, 200);
+      assert.equal(decideR.body?.state, 'Rejected');
+    });
+    await checkThrows('D-13 Web 拒绝 → 工具不执行', () => pendingR, /审批被拒绝/);
+    interceptR.dispose();
     hub3.stop();
 
-    console.log('\n[6/8] 命令类默认不纳入 B 档（D-06）；危险特征只报结论');
+    // -----------------------------------------------------------------------
+    // B07（T03）：ask 的**动作边界停等**（真 Hub + 真插件装配）
+    //   5.6 宿主审批 seam（人工在宿主点批准）：B05 世界里最终放行仍取决于 Hub 审批落地
+    //   5.7 B05 五态映射（真实 `GET /approvals/{id}`）
+    //   5.8 超时收口：E_APPROVAL_TIMEOUT，工具不执行、审批不生效
+    // -----------------------------------------------------------------------
+    console.log('\n[5.6/8] B07：宿主审批 seam（人工点批准）+ Hub 审批落地 → 重放放行');
+    const bootClient = async (name) => {
+      const h = new HubClient({
+        hubUrl: WS_URL,
+        token: TOKEN,
+        agentName: name,
+        heartbeatMs: 2000,
+        clientOs: CLIENT_OS,
+        workspaceRoot: workRoot,
+        host: HOST,
+        permitTimeoutMs: 8000,
+        logger: () => {},
+      });
+      h.start();
+      await waitConnected(h);
+      return h;
+    };
+    const bindSession = async (sid) => {
+      const r0 = await api('POST', `/sessions/${encodeURIComponent(sid)}/bind`, {
+        task_id: TASK_ID, client_os: CLIENT_OS, workspace_root: workRoot, host: HOST,
+      });
+      return r0.status;
+    };
+
+    {
+      // 宿主 seam 返回 `allowed-once` = "人对着宿主界面点了批准"。
+      // B05 世界里最终放行仍取决于 Hub 审批（管理员 decide），所以用 deferred 控制先后：
+      // 先让管理员批准，再放行宿主 seam → 插件按"人工已批准"收口并重放。
+      // 轮询间隔调大，避免 Hub 轮询抢在宿主 seam 之前（否则审计会是 by=hub 而非 by=host）。
+      let releaseHost;
+      const hostGate = new Promise((resolve) => { releaseHost = resolve; });
+      const fakeB07 = makeFakeCtx({
+        approval: { request: async () => { await hostGate; return 'allowed-once'; } },
+      });
+      const b07 = apply(fakeB07.ctx, {
+        hubUrl: WS_URL,
+        token: TOKEN,
+        agentName: 'dsh-b07',
+        heartbeatMs: 2000,
+        reportEvents: true,
+        taskId: TASK_ID,
+        clientOs: CLIENT_OS,
+        workspaceRoot: workRoot,
+        host: HOST,
+        approvalWaitMs: 8000,
+        approvalPollMs: 60_000,
+      });
+      const connectedB07 = await waitConnected(b07.hub);
+      check('B07 实例已握手', () => assert.equal(connectedB07, true));
+      const agentB07 = { id: `${AGENT_ID}-b07`, session: { id: `${AGENT_ID}-b07` } };
+      const b07Session = `${b07.baseSessionId}:${agentB07.id}`;
+      const bindB07 = await bindSession(b07Session);
+      check('B07 会话绑定 200', () => assert.equal(bindB07, 200));
+      fakeB07.emit('agent/created', { agent: agentB07, source: 'fresh' });
+
+      // 记录插件拿到的 approval_id（宿主 seam 在等，审批单此时已建好）
+      const idsB07 = [];
+      const origB07Permit = b07.hub.requestPermit.bind(b07.hub);
+      b07.hub.requestPermit = async (req) => {
+        const res = await origB07Permit(req);
+        if (res?.approvalId) idsB07.push(res.approvalId);
+        return res;
+      };
+
+      const hostPath = path.join(readOnlyDir, 'h.txt');
+      await writeFile(hostPath, 'host approval\n', 'utf8');
+      const pendingHost = fakeB07.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'write', arguments: { path: hostPath, content: 'hi' }, agent: agentB07, callId: 'c-b07-host',
+      });
+      for (let i = 0; i < 160 && idsB07.length === 0; i += 1) await sleep(50);
+      check('B07 停等期间已建立 Hub 审批单（approval_id 回传）', () => assert.ok(idsB07.at(-1)));
+      const decideHost = await api('POST', `/approvals/${encodeURIComponent(String(idsB07.at(-1)))}/decide`, {
+        action: 'approve', scope: 'once', confirmed_by: 'host-op',
+      });
+      check('B07 管理员批准 200 → Approved', () => {
+        assert.equal(decideHost.status, 200);
+        assert.equal(decideHost.body?.state, 'Approved');
+      });
+      // 现在放行宿主 seam：插件按"人工已批准"→重放 permit（审批已落地）→ 放行
+      releaseHost();
+      const hostDecision = await pendingHost;
+      check('B07 宿主批准 → 工具继续执行', () => assert.deepEqual(hostDecision, { kind: 'allow' }));
+      fakeB07.emit('tools/result', { name: 'write', agent: agentB07, callId: 'c-b07-host' },
+        { content: [{ type: 'text', text: 'ok' }], isError: false });
+
+      // 一次性（scope=once）授权在插件重放时已被消费，故用审批单状态而不是"再重放一次"来断言
+      const stHost = await rest3.getApproval(idsB07.at(-1));
+      check('B07 宿主批准 → 审批落地为一次性放行', () => {
+        assert.equal(stHost.ok, true);
+        assert.equal(stHost.state, 'Approved');
+        assert.equal(stHost.item?.scope, 'once');
+      });
+
+      await sleep(600);
+      const b07Audit = await api('GET', `/audit/${encodeURIComponent(b07Session)}?limit=100&include_payload=true`);
+      const b07Rows = Array.isArray(b07Audit.body) ? b07Audit.body : [];
+      const b07Types = new Set(b07Rows.map((r) => r.type));
+      check('B07 审计含 approval_asked', () => assert.ok(b07Types.has('approval_asked')));
+      const askedRow = b07Rows.find((r) => r.type === 'approval_asked');
+      check('B07 approval_asked 如实标注"停等中"（waiting=true）',
+        () => assert.equal(payloadOf(askedRow).waiting, true));
+      check('B07 审计含 approval_decided(allow, by=host)', () => {
+        const row = b07Rows.find((r) => r.type === 'approval_decided' && payloadOf(r).decision === 'allow');
+        assert.ok(row, '缺少 approval_decided');
+        assert.equal(payloadOf(row).by, 'host');
+      });
+      try {
+        b07.hub.stop();
+      } catch {
+        /* 忽略 */
+      }
+    }
+
+    console.log('\n[5.7/8] B05 五态映射（真实 GET /approvals/{id}，插件轮询侧解析）');
+    {
+      const stApproved = await rest3.getApproval(approvalY);
+      const stRejected = await rest3.getApproval(approvalR);
+      const stMissing = await rest3.getApproval(99_999_999);
+      check('B05 已批准 → Approved', () => {
+        assert.equal(stApproved.ok, true);
+        assert.equal(stApproved.state, 'Approved');
+      });
+      check('B05 已拒绝 → Rejected', () => {
+        assert.equal(stRejected.ok, true);
+        assert.equal(stRejected.state, 'Rejected');
+      });
+      check('B05 审批不存在 → 404 结构化错误（按拒绝收口，不误放行）', () => {
+        assert.equal(stMissing.ok, false);
+        assert.equal(stMissing.error_code, 'E_NOT_FOUND');
+      });
+
+      // "Web 先到者"路径的审计：插件如实记 by=hub（不是插件自己 decide 的 by=user）
+      await sleep(300);
+      const auditHub = await api('GET',
+        `/audit/${encodeURIComponent(sessionId)}?limit=200&include_payload=true`);
+      const rowsHub = Array.isArray(auditHub.body) ? auditHub.body : [];
+      check('B07 Web 先到者：审计 approval_decided(allow, by=hub)', () => {
+        const row = rowsHub.find((r) => r.type === 'approval_decided'
+          && payloadOf(r).decision === 'allow' && payloadOf(r).by === 'hub');
+        assert.ok(row, '缺少 by=hub 的 approval_decided（插件可能自批或未轮询到）');
+      });
+    }
+
+    console.log('\n[5.8/8] B07：超时收口（E_APPROVAL_TIMEOUT，不放行）');
+    {
+      const hubT = await bootClient('dsh-timeout');
+      const sessionT = `dsh-timeout-${RUN_ID}`;
+      await bindSession(sessionT);
+      const restT = new RestClient({ baseUrl: HTTP_BASE, token: TOKEN });
+      const ctxT = makeFakeCtx();
+      const noticesT = [];
+      installIntercept(ctxT.ctx, hubT, restT, {
+        logger: () => {},
+        sessionIdOf: () => sessionT,
+        ensureBoundOf: async () => TASK_ID,
+        approvalWaitMs: 400,
+        approvalPollMs: 50,
+        hostApproval: false,
+        answerer: async () => 'unavailable',
+        notify: (m) => noticesT.push(m),
+        reportEvent: (type, payload) => hubT.sendEvent({
+          session_id: sessionT, agent: 'dsh', type, timestamp: Date.now() / 1000, payload,
+        }),
+      });
+      const timeoutPath = path.join(readOnlyDir, 't.txt');
+      await writeFile(timeoutPath, 'timeout\n', 'utf8');
+      await checkThrows(
+        'B07 超时 → E_APPROVAL_TIMEOUT 且工具未执行',
+        () => ctxT.waterfall('tools/pre-execute', { kind: 'allow' }, {
+          name: 'write', arguments: { path: timeoutPath, content: 'no' }, agent, callId: 'c-b07-timeout',
+        }),
+        /E_APPROVAL_TIMEOUT/,
+      );
+      check('B07 超时给可感知提示', () => assert.ok(noticesT.some((m) => m.includes('#/approvals'))));
+      const replayT = await hubT.requestPermit({
+        sessionId: sessionT, tool: 'write', path: timeoutPath, operation: 'write',
+      });
+      check('B07 超时后审批未生效（重放 permit 仍 ask）', () => assert.equal(replayT.decision, 'ask'));
+      await sleep(400);
+      const auditT = await api('GET', `/audit/${encodeURIComponent(sessionT)}?limit=100&include_payload=true`);
+      const rowsT = Array.isArray(auditT.body) ? auditT.body : [];
+      check('B07 超时审计 decided(deny, by=timeout)', () => {
+        const row = rowsT.find((r) => r.type === 'approval_decided');
+        assert.ok(row, '缺少 approval_decided');
+        const p = payloadOf(row);
+        assert.equal(p.decision, 'deny');
+        assert.equal(p.by, 'timeout');
+        assert.equal(p.error_code, 'E_APPROVAL_TIMEOUT');
+      });
+      hubT.stop();
+    }
+
+    console.log('\n[6/8] B15：命令工具默认纳管（工具名级 + 风险特征），名单外仅放行');
     const beforeCmd = permitCount;
-    const cmdExec = { name: 'pwsh', arguments: { command: 'rm -rf ./tmp' }, agent, callId: 'c-cmd' };
-    const cmdDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, cmdExec);
-    check('guardCommands=false 时命令工具直接 next()', () => assert.deepEqual(cmdDecision, { kind: 'allow' }));
-    check('命令工具未发 permit', () => assert.equal(permitCount, beforeCmd));
+    const inListExec = { name: 'pwsh', arguments: { command: 'echo hi' }, agent, callId: 'c-cmd-ok' };
+    const inListDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, inListExec);
+    check('默认纳管：名单内命令工具请求了许可', () => assert.equal(permitCount, beforeCmd + 1));
+    check('默认纳管：命令由 Hub 裁决后放行（echo hi）', () => assert.deepEqual(inListDecision, { kind: 'allow' }));
+
+    const beforeRisky = permitCount;
+    await checkThrows(
+      '默认纳管：rm -rf 被 Hub L4 拒绝（高危特征）',
+      () => fake.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'pwsh', arguments: { command: 'rm -rf ./tmp' }, agent, callId: 'c-cmd-risky',
+      }),
+      /熔断/,
+    );
+    check('高危命令也走了 permit（纳管成立）', () => assert.equal(permitCount, beforeRisky + 1));
+
+    const beforeOut = permitCount;
+    const outListExec = { name: 'npm', arguments: { script: 'build' }, agent, callId: 'c-cmd-out' };
+    const outListDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, outListExec);
+    check('名单外命令工具不发许可（工具名级边界）', () => assert.equal(permitCount, beforeOut));
+    check('名单外命令工具直接放行', () => assert.deepEqual(outListDecision, { kind: 'allow' }));
+
     check('本地分词命中危险 token', () => {
       const a = analyzeCommand({ command: 'rm -rf ./tmp' });
       assert.equal(a.destructive, true);
@@ -387,6 +701,413 @@ async function main() {
       assert.ok(a.riskTokens.includes('curl'));
       assert.ok(!JSON.stringify(a).includes('evil.example'));
     });
+
+    // -----------------------------------------------------------------------
+    // B17f：三态词表对齐 + 引号/参数位误报修复 + permit 帧三态字段（真 Hub）
+    //   - 抓线上 `permit_request` 帧（`_sendRaw` 是唯一发送点，只记录、不改行为）；
+    //   - `echo "rm"` / `grep 'del' f` / `Write-Output 'remove-item'` 必须**不被误熔断**；
+    //   - 危险命令（命令位 rm）仍必须 deny（不因误报修复而放过）。
+    // -----------------------------------------------------------------------
+    console.log('\n[6.5/8] B17f：三态词表 / 误报修复 / permit 帧三态字段');
+    const wirePermits = [];
+    const origSendRaw = hub._sendRaw.bind(hub);
+    hub._sendRaw = (msg) => {
+      if (msg?.type === 'permit_request') wirePermits.push({ ...msg });
+      return origSendRaw(msg);
+    };
+
+    const echoExec = { name: 'pwsh', arguments: { command: 'echo "rm"' }, agent, callId: 'c-b17f-echo' };
+    const echoDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, echoExec);
+    check('B17f echo "rm" 未被误熔断（真 Hub allow）', () => assert.deepEqual(echoDecision, { kind: 'allow' }));
+    const echoFrame = wirePermits.at(-1) ?? {};
+    check('B17f permit 帧带 command_guard/in_guard_list/risk_tokens_version/parsed/call_id', () => {
+      assert.equal(echoFrame.command_guard, 'on');
+      assert.equal(echoFrame.in_guard_list, true);
+      assert.equal(echoFrame.risk_tokens_version, 'dsh-risk-2026-12');
+      assert.equal(echoFrame.parsed, true);
+      assert.equal(echoFrame.call_id, 'c-b17f-echo');
+    });
+    check('B17f 引号字面量不进 risk_tokens（rm 只作 soft 证据、destructive=false）', () => {
+      assert.deepEqual(echoFrame.risk_tokens, ['echo']);
+      assert.deepEqual(echoFrame.soft_risk_tokens, ['rm']);
+      assert.equal(echoFrame.destructive, false);
+    });
+    check('B17f permit 帧不含命令原文', () => {
+      assert.ok(!JSON.stringify(echoFrame).includes('echo "rm"'));
+    });
+
+    const grepExec = { name: 'pwsh', arguments: { command: "grep 'del' file.txt" }, agent, callId: 'c-b17f-grep' };
+    const grepDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, grepExec);
+    check("B17f grep 'del' file 未被误熔断（真 Hub allow）", () => assert.deepEqual(grepDecision, { kind: 'allow' }));
+    check("B17f grep 'del' 的 del 不进 risk_tokens（软证据）", () => {
+      const frame = wirePermits.at(-1) ?? {};
+      assert.ok(!(frame.risk_tokens ?? []).includes('del'));
+      assert.ok((frame.soft_risk_tokens ?? []).includes('del'));
+      assert.equal(frame.destructive, false);
+    });
+
+    const writeOutputExec = {
+      name: 'pwsh', arguments: { command: "Write-Output 'remove-item'" }, agent, callId: 'c-b17f-wo',
+    };
+    if (policyPreset) {
+      const writeOutputDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, writeOutputExec);
+      check("B17f 真机回归：Write-Output 'remove-item' 未被误熔断（决定 4-A 词表生效）",
+        () => assert.deepEqual(writeOutputDecision, { kind: 'allow' }));
+      check('B17f Write-Output 帧 destructive=false 且 remove-item 不进 risk_tokens', () => {
+        const frame = wirePermits.at(-1) ?? {};
+        assert.equal(frame.destructive, false);
+        assert.ok(!(frame.risk_tokens ?? []).includes('remove-item'));
+        assert.ok((frame.soft_risk_tokens ?? []).includes('remove-item'));
+      });
+    } else {
+      // 没有策略端点就无法把 cmdlet 写进服务端 allow_tokens；如实跳过，不伪造结果
+      console.log('  ⚠ 跳过 Write-Output 放行断言：命令策略预置失败（缺 B17a 端点）');
+    }
+
+    const beforeB17fDeny = wirePermits.length;
+    await checkThrows(
+      'B17f 危险命令（命令位 rm）仍被真 Hub 拒绝（不因误报修复被放过）',
+      () => fake.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'pwsh', arguments: { command: 'rm -rf ./tmp' }, agent, callId: 'c-b17f-rm',
+      }),
+      /熔断/,
+    );
+    check('B17f 危险命令帧 destructive=true 且 risk_tokens 含 rm', () => {
+      assert.ok(wirePermits.length > beforeB17fDeny);
+      const frame = wirePermits.at(-1) ?? {};
+      assert.equal(frame.destructive, true);
+      assert.ok((frame.risk_tokens ?? []).includes('rm'));
+      assert.equal(frame.call_id, 'c-b17f-rm');
+    });
+
+    // 不可解析命令：帧必须带 parsed=false。服务端三态（B17c）交付前按旧语义裁决，
+    // 因此这里只断言"帧如实上报 + 有裁决"，不预判 allow/ask。
+    const emptyPermit = await hub.requestPermit({
+      sessionId,
+      tool: 'pwsh',
+      args: { command: '' },
+      callId: 'c-b17f-empty',
+      destructive: false,
+      riskTokens: [],
+      softRiskTokens: [],
+      commandGuard: 'on',
+      inGuardList: true,
+      riskTokensVersion: 'dsh-risk-2026-12',
+      parsed: false,
+    });
+    check('B17f 不可解析命令帧带 parsed=false（裁决随 B17c 三态生效）', () => {
+      assert.equal(wirePermits.at(-1)?.parsed, false);
+      assert.ok(['allow', 'ask', 'deny'].includes(emptyPermit.decision));
+    });
+
+    // B17f × B17a：命令策略端点联调（有则校验"在线以服务端为准"，无则如实标注本地兜底）
+    console.log('\n[6.6/8] B17f：命令策略端点联调（B17a）');
+    {
+      const policyRest = new RestClient({ baseUrl: HTTP_BASE, token: TOKEN });
+      const store = new CommandPolicyStore({ local: {}, rest: policyRest, logger: () => {} });
+      const first = await store.refresh();
+      if (first.ok) {
+        const policy = store.current();
+        check('B17a 策略端点可用 → 插件侧来源=server', () => assert.equal(policy.source, 'server'));
+        check('服务端下发了三态词表与版本（spec 10.4.1）', () => {
+          assert.ok(policy.denyTokens.includes('rm'));
+          assert.ok(policy.askTokens.includes('curl'));
+          assert.ok(policy.allowTokens.includes('git status'));
+          assert.equal(policy.version, 'dsh-risk-2026-12');
+          assert.ok(policy.policyVersion >= 1);
+        });
+        check('服务端策略的四个默认动作合法（用于离线兜底）', () => {
+          assert.ok(['allow', 'ask', 'deny'].includes(policy.actions.unknown_action));
+          assert.ok(['allow', 'ask', 'deny'].includes(policy.actions.out_of_list_action));
+          assert.ok(['ask', 'deny'].includes(policy.actions.readonly_task_command_action));
+          assert.ok(['ask', 'deny'].includes(policy.actions.unparsable_action));
+        });
+        check('决定 2-C：生效开关/名单"服务端只能更严"（并集 + 只收紧）', () => {
+          assert.equal(store.effectiveGuardCommands(), true);
+          const list = store.effectiveCommandGuardList();
+          assert.ok(Array.isArray(list) && list.includes('pwsh'));
+        });
+      } else {
+        // B17a 未就绪：如实标注（不失败），并确认插件侧仍能按本地/内置词表兜底
+        console.log(`  ⚠ B17a 策略端点不可用（${first.error_code}）：本次跳过"在线以服务端为准"校验，`
+          + '插件按本地/内置词表兜底（这是设计内的降级路径）');
+        check('策略拉取失败时仍有可用词表（本地/内置兜底）', () => {
+          const policy = store.current();
+          assert.ok(policy.denyTokens.length > 0);
+          assert.ok(['local', 'builtin'].includes(policy.source));
+        });
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // AC8：命令策略**热更新**（PUT 后下一次裁决立即变化，无需重启）
+    //   - 把 `echo` 从 allow 挪到 deny → 同一命令下一次 permit 立即 deny；
+    //   - 还原后下一次 permit 立即 allow；
+    //   - 顺带验收配置审计（`GET /policy/command-guard/history` 有变更记录）。
+    // ---------------------------------------------------------------
+    console.log('\n[6.65/8] AC8：策略热更新（PUT → 下一次裁决立即生效）');
+    {
+      const got = await api('GET', '/policy/command-guard');
+      const base = got.body?.policy ?? got.body;
+      check('AC8 读取基线策略', () => {
+        assert.equal(got.status, 200);
+        assert.ok(Array.isArray(base?.deny_tokens));
+      });
+      const baseVersion = base?.policy_version ?? 1;
+      const patched = {
+        ...base,
+        deny_tokens: [...new Set([...(base.deny_tokens ?? []), 'echo'])],
+        allow_tokens: (base.allow_tokens ?? []).filter((t) => t !== 'echo'),
+      };
+      let restoreVersion = baseVersion;
+      try {
+        const put = await api('PUT', '/policy/command-guard', {
+          policy: patched, updated_by: 'e2e-ac8',
+        });
+        const putBody = put.body?.policy ?? put.body;
+        restoreVersion = putBody?.policy_version ?? baseVersion + 1;
+        check('AC8 热更新 PUT 200 且版本 +1（无需重启）', () => {
+          assert.equal(put.status, 200);
+          assert.equal(putBody.policy_version, baseVersion + 1);
+        });
+        const permitPatched = await hub.requestPermit({
+          sessionId,
+          tool: 'pwsh',
+          args: { command: 'echo hi' },
+          callId: 'c-ac8-deny',
+          destructive: false,
+          riskTokens: ['echo'],
+          commandGuard: 'on',
+          inGuardList: true,
+          riskTokensVersion: 'dsh-risk-2026-12',
+          parsed: true,
+        });
+        check('AC8 改策略后同一命令立即 deny（下一次裁决生效）', () => {
+          assert.equal(permitPatched.decision, 'deny');
+          assert.ok(String(permitPatched.reason ?? '').length > 0);
+        });
+      } finally {
+        // 还原（用当前版本号，避免 409 版本冲突）
+        const restore = await api('PUT', '/policy/command-guard', {
+          policy: { ...base, policy_version: restoreVersion }, updated_by: 'e2e-ac8',
+        });
+        check('AC8 还原策略 200', () => assert.equal(restore.status, 200));
+      }
+      const permitRestored = await hub.requestPermit({
+        sessionId,
+        tool: 'pwsh',
+        args: { command: 'echo hi' },
+        callId: 'c-ac8-allow',
+        destructive: false,
+        riskTokens: ['echo'],
+        commandGuard: 'on',
+        inGuardList: true,
+        riskTokensVersion: 'dsh-risk-2026-12',
+        parsed: true,
+      });
+      check('AC8 还原后同一命令立即 allow（热更新双向生效）', () => {
+        assert.equal(permitRestored.decision, 'allow');
+      });
+      const hist = await api('GET', '/policy/command-guard/history?limit=5');
+      check('AC8 配置审计可查（history 含 deny_tokens/allow_tokens 变更）', () => {
+        assert.equal(hist.status, 200);
+        const items = hist.body?.items ?? [];
+        assert.ok(items.length >= 2, `历史条目不足：${items.length}`);
+        const changed = items.slice(0, 2).flatMap((x) => x.changed_keys ?? []);
+        assert.ok(changed.includes('deny_tokens') || changed.includes('allow_tokens'),
+          `变更键异常：${JSON.stringify(changed)}`);
+      });
+    }
+
+    // ---------------------------------------------------------------
+    // AC2 / AC10：**命令级（无 path）审批闭环**（server `tool:<工具名>` 审批单）
+    //   ask → 审批单(tool:pwsh) → 管理员 POST /approvals/{id}/decide →
+    //   插件轮询 Approved → 重放 permit（同 call_id）→ 执行；拒绝→不执行；超时→E_APPROVAL_TIMEOUT
+    // ---------------------------------------------------------------
+    console.log('\n[6.8/8] 命令级 ask 闭环（tool:pwsh 审批单 → 管理员决定 → 重放执行）');
+    {
+      const restAsk = new RestClient({ baseUrl: HTTP_BASE, token: TOKEN });
+      const fakeAsk = makeFakeCtx();
+      const appAsk = apply(fakeAsk.ctx, {
+        hubUrl: WS_URL,
+        token: TOKEN,
+        agentName: 'dsh-cmdask',
+        heartbeatMs: 2000,
+        reportEvents: true,
+        taskId: TASK_ID,
+        clientOs: CLIENT_OS,
+        workspaceRoot: workRoot,
+        host: HOST,
+        approvalWaitMs: 8000,
+        approvalPollMs: 100,
+        hostApproval: false,
+      });
+      await waitConnected(appAsk.hub);
+      const injectedApprovals = [];
+      const agentAsk = {
+        id: `${AGENT_ID}-cmdask`,
+        session: { id: `${AGENT_ID}-cmdask` },
+        // 模拟真实 DSH Agent 的 `inject(message)`：TC-C2/C5 批准后注入"已审批 + 编号"上下文
+        inject: (message) => injectedApprovals.push(message),
+      };
+      const sessionAsk = `${appAsk.baseSessionId}:${agentAsk.id}`;
+      const bindAsk = await bindSession(sessionAsk);
+      check('命令 ask：会话绑定 200', () => assert.equal(bindAsk, 200));
+      fakeAsk.emit('agent/created', { agent: agentAsk, source: 'fresh' });
+
+      // 记录插件拿到的 approval_id（命令级审批单）
+      const approvalIds = [];
+      const origAskPermit = appAsk.hub.requestPermit.bind(appAsk.hub);
+      appAsk.hub.requestPermit = async (req) => {
+        const res = await origAskPermit(req);
+        if (res?.approvalId) approvalIds.push(String(res.approvalId));
+        return res;
+      };
+      const waitApproval = async (from) => {
+        for (let i = 0; i < 160 && approvalIds.length <= from; i += 1) await sleep(50);
+        return approvalIds.at(-1) ?? null;
+      };
+
+      // (a) 批准 → 重放执行
+      const beforeApprove = approvalIds.length;
+      const pendingApprove = fakeAsk.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'pwsh', arguments: { command: 'git push origin main' }, agent: agentAsk, callId: 'c-cmd-ask-ok',
+      });
+      const approvalOk = await waitApproval(beforeApprove);
+      check('命令 ask：返回 approval_id', () => assert.ok(approvalOk, '缺少 approval_id'));
+      const detail = await restAsk.getApproval(approvalOk);
+      check('命令 ask：审批单是工具级目标（tool:pwsh，无 path）', () => {
+        assert.equal(detail.ok, true);
+        assert.equal(detail.state, 'Waiting');
+        assert.equal(detail.item?.tool, 'pwsh');
+        assert.equal(String(detail.item?.operation ?? ''), 'execute');
+      });
+      const decideOk = await api('POST', `/approvals/${encodeURIComponent(String(approvalOk))}/decide`, {
+        action: 'approve', scope: 'once', confirmed_by: 'web-operator',
+      });
+      check('命令 ask：管理员批准 200 → Approved', () => {
+        assert.equal(decideOk.status, 200);
+        assert.equal(decideOk.body?.state, 'Approved');
+      });
+      const approveOutcome = await pendingApprove;
+      check('命令 ask：批准后重放执行（工具被放行）', () => assert.deepEqual(approveOutcome, { kind: 'allow' }));
+      check('TC-C2/C5 批准后注入"已审批 + 编号"上下文（不含命令原文）', () => {
+        assert.equal(injectedApprovals.length, 1, `注入次数异常：${injectedApprovals.length}`);
+        const text = (injectedApprovals[0]?.content ?? []).map((b) => b.text ?? '').join('');
+        assert.ok(text.includes(String(approvalOk)), `注入内容缺审批编号：${text}`);
+        assert.ok(text.includes('人工审批'), `注入内容缺审批事实：${text}`);
+        assert.ok(!text.includes('git push origin main'), '注入内容不得包含命令原文');
+      });
+
+      // (b) 拒绝 → 不执行
+      const beforeReject = approvalIds.length;
+      const pendingReject = fakeAsk.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'pwsh', arguments: { command: 'git push origin main' }, agent: agentAsk, callId: 'c-cmd-ask-no',
+      });
+      const approvalNo = await waitApproval(beforeReject);
+      check('命令 ask（拒绝场景）：返回 approval_id', () => assert.ok(approvalNo));
+      const decideNo = await api('POST', `/approvals/${encodeURIComponent(String(approvalNo))}/decide`, {
+        action: 'reject', reason: '演示：拒绝该命令', confirmed_by: 'web-operator',
+      });
+      check('命令 ask：管理员拒绝 200 → Rejected', () => {
+        assert.equal(decideNo.status, 200);
+        assert.equal(decideNo.body?.state, 'Rejected');
+      });
+      await checkThrows('命令 ask：拒绝后工具不执行', () => pendingReject, /审批被拒绝/);
+
+      // (c) 审计：命令级 ask 必须标 tool_level=true，批准走 by=hub
+      await sleep(400);
+      const auditAsk = await api('GET',
+        `/audit/${encodeURIComponent(sessionAsk)}?limit=100&include_payload=true`);
+      const rowsAsk = Array.isArray(auditAsk.body) ? auditAsk.body : [];
+      check('命令 ask：审计 approval_asked 标 tool_level=true', () => {
+        const row = rowsAsk.find((r) => r.type === 'approval_asked' && payloadOf(r).tool_level === true);
+        assert.ok(row, '缺少 tool_level=true 的 approval_asked');
+      });
+      check('命令 ask：审计 approval_decided(allow, by=hub)', () => {
+        const row = rowsAsk.find((r) => r.type === 'approval_decided'
+          && payloadOf(r).decision === 'allow' && payloadOf(r).by === 'hub');
+        assert.ok(row, '缺少 by=hub 的 approval_decided');
+      });
+      check('TC-C2/C5 审计 approval_decided 标 context_injected=true + approval_id', () => {
+        const row = rowsAsk.find((r) => r.type === 'approval_decided'
+          && payloadOf(r).decision === 'allow' && payloadOf(r).by === 'hub');
+        assert.ok(row, '缺少 by=hub 的 approval_decided');
+        assert.equal(payloadOf(row).approval_id, String(approvalOk));
+        assert.equal(payloadOf(row).context_injected, true);
+      });
+
+      try {
+        appAsk.hub.stop();
+      } catch {
+        /* 忽略 */
+      }
+      fakeAsk.disposeAll();
+    }
+    {
+      // (d) 超时 → E_APPROVAL_TIMEOUT，不放行（单独的短等待实例）
+      const hubT = await bootClient('dsh-cmdask-timeout');
+      const sessionT = `dsh-cmdask-timeout-${RUN_ID}`;
+      await bindSession(sessionT);
+      const ctxT = makeFakeCtx();
+      const noticesT = [];
+      installIntercept(ctxT.ctx, hubT, new RestClient({ baseUrl: HTTP_BASE, token: TOKEN }), {
+        logger: () => {},
+        sessionIdOf: () => sessionT,
+        ensureBoundOf: async () => TASK_ID,
+        approvalWaitMs: 500,
+        approvalPollMs: 50,
+        hostApproval: false,
+        answerer: async () => 'unavailable',
+        notify: (m) => noticesT.push(m),
+        reportEvent: (type, payload) => hubT.sendEvent({
+          session_id: sessionT, agent: 'dsh', type, timestamp: Date.now() / 1000, payload,
+        }),
+      });
+      await checkThrows(
+        '命令 ask 超时 → E_APPROVAL_TIMEOUT 且不执行',
+        () => ctxT.waterfall('tools/pre-execute', { kind: 'allow' }, {
+          name: 'pwsh', arguments: { command: 'git push origin main' }, agent, callId: 'c-cmd-ask-timeout',
+        }),
+        /E_APPROVAL_TIMEOUT/,
+      );
+      check('命令 ask 超时给可感知提示', () => assert.ok(noticesT.some((m) => m.includes('#/approvals'))));
+      hubT.stop();
+    }
+
+    // ---------------------------------------------------------------
+    // AC11：Hub 不可达时的命令离线兜底（用真实 HubClient 指向不可达端口，不依赖真 Hub）
+    // ---------------------------------------------------------------
+    console.log('\n[6.7/8] AC11：Hub 不可达 → 命令离线兜底（高危 deny / 只读 allow）');
+    {
+      const offlineCtx = makeFakeCtx();
+      const offlineApp = apply(offlineCtx.ctx, {
+        hubUrl: 'ws://127.0.0.1:1/ws/agent',
+        token: TOKEN,
+        agentName: 'dsh-offline',
+        heartbeatMs: 5000,
+        reportEvents: false,
+        taskId: '',
+      });
+      await sleep(400); // 让首次连接失败（不等待重连）
+      const allowOut = await offlineCtx.waterfall('tools/pre-execute', { kind: 'allow' }, {
+        name: 'pwsh', arguments: { command: 'echo hi' }, agent, callId: 'c-ac11-allow',
+      });
+      check('AC11 真装配：只读命令离线放行（echo hi）', () => assert.deepEqual(allowOut, { kind: 'allow' }));
+      await checkThrows(
+        'AC11 真装配：rm -rf 离线仍被拒',
+        () => offlineCtx.waterfall('tools/pre-execute', { kind: 'allow' }, {
+          name: 'pwsh', arguments: { command: 'rm -rf ./tmp' }, agent, callId: 'c-ac11-deny',
+        }),
+        /离线兜底|熔断/,
+      );
+      try {
+        offlineApp.hub.stop();
+      } catch {
+        /* 忽略 */
+      }
+      offlineCtx.disposeAll();
+    }
 
     console.log('\n[7/8] 租约（D-04 + D-09：request_id 精确配对、并发不串配）');
     const lease = await hub.requestLease({
@@ -459,15 +1180,15 @@ async function main() {
     const agent2 = { id: `${AGENT_ID}-cmd`, session: { id: `${AGENT_ID}-cmd` } };
     fake2.emit('agent/created', { agent: agent2, source: 'fresh' });
 
-    const inListExec = { name: 'pwsh', arguments: { command: 'echo hi' }, agent: agent2, callId: 'c-cmd-in' };
-    const inListDecision = await fake2.waterfall('tools/pre-execute', { kind: 'allow' }, inListExec);
+    const inListExec2 = { name: 'pwsh', arguments: { command: 'echo hi' }, agent: agent2, callId: 'c-cmd-in' };
+    const inListDecision2 = await fake2.waterfall('tools/pre-execute', { kind: 'allow' }, inListExec2);
     check('名单内命令工具请求了许可', () => assert.equal(permits2, 1));
-    check('名单内命令工具按许可结果放行', () => assert.deepEqual(inListDecision, { kind: 'allow' }));
+    check('名单内命令工具按许可结果放行', () => assert.deepEqual(inListDecision2, { kind: 'allow' }));
 
-    const outListExec = { name: 'npm', arguments: { script: 'build' }, agent: agent2, callId: 'c-cmd-out' };
-    const outListDecision = await fake2.waterfall('tools/pre-execute', { kind: 'allow' }, outListExec);
+    const outListExec2 = { name: 'npm', arguments: { script: 'build' }, agent: agent2, callId: 'c-cmd-out' };
+    const outListDecision2 = await fake2.waterfall('tools/pre-execute', { kind: 'allow' }, outListExec2);
     check('名单外工具不请求许可', () => assert.equal(permits2, 1));
-    check('名单外工具直接放行', () => assert.deepEqual(outListDecision, { kind: 'allow' }));
+    check('名单外工具直接放行', () => assert.deepEqual(outListDecision2, { kind: 'allow' }));
     try {
       fake2.disposeAll();
       hub2.stop();
@@ -494,6 +1215,55 @@ async function main() {
     check('OQ-10 message_added 已落库（session/event → 事件映射）', () => assert.ok(types.has('message_added')));
     check('收到 event_ack', () => assert.ok(ackedEvents.length > 0));
     check('event_ack 全部 ok', () => assert.ok(ackedEvents.every((a) => a.ok === true)));
+
+    // B15：命令纳管的状态/风险特征必须进审计（工具名级 + 风险特征级，不含命令原文）
+    const auditFull = await api('GET',
+      `/audit/${encodeURIComponent(sessionId)}?limit=100&include_payload=true`);
+    const rowsFull = Array.isArray(auditFull.body) ? auditFull.body : [];
+    const cmdRows = rowsFull
+      .filter((r) => r.type === 'tool_pre_execute' && payloadOf(r).tool === 'pwsh');
+    check('B15 命令工具 tool_pre_execute 已落库', () => assert.ok(cmdRows.length > 0));
+    check('B15 审计标注纳管状态 command_guard=on', () => {
+      assert.ok(cmdRows.some((r) => payloadOf(r).command_guard === 'on'));
+    });
+    check('B15 审计带风险特征（rm → destructive/risk_tokens）', () => {
+      // 注意：同一次命令会在审计里留下两类行——插件上报的 tool_pre_execute（带纳管状态）
+      // 与服务端按 permit 生成的裁决行（只带 destructive/risk_tokens）。这里按"插件行"断言。
+      const risky = cmdRows.find((r) => {
+        const p = payloadOf(r);
+        return p.command_guard === 'on' && (p.risk_tokens ?? []).includes('rm');
+      });
+      assert.ok(risky, '缺少带 risk_tokens 的插件命令审计行');
+      const p = payloadOf(risky);
+      assert.equal(p.destructive, true);
+      assert.equal(p.in_guard_list, true);
+    });
+    check('B17f 审计标注可解析性与词表来源（parsed / command_policy_source）', () => {
+      // 注意：同一命令会留两类行——插件侧 `tool_pre_execute`（带 args_digest/command_policy_source）
+      // 与服务端按 permit 生成的裁决行（带 command_decision，无 command_policy_source）。
+      // 这里断言**插件行**，别被服务端行抢先匹配。
+      const row = cmdRows.map(payloadOf).find((p) => p.command_policy_source);
+      assert.ok(row, '缺少插件侧命令审计行（带 command_policy_source）');
+      assert.equal(typeof row.parsed, 'boolean');
+      assert.ok(['server', 'local', 'builtin'].includes(row.command_policy_source));
+      assert.ok(String(row.command_basis ?? '').length > 0);
+    });
+    check('B17f 降级证据只出现在 soft_risk_tokens（不进 risk_tokens）', () => {
+      const soft = cmdRows.map(payloadOf).filter((p) => (p.soft_risk_tokens ?? []).length > 0);
+      assert.ok(soft.length > 0, '缺少带 soft_risk_tokens 的审计行（grep/Write-Output 用例）');
+      for (const p of soft) {
+        for (const word of p.soft_risk_tokens) {
+          assert.ok(!(p.risk_tokens ?? []).includes(word), `soft 词 ${word} 混进了 risk_tokens`);
+        }
+      }
+    });
+    check('决定 4-A：内置兜底词表已含 Windows 只读 cmdlet（Get-ChildItem/Get-Content）', () => {
+      assert.equal(analyzeCommand({ command: 'Get-ChildItem -Path .' }).localDecision, 'allow');
+      assert.equal(analyzeCommand({ command: 'Get-Content .\\a.txt' }).localDecision, 'allow');
+    });
+    check('B15 审计不含命令原文（只有特征词）', () => {
+      assert.ok(!JSON.stringify(cmdRows.map(payloadOf)).includes('rm -rf ./tmp'));
+    });
 
     const verify = await api('GET', `/verify/${encodeURIComponent(sessionId)}`);
     check('/verify 返回 ok', () => assert.equal(verify.body?.ok, true));
@@ -525,9 +1295,11 @@ async function main() {
 }
 
 const timer = setTimeout(() => {
-  console.error('超时（60s）：联调脚本未在预期时间内完成');
+  // B05 真实审批端点接上后，脚本多了 4 个审批停等场景（含 400ms 超时用例与轮询），
+  // 总耗时长于旧版；给 180s 上限，避免在慢机器上误判为"卡死"。
+  console.error('超时（180s）：联调脚本未在预期时间内完成');
   process.exit(1);
-}, 60_000);
+}, 180_000);
 timer.unref?.();
 
 main()

@@ -46,5 +46,6 @@ export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string }
   if (!process.env.AGENTGUARD_WS) ws.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   if (!['ws:', 'wss:'].includes(ws.protocol)) throw new Error('AgentGuard WS URL 必须使用 ws 或 wss');
   ws.searchParams.set('token', token);
-  return { sessionId, taskId, workspaceRoot, host, clientOs, token, baseUrl, wsUrl: ws.href };
+  const conversationTitle = (process.env.AGENTGUARD_CONVERSATION_TITLE?.trim() || value('conversationTitle')).slice(0, 160);
+  return { sessionId, taskId, conversationTitle, workspaceRoot, host, clientOs, token, baseUrl, wsUrl: ws.href };
 }

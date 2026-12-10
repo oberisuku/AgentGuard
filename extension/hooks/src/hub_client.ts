@@ -87,7 +87,7 @@ export class HubClient {
       this.ready = false;
       this.connection.emit('offline');
       for (const resolve of this.pending.values()) {
-        resolve({ decision: 'deny', reason: 'Hub 连接已关闭' });
+        resolve({ decision: 'deny', reason: 'Hub 连接已关闭', offline: true });
       }
       this.pending.clear();
       this.maybeReconnect();
@@ -169,27 +169,35 @@ export class HubClient {
    * @param timeoutMs 0 表示无限期（插件侧负责在动作边界挂起）。
    */
   async permit(req: {
-    tool: string; path?: string; argsDigest?: string; sessionId?: string; timeoutMs?: number;
+    tool: string; path?: string; argsDigest?: string; callId?: string; sessionId?: string; timeoutMs?: number;
     destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
-  }): Promise<{ decision: PermitDecision; reason: string }> {
+    commandGuard?: boolean; inGuardList?: boolean; riskTokensVersion?: string; parsed?: boolean;
+    softRiskTokens?: string[];
+  }): Promise<{ decision: PermitDecision; reason: string; approvalId?: string; expiresAt?: number; offline?: boolean }> {
     const timeoutMs = req.timeoutMs ?? 8000;
     const start = Date.now();
     if (!await this.waitForHandshake(timeoutMs > 0 ? timeoutMs : 8000) || !this.ready) {
-      return { decision: 'deny', reason: 'Hub 未完成握手，请检查地址、执行凭证和服务状态' };
+      return { decision: 'deny', reason: 'Hub 未完成握手，请检查地址、执行凭证和服务状态', offline: true };
     }
     const request_id = this.nextId('permit');
     let timer: ReturnType<typeof setTimeout> | undefined;
     const p = new Promise<Record<string, unknown>>((resolve) => {
       this.pending.set(request_id, resolve);
       if (timeoutMs > 0) timer = setTimeout(() => resolve({
-        decision: 'deny', reason: 'permit timeout（fail-closed）',
+        decision: 'deny', reason: 'permit timeout（fail-closed）', offline: true,
       }), Math.max(1, timeoutMs - (Date.now() - start)));
     });
     this.send({
       type: 'permit_request', request_id,
       session_id: req.sessionId ?? this.opts.sessionId,
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
+      ...(req.callId ? { call_id: req.callId } : {}),
       destructive: req.destructive, risk_tokens: req.riskTokens,
+      ...(req.commandGuard !== undefined ? { command_guard: req.commandGuard ? 'on' : 'off' } : {}),
+      ...(req.inGuardList !== undefined ? { in_guard_list: req.inGuardList } : {}),
+      ...(req.riskTokensVersion ? { risk_tokens_version: req.riskTokensVersion } : {}),
+      ...(req.parsed !== undefined ? { parsed: req.parsed } : {}),
+      ...(req.softRiskTokens ? { soft_risk_tokens: req.softRiskTokens } : {}),
       timeout_ms: timeoutMs,
       ...this.opts.context,
       ...(req.operation ? { operation: req.operation } : {}),
@@ -201,7 +209,12 @@ export class HubClient {
     if (decision !== 'allow' && decision !== 'deny' && decision !== 'ask' && decision !== 'cancel') {
       return { decision: 'deny', reason: 'Hub 返回了无法识别的许可结果' };
     }
-    return { decision, reason: (resp.reason as string) ?? '' };
+    // B08：当 Hub 判定为 ask 并创建了审批记录时，permit_response 可回带 approval_id / expires_at，
+    // 供插件轮询审批结论（GET /approvals/{id}）。后端未提供时为 undefined，由上层走 pending 兜底。
+    const approvalId = resp.approval_id !== undefined && resp.approval_id !== null
+      ? String(resp.approval_id) : undefined;
+    const expiresAt = typeof resp.expires_at === 'number' ? resp.expires_at : undefined;
+    return { decision, reason: (resp.reason as string) ?? '', approvalId, expiresAt, offline: resp.offline === true ? true : undefined };
   }
 
   /** 申请文件租约（写操作前调用）。 */
@@ -216,6 +229,14 @@ export class HubClient {
   /** 释放文件租约。 */
   releaseLease(path: string): void {
     this.send({ type: 'lease_release', lease_id: '', session_id: this.opts.sessionId, path });
+  }
+
+  /**
+   * 订阅“连接就绪”事件（hello_ack 成功）。
+   * 每次（重）连成功都会再次触发，供上层做“断线重连 / Hub 后启动后自动补绑”等幂等恢复动作。
+   */
+  onReady(cb: () => void): void {
+    this.connection.on('ready', cb);
   }
 
   /** 主动关闭（不再自动重连）。 */

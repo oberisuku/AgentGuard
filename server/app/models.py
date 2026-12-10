@@ -17,6 +17,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from .auth import Principal
+
 
 class EventType(str, Enum):
     """事件类型。用枚举避免拼写错误。
@@ -88,6 +90,13 @@ class Event(BaseModel):
     client_os: str | None = None
     workspace_root: str | None = None
     _permit_request: bool = PrivateAttr(default=False)
+    _principal: Principal | None = PrivateAttr(default=None)
+
+    @property
+    def is_reminder(self) -> bool:
+        message = self.payload.get("message")
+        return (self.type == EventType.MESSAGE_ADDED and isinstance(message, dict)
+                and message.get("role") == "reminder")
 
 
 class Operation(str, Enum):
@@ -169,6 +178,7 @@ class AuditRecord(BaseModel):
     merkle_root: str | None = Field(default=None, description="处理后该会话的 Merkle 根哈希")
     # --- 创新点一：任务权限溯源（可选，向后兼容） ---
     task_id: str | None = Field(default=None)
+    default_hit: bool = False
     permission_basis: str | None = Field(default=None, description="命中的权限规则或授权依据")
     authorization_source: str | None = Field(default=None, description="若为授权放行，记录来源")
     # F-004/M5：审计记录与完整性头的版本对应关系，便于 verify 追溯。

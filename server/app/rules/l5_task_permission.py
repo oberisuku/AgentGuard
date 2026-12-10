@@ -14,8 +14,10 @@ F-016：命令工具（bash/pwsh/shell）判定**先于**“有 path”判定，
 """
 from __future__ import annotations
 
+from ..command_decision import COMMAND_TOOLS, VERDICTS
 from ..config import settings
 from ..models import Event, EventType, Verdict
+from ..permission import Decision
 from .engine import LayerResult, SessionContext
 
 
@@ -29,10 +31,7 @@ class L5TaskPermission:
 
     # 命令工具：不要求 path，不进入文件裁决（F-008 的 B 档范围由契约裁决）。
     # 名单必须覆盖两端实际工具名，否则 CodeArts 的命令会被误当文件工具。
-    COMMAND_TOOLS = {
-        "bash", "pwsh", "powershell", "shell", "sh", "zsh",
-        "command", "terminal", "exec", "run", "execute",
-    }
+    COMMAND_TOOLS = COMMAND_TOOLS
 
 
     def __init__(self, permission_service):
@@ -47,6 +46,22 @@ class L5TaskPermission:
         payload = event.payload or {}
         tool = str(payload.get("tool") or "")
         tool_key = tool.lower()
+
+        command = ctx.extra.get('command_decision')
+        if command:
+            task_id, readonly = await self.permission_service.command_task_access(event.session_id)
+            command.readonly_task = readonly
+            if command.policy.guardCommands and command.in_guard_list and task_id is None:
+                command.action, command.basis = 'deny', 'E_UNBOUND_SESSION'
+            elif (readonly and command.policy.guardCommands and command.in_guard_list
+                  and not command.known_read_only and command.action != 'deny'):
+                command.action = command.policy.readonly_task_command_action
+                command.basis = f'readonly_task_command_action ({command.basis})'
+            ctx.extra['permission_decision'] = Decision(
+                command.action, basis=command.basis, task_id=task_id,
+                error_code='E_UNBOUND_SESSION' if command.basis == 'E_UNBOUND_SESSION' else None,
+            )
+            return LayerResult(VERDICTS[command.action], command.basis)
 
         # 命令工具先于“有 path”判定：即使带 path 也不进入文件裁决。
         if tool_key in self.COMMAND_TOOLS:

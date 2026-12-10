@@ -8,6 +8,8 @@
  *  - POST /sessions/{id}/bind
  *  - POST /tasks/{tid}/authorize
  *  - POST /tasks/{tid}/authorizations/{aid}/confirm
+ *  - GET  /approvals/{id}、GET /approvals/pending（B05）
+ *  - GET  /policy/command-guard（B17a/B17f：命令分级策略，未交付时 404 → 本地兜底）
  *
  * D-13 修复（真机 e2e 发现）：
  *   1. REST 基地址统一 `http://127.0.0.1:8080`，**禁止 localhost**
@@ -90,6 +92,7 @@ export class RestClient {
         ...(extra.clientOs ? { client_os: extra.clientOs } : {}),
         ...(extra.workspaceRoot ? { workspace_root: extra.workspaceRoot } : {}),
         ...(extra.host ? { host: extra.host } : {}),
+        ...(extra.conversationTitle ? { conversation_title: extra.conversationTitle } : {}),
       };
       const resp = await fetch(
         `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/bind`,
@@ -132,6 +135,162 @@ export class RestClient {
       throw new Error('[AgentGuard] createAuthorization 响应缺少 auth_id');
     }
     return out.auth_id;
+  }
+
+  /**
+   * 读取一条授权行的状态（B07 的"远程轮询"来源之一，**不依赖 B05**）。
+   *
+   * 为什么用授权行而不是审批行：插件在 `ask` 时会先 `POST /authorize` 拿到精确的
+   * `auth_id`，按 id 轮询不存在"同会话多个待审批串配"的风险；而管理端（CLI 或 Web
+   * `#/approvals`）确认后都会把 `task_authorizations.confirmed` 置 1，语义一致。
+   *
+   * 该端点是 admin 角色（`main.py` 的 `get_authorization`）：
+   *   - single 模式：同一 token 兼具 admin+exec，可用；
+   *   - split 模式：exec token 会 403 → 返回 `{ok:false,error_code:'E_AUTH_FORBIDDEN'}`，
+   *     由调用方放弃这条来源（改由宿主审批/B05 审批轮询）。
+   *
+   * @param {string} taskId
+   * @param {number|string} authId
+   * @returns {Promise<{ok:true, found:boolean, confirmed?:boolean, consumed?:boolean, auth?:object}
+   *   | {ok:false, error_code:string, reason?:string, status?:number}>}
+   */
+  async getAuthorizationState(taskId, authId) {
+    try {
+      const resp = await fetch(
+        `${this.baseUrl}/tasks/${encodeURIComponent(taskId)}/authorizations/${encodeURIComponent(String(authId))}`,
+        { method: 'GET', headers: this._headers() },
+      );
+      if (resp.status === 404) return { ok: true, found: false };
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error_code: resp.status === 401 || resp.status === 403 ? 'E_AUTH_FORBIDDEN' : `E_HTTP_${resp.status}`,
+          reason: `getAuthorizationState 返回 ${resp.status}`,
+          status: resp.status,
+        };
+      }
+      const out = await resp.json().catch(() => ({}));
+      return {
+        ok: true,
+        found: true,
+        confirmed: Boolean(out?.confirmed),
+        consumed: Boolean(out?.consumed_at),
+        auth: out,
+      };
+    } catch (err) {
+      return { ok: false, error_code: 'E_NETWORK', reason: String(err?.message ?? err) };
+    }
+  }
+
+  /**
+   * 读取 B05 审批请求（契约：`GET /approvals/{id}`，见 design.md §2.2②）。
+   * B05 未交付时服务端 404 → `{ok:false,error_code:'E_NOT_FOUND'}`，调用方据此
+   * 退回既有授权行轮询，不报错、不假装成功。
+   *
+   * @param {string} approvalId
+   * @returns {Promise<{ok:true, state:string, item:object}
+   *   | {ok:false, error_code:string, reason?:string, status?:number}>}
+   */
+  async getApproval(approvalId) {
+    try {
+      const resp = await fetch(
+        `${this.baseUrl}/approvals/${encodeURIComponent(String(approvalId))}`,
+        { method: 'GET', headers: this._headers() },
+      );
+      if (resp.status === 404) {
+        return { ok: false, error_code: 'E_NOT_FOUND', reason: 'approval not found', status: 404 };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error_code: resp.status === 401 || resp.status === 403 ? 'E_AUTH_FORBIDDEN' : `E_HTTP_${resp.status}`,
+          reason: `getApproval 返回 ${resp.status}`,
+          status: resp.status,
+        };
+      }
+      const out = await resp.json().catch(() => ({}));
+      const item = out?.item ?? out ?? {};
+      return { ok: true, state: String(item?.state ?? ''), item };
+    } catch (err) {
+      return { ok: false, error_code: 'E_NETWORK', reason: String(err?.message ?? err) };
+    }
+  }
+
+  /**
+   * 待审批列表（契约：`GET /approvals/pending`，B05）。B07 只读、不 decide。
+   *
+   * @param {{sessionId?: string, taskId?: string, limit?: number}} [q]
+   */
+  async listPendingApprovals(q = {}) {
+    const params = new URLSearchParams();
+    if (q.sessionId) params.set('session_id', String(q.sessionId));
+    if (q.taskId) params.set('task_id', String(q.taskId));
+    params.set('limit', String(q.limit ?? 50));
+    try {
+      const resp = await fetch(`${this.baseUrl}/approvals/pending?${params.toString()}`,
+        { method: 'GET', headers: this._headers() });
+      if (resp.status === 404) {
+        return { ok: false, error_code: 'E_NOT_FOUND', items: [] };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error_code: resp.status === 401 || resp.status === 403 ? 'E_AUTH_FORBIDDEN' : `E_HTTP_${resp.status}`,
+          items: [],
+        };
+      }
+      const out = await resp.json().catch(() => ({}));
+      return { ok: true, items: Array.isArray(out?.items) ? out.items : [] };
+    } catch (err) {
+      return { ok: false, error_code: 'E_NETWORK', items: [], reason: String(err?.message ?? err) };
+    }
+  }
+
+  /**
+   * 读取服务端命令分级策略（B17f；契约 = `spec.md` 10.4.1 + `design.md` 6.2.2：
+   * `GET /policy/command-guard`，admin/reader 鉴权，返回 `CommandPolicy` 全字段）。
+   *
+   * B17a 已交付（`server/app/policy.py`）。若部署里没有该端点（404）→ 返回
+   * `{ok:false,error_code:'E_NOT_FOUND'}`，调用方（command_policy.js）据此保持
+   * **本地/内置词表兜底**：不报错、不中断工具调用。
+   *
+   * @returns {Promise<{ok:true, policy:object}
+   *   | {ok:false, error_code:string, reason?:string, status?:number}>}
+   */
+  async getCommandPolicy() {
+    try {
+      const resp = await fetch(`${this.baseUrl}/policy/command-guard`, {
+        method: 'GET',
+        headers: this._headers(),
+      });
+      if (resp.status === 404) {
+        return {
+          ok: false,
+          error_code: 'E_NOT_FOUND',
+          reason: '服务端未实现 /policy/command-guard（B17a 未交付）',
+          status: 404,
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error_code: resp.status === 401 || resp.status === 403
+            ? 'E_AUTH_FORBIDDEN'
+            : `E_HTTP_${resp.status}`,
+          reason: `getCommandPolicy 返回 ${resp.status}`,
+          status: resp.status,
+        };
+      }
+      const out = await resp.json().catch(() => ({}));
+      // 兼容两种响应形态：`{policy:{...}}` 与裸 `CommandPolicy`
+      const policy = out?.policy ?? out;
+      if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
+        return { ok: false, error_code: 'E_POLICY_INVALID', reason: '策略响应不是对象' };
+      }
+      return { ok: true, policy };
+    } catch (err) {
+      return { ok: false, error_code: 'E_NETWORK', reason: String(err?.message ?? err) };
+    }
   }
 
   /**

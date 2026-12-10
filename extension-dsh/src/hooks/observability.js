@@ -18,7 +18,8 @@
  *   result = { content, isError, … }
  */
 
-import { EVENT_TYPE, READ_TOOL_RE, digest } from '../protocol.js';
+import { EVENT_TYPE, READ_TOOL_RE, digest, isCommandTool } from '../protocol.js';
+import { commandRiskPayload, normalizeCommandPolicy } from '../command_risk.js';
 
 /** 可能写文件的工具名特征（DSH 的写工具名不保证固定，用特征匹配 + path 参数双重判断）。 */
 export const WRITE_TOOL_RE = /(write|edit|create|patch|replace|append|mkdir|remove|delete|move|rename)/i;
@@ -126,6 +127,9 @@ export function extractMessageText(data, role) {
  * @param {string} opts.baseSessionId 本插件实例的会话前缀（`dsh-<pid>-<startTs>`）
  * @param {boolean} [opts.reportEvents] 总开关
  * @param {boolean} [opts.reportMessages] 是否上报 `message_added`（**默认 false**：会上报消息正文）
+ * @param {boolean} [opts.guardCommands] 命令纳管开关（仅用于审计标注 `command_guard`）
+ * @param {readonly string[]} [opts.commandGuardList] 命令工具名单（工具名级）
+ * @param {() => object} [opts.commandPolicy] 当前命令分级策略（B17f，缺省内置默认）
  * @param {(level: string, msg: string) => void} [opts.logger]
  * @returns {{dispose: () => void, sessionIdOf: (agent: any) => string}}
  */
@@ -134,6 +138,21 @@ export function installObservability(ctx, hub, opts) {
   const baseSessionId = opts.baseSessionId;
   const enabled = opts.reportEvents !== false;
   const reportMessages = opts.reportMessages === true;
+  // B15（T09）：命令纳管状态必须进审计，且与拦截层同一份口径。
+  // 决定 2-C：支持传函数，取 CommandPolicyStore 单调合并后的生效值（服务端只能更严）。
+  const guardCommandsOf = typeof opts.guardCommands === 'function'
+    ? opts.guardCommands
+    : () => opts.guardCommands !== false;
+  const commandGuardListOf = () => {
+    const raw = typeof opts.commandGuardList === 'function'
+      ? opts.commandGuardList()
+      : opts.commandGuardList;
+    return Array.isArray(raw) && raw.length > 0 ? raw : undefined;
+  };
+  // B17f：命令三态词表（服务端 CommandPolicy 优先 / 本地兜底 / 内置默认）
+  const commandPolicyOf = typeof opts.commandPolicy === 'function'
+    ? opts.commandPolicy
+    : () => normalizeCommandPolicy({ source: 'builtin' });
 
   /** @type {Array<() => void>} */
   const disposers = [];
@@ -202,6 +221,16 @@ export function installObservability(ctx, hub, opts) {
       const tool = exec?.name ?? 'unknown';
       const path = extractPath(exec?.arguments);
       const operation = resolveOperation(tool);
+      // B15（T09）：命令类工具补本地风险特征（工具名级 + 风险特征级，**不含命令原文**），
+      // 并标注纳管状态，满足"命令与文件同口径审计 / 已纳管 vs 未纳管"的验收。
+      const commandTool = isCommandTool(tool, commandGuardListOf());
+      const risk = commandTool
+        ? commandRiskPayload(exec?.arguments, {
+          commandTool: true,
+          commandGuard: guardCommandsOf(),
+          inGuardList: true,
+        }, commandPolicyOf())
+        : null;
       // 只观测：报摘要，不改参，也不改决策
       report(EVENT_TYPE.TOOL_PRE_EXECUTE, {
         tool,
@@ -210,6 +239,18 @@ export function installObservability(ctx, hub, opts) {
         ...(operation ? { operation } : {}),
         // D-02 / F-018：受支持的文件工具缺路径时，事件必须带 path_missing=true
         ...(operation && !path ? { path_missing: true } : {}),
+        // B15 / B17f：三态特征（destructive 只表示**命令位**命中 deny）
+        ...(risk ? {
+          destructive: risk.destructive,
+          risk_tokens: risk.risk_tokens,
+          soft_risk_tokens: risk.soft_risk_tokens,
+          command_guard: risk.command_guard,
+          in_guard_list: risk.in_guard_list,
+          risk_tokens_version: risk.risk_tokens_version,
+          parsed: risk.parsed,
+          command_basis: risk.command_basis,
+          command_policy_source: risk.command_policy_source,
+        } : {}),
       }, exec?.agent);
 
       // 文件写意图：工具名像写操作 + 参数里有路径 → 额外报一条 fs_write_intent

@@ -1171,3 +1171,274 @@ WEB -> H : 复用同一 API（总体配置/批量调整）
 2. **必须写更新日志**：任何实现（无论是否采用建议架构）在提交时，都必须在 `docs/DEVELOPMENT.md` 的**更新日志**中追加一条，说明**本次采用的架构与成果**。
    a. 更新日志须遵守 `docs/DEVELOPMENT.md` 既有规范：**开头“基准”不可改、后续只追加、每条含时间/人员/文件清单/功能**。
 3. **验收自检**：认领人须按 `CONTRIBUTION_GUIDE.md` 的“验收自检”清单核对后再提 PR/提交。
+---
+
+# 10. 命令类工具三态裁决与用户可配置分级（本轮新增 · EARS）
+
+> 本章承接第 7.1 / 9.2 的“命令类工具纳管”，落实用户新决策：**“ask 的裁决分级接受建议，且该分级可由用户设置；guardCommands 默认开”**。核心目标：把命令类工具从当前“只能 allow/deny”升级为 **deny / ask / allow 三态可裁决 + 分级可由用户配置 + 三端一致**。本章为需求描述（WHAT），不含实现代码。
+>
+> 证据定位（基于本轮只读核对）：`server/app/hub.py:208`（许可三态映射 `block→deny / suspicious→ask / ok→allow`）；`server/app/rules/l4_behavior.py`（命令仅产出 BLOCK/OK，无 SUSPICIOUS）；`server/app/rules/l5_task_permission.py:52-54`（命令工具 `COMMAND_TOOLS` 直接 `return Verdict.OK` 跳过）；`server/app/main.py`（**无 `/policy/*` 路由**）；`server/app/permission_reviews.py`（`file_target` 要求 path，命令无 path 无法建审批行）；`extension-dsh/src/hooks/intercept.js`、`extension-dsh/src/command_risk.js`、`extension/hooks/src/index.ts`（命令 ask 分支已存在）。
+
+### 本轮定案（已决 · 5 点，先读）
+
+> 以下 5 项为上一阶段遗留的待拍板点，用户已明确**全部按建议定案**。本章据此把相应“待定 / 或新增 / 建议”表述落定为**已决**，并同步修订 10.1 三态规则、10.2 配置与优先级、10.4 Schema、10.5 验收与 10.6 衔接。
+
+1. **端点命名（已决）**：沿用既有 `/policy/command-guard`，并在其上扩展三态字段；**不新增** `/policy/command-policy`。
+2. **默认词表（已决）**：采用草案默认——`deny_tokens` 高危集、`ask_tokens` 灰名单、`allow_tokens` 安全只读集（详见 10.4.1；`allow_tokens` 增补 `dir`/`type`）。
+3. **只读任务宽松度（已决 · 修订）**：只读任务下，命中 `allow_tokens` 的纯只读命令仍判 `allow`、**不进审批**；仅命中 `deny_tokens`→`deny`、命中 `ask_tokens` 或“未知/无法解析”→`ask`。即 `readonly_task_command_action` **只作用于“写类/非只读命令”**，**不得让 `ls`/`cat`/`pwd` 这类只读命令被审批**（修订 10.1.1-3.iii / -4 / -6 及 AC6，废止此前“只读任务任何命令一律 ask”的表述）。
+4. **命令级审批（无 path）纳入本轮（已决）**：`approvals` 须支持“工具名级目标（无 path）”——`file_target`/`path_canonical` 以命令工具名/命令类别替代（如 `tool:pwsh`），**列入本轮交付与验收**，确保 AC2“ask→审批→重放”真正闭环（见 10.1.3-3、10.5 AC10、10.6）。
+5. **离线兜底（已决）**：服务端不可达时，**高危默认 fail-closed（deny）**，其余按插件本地策略兜底（见 10.1.3-1、10.3.1-5、AC11）。
+
+## 10.0 事实澄清与根因（现象 vs 原因，先读）
+
+1. **现象：CodeArts 命令 ask 无法触发。**
+   - 原因判定（结论性）：**服务端裁决缺口，非配置错误**。许可三态由 `hub.py:208` 依规则裁决 verdict 映射而来（`block→deny`、`suspicious→ask`、`ok→allow`）；但 L4 对命令只产出 `OK`（放行）或 `BLOCK`（命中高危即 deny），**从不产出 `SUSPICIOUS`**；L5 对命令工具（`COMMAND_TOOLS`）在 L52-54 **直接 `return Verdict.OK` 跳过**。故命令工具的 verdict 只能是 OK/BLOCK，映射后只能是 allow/deny，**永远不可能 ask**。插件侧（CodeArts `index.ts` 命令 ask 分支、DSH `intercept.js` 的 ask 停等）虽已具备处理 ask 的能力，但因服务端从不发 ask 而永不触发。
+2. **现象：命令纳管分级不可由用户配置。**
+   - 原因判定：**功能未实现（设计缺口）**。命令风险词集目前硬编码且三处不一致（CodeArts `DANGER_TOKENS` / DSH `command_risk.js:RISK_TOKENS` / 服务端 `extension/rules/agentguard.yaml:dangerous_tokens`）；服务端**不存在** `/policy/command-guard` 读写端点；无“分级策略”持久化、无修改审计。分级只能改代码重编译。
+3. **现象：命令 ask 的审批无法落库。**
+   - 原因判定：**衔接缺口（设计缺口）**。审批记录建立依赖“文件路径”，命令类工具无 path，`permission_reviews.file_target` 无 path 即失败，故无法生成待审批记录，也无从走“审批→重放”闭环。需扩展审批以支持“工具名级（无 path）审批”。**该项已纳入本轮交付与验收（见 10.1.3-3、AC10、10.6）。**
+4. **现象：真机 TC13 只验证了 deny。**
+   - 原因判定：**验收覆盖不足**（非功能缺陷）。TC13 当前实际覆盖“DSH 命令命中高危→deny / 名单外仅观测”，未覆盖 ask、allow 三态，也未覆盖三端一致与配置变更。
+
+**总体结论：** 本轮需要补齐的核心是“**服务端命令三态裁决能力 + 可配置分级策略 + 三端一致与配置审计**”，而非在插件侧重写 ask（插件侧停等已就绪，**补验收即可**）。
+
+## 10.1 命令类工具三态裁决
+
+### 10.1.1 业务规则
+
+1. **三态裁决总则**：命令类工具（在纳管名单内）执行前，服务端（AgentGuard Hub）必须给出 allow / ask / deny 三态之一并作为最终裁决；插件不得自行改写服务端裁决。
+   a. 验收条件：When 一条纳管名单内的命令工具请求执行, the AgentGuard Hub shall 返回 allow、ask、deny 之一，且该结论为三端最终裁决依据。
+2. **deny（明确高危）判定**：当命令分词后命中“高危 deny 词集”，或插件上报 `destructive=true` 时，服务端必须判 deny，且该命令不得执行。
+   a. 判定规则（可判定）：对命令串按空白与 shell 分隔符（`; | & ( ) < >` 等）分词、去引号与路径前缀、统一小写后**精确匹配** deny 词集；命中任一即 deny。默认 deny 词集至少包含 `rm rmdir rd del erase format mkfs dd shred shutdown reboot halt poweroff sudo su runas taskkill kill pkill iptables netsh reg regedit remove-item invoke-expression iex`（可配置扩展）。
+   b. 验收条件：When 命令命中 deny 词集或 destructive=true, the AgentGuard Hub shall 判 deny 并记录命中的特征词；该命令文件与进程均不执行。
+3. **ask（可疑 / 未知 / 只读任务写类命令）判定**：当命令未命中 deny，但满足下列任一“可疑条件”时，服务端必须判 ask，进入审批停等；批准后方可执行，拒绝/超时不得执行。
+   a. 判定规则（可判定，满足任一即 ask）：
+      i. **名单内未知**：命令工具在纳管名单内，但分词后既未命中 `deny_tokens`、也未命中 `allow_tokens`（安全子命令集）、且未命中 `ask_tokens` → 归为“未知风险”，按 `unknown_action`（默认 ask）处理。
+      ii. **可疑 token 命中**：分词后命中 `ask_tokens`（灰名单，默认含写/网络/安装/权限相关词，如 `mv cp chmod chown curl wget scp ssh nc install pip npm apt yum` 等未归入 deny 者）→ ask。
+      iii. **只读任务执行“写类/非只读命令”**：当会话绑定的任务为“只读任务”（该任务不含任何 `write` 级路径规则，且无 `write` 操作的已确认有效授权），且所执行命令为“写类/非只读命令”（命中 `ask_tokens`、或名单内未知、或不可解析，且**未命中** `allow_tokens`）→ 按 `readonly_task_command_action`（默认 ask）处理。**只读任务下命中 `allow_tokens` 的纯只读命令仍判 allow（见 10.1.1-4），不得进入审批；`readonly_task_command_action` 仅作用于写类/非只读命令。**
+      iv. **风险无法判定**：命令串为空或分词不可解析（destructive 无法得出）→ 按 `unparsable_action`（默认 ask）保守处理。
+   b. 验收条件：When 命令满足上述 (i)~(iv) 任一可疑条件, the AgentGuard Hub shall 判 ask 并生成待审批请求；When 用户在审批中批准, the 命令 shall 执行；When 拒绝或超时, the 命令 shall 不执行。
+4. **allow（名单外 / 明显安全）判定**：
+   a. 判定规则（可判定）：满足任一即 allow —— (i) 命令工具**不在**纳管名单内，按 `out_of_list_action`（默认 allow）处理；(ii) 命令工具在名单内且分词后命中 `allow_tokens`（安全只读子命令集，默认如 `ls dir cat type pwd echo head tail grep find git status git diff git log`）——**即使当前为只读任务，命中 `allow_tokens` 的纯只读命令仍判 allow、不进审批（本条优先于 10.1.1-3.iii 的只读任务动作）**；(iii) 命令仅由安全子命令构成，无写/删/网络/权限提升词。
+   b. 验收条件：When 命令属于名单外（`out_of_list_action=allow`）或命中安全 `allow_tokens`, the AgentGuard Hub shall 判 allow 并直接放行；When 只读任务执行 `ls`/`cat`/`pwd` 等命中 `allow_tokens` 的纯只读命令, the 系统 shall 判 allow 且不生成审批。
+5. **只读任务的界定**：“只读任务”指该会话绑定任务的权限清单中不存在任何 `write` 级路径规则，且不存在 `write` 操作的已确认有效授权；其余视为“含写任务”。
+   a. 验收条件：When 判定会话是否为只读任务, the 系统 shall 依据绑定任务的权限规则级别与已确认授权判定，并在审计中标注只读/含写结论。
+6. **判定优先级（定稿）**：判定必须遵循“**deny > `allow_tokens` 放行 > ask（含只读任务写类命令）> 名单外 allow**”；即命中 deny 词集/destructive 一律 deny；未命中 deny 但命中 `allow_tokens` 的纯只读命令一律 allow（只读任务下亦然）；其余可疑/未知/不可解析/只读任务的写类命令按 ask（或 `readonly_task_command_action`）；最后才落到名单外 `out_of_list_action`。
+   a. 验收条件：When 同一命令同时满足 deny 与其他条件, the 系统 shall 以 deny 为准；When 只读任务执行命中 `allow_tokens` 的纯只读命令（如 `ls`/`cat`/`pwd`）, the 系统 shall 判 allow（而非 ask）；When 只读任务执行写类/非只读命令, the 系统 shall 以只读任务命令动作（默认 ask）为准。
+7. **禁止项（边界如实）**：命令裁决仅限“工具名级 + 风险特征级”，禁止宣称命令内容级或系统调用级拦截；禁止对名单外已放行的命令声称已拦截。
+   a. 验收条件：If 对外描述命令管控能力, the 文档/界面 shall 明确限定为“工具名/风险特征级”，并对名单外放行如实标注“未纳管（仅观测/默认放行）”。
+
+### 10.1.2 交互流程
+
+```plantuml
+@startuml
+participant "宿主插件\n(CodeArts/DSH)" as P
+participant "AgentGuard Hub\n(命令三态裁决)" as H
+actor 用户 as U
+P -> H : permit_request(命令特征)：destructive/risk_tokens/command_guard/in_guard_list
+H -> H : 三态判定(deny > allow_tokens放行 > ask > 名单外allow)
+alt 命中 deny 词集 / destructive
+  H --> P : decision=deny（命中特征+依据）
+  P -> P : 阻断执行（命令不执行）
+else 可疑 / 未知 / 只读任务写类命令（非 allow_tokens）
+  H --> P : decision=ask（approval_id；命令无 path 则工具名级审批）
+  P -> U : 停等 + 审批请求（弹窗 / Web #/approvals）
+  U -> H : 批准 / 拒绝（可信 admin 凭证）
+  alt 批准
+    H --> P : approval=Approved
+    P -> H : 重放 permit_request
+    H --> P : decision=allow
+    P -> P : 执行命令
+  else 拒绝 / 超时
+    P -> P : 终止（不执行，超时 E_APPROVAL_TIMEOUT）
+  end
+else 名单外 / 安全子命令（含只读任务下 allow_tokens 纯只读）
+  H --> P : decision=allow（含纳管状态/依据）
+  P -> P : 直接执行
+end
+@enduml
+```
+
+### 10.1.3 异常场景
+
+1. **策略不可用 / Hub 不可达**
+   a. 触发条件：插件无法从 Hub 获取命令裁决（离线/超时）。
+   b. 系统行为：按插件本地配置兜底裁决（见 10.2 优先级），高危默认 fail-closed（deny）；离线兜底结论必须标注“离线兜底”。
+   c. 用户感知：提示“离线兜底判定：<结论>”或“命令管控离线，按本地策略处理”。
+2. **命令特征解析失败**
+   a. 触发条件：命令串为空或无法分词。
+   b. 系统行为：按 `unparsable_action`（默认 ask）处理并进入审计；不得静默放行。
+   c. 用户感知：审批/记录标注“风险未判定，按可疑处理”。
+3. **命令级审批（无 path，本轮纳入交付与验收）**
+   a. 触发条件：命令 ask 需要审批，但命令类工具无文件路径（如 `pwsh`/`bash` 等），需以“工具名级目标（无 path）”建立审批单。
+   b. 系统行为：审批单 `file_target`/`path_canonical` 以命令工具名/命令类别替代（如 `tool:pwsh`），凭 tool + 命令特征 + 会话建单；审批流程与文件审批一致（批准→重放、拒绝/超时→不放行）；即时弹窗不可用时转集中待审批入口，不默认拒绝、不静默放行。
+   c. 用户感知：提示前往 Web `#/approvals`；若审批载体不可用则 `E_APPROVAL_UI_UNAVAILABLE`，默认不放行。
+
+## 10.2 分级可由用户配置（配置载体与优先级）
+
+### 10.2.1 业务规则
+
+1. **配置优先级（三层）**：命令三态分级的配置来源必须遵循优先级——**① 服务端策略（权威，最高）> ② 插件本地 config（兜底）> ③ 内置默认（最低）**；同一配置项被高优先级显式设置时覆盖低优先级。
+   a. 验收条件：When 同一配置项在服务端策略与插件本地同时存在, the 系统 shall 以服务端策略为准；When 服务端未设置该项, the 系统 shall 取插件本地值；When 均未设置, the 系统 shall 取内置默认值。
+2. **服务端策略为主（端点已定名）**：命令分级策略必须以服务端为中心存储与下发，**沿用既有 `/policy/command-guard` 端点并在其上扩展三态字段**（`deny_tokens`/`ask_tokens`/`allow_tokens`/`unknown_action`/`out_of_list_action`/`readonly_task_command_action`/`unparsable_action` 等）读写；**不新增** `/policy/command-policy`；服务端策略为“最终裁决方”的判定依据。
+   a. 验收条件：When 管理员读取命令策略, the 系统 shall 返回完整分级配置（含 10.4 所列字段与 `policy_version`）；When 管理员修改并保存, the 系统 shall 持久化新策略。
+3. **可配置内容（至少）**：策略至少须可配置——高危 deny 词集、ask 触发特征集、安全 allow 子命令集、`unknown_action`（名单内未知默认动作 allow|ask|deny）、`out_of_list_action`（名单外默认动作 allow|ask|deny）、`readonly_task_command_action`（只读任务执行“写类/非只读命令”动作 ask|deny；命中 `allow_tokens` 的纯只读命令仍 allow、不受此项影响）、`unparsable_action`（不可解析动作 ask|deny）、命令工具名单 `commandGuardList`、`guardCommands`（默认 true）、`reminder_frequency`（提醒频率）。
+   a. 验收条件：When 管理员查看可配置项, the 系统 shall 至少暴露上述字段且每项有默认值与取值域（见 10.4）。
+4. **`guardCommands` 默认开启**：命令纳管总开关 `guardCommands` 默认必须为 `true`；仅当用户显式设为 `false` 时才关闭纳管（关闭后仅观测放行，且不得宣称拦截）。
+   a. 验收条件：When 系统以默认配置启动, the `guardCommands` shall 为 true；When 用户显式关闭, the 系统 shall 转为仅观测并在界面/日志标注“命令纳管=关”。
+5. **修改生效方式（热更新 / 重启）**：服务端策略修改必须对后续命令裁决**即时生效（热更新，无需重启）**；插件本地 config 修改因宿主限制须**重启宿主**（CodeArts 需同步插件并彻底重启 IDE，DSH 需重启），且必须显式提示用户“需重启”。
+   a. 验收条件：When 管理员修改服务端分级策略, the 系统 shall 使后续命令裁决按新策略执行（无需重启）；When 用户修改插件本地 config, the 系统 shall 提示“需重启宿主生效”。
+6. **审计留痕（谁/何时/改了什么）**：每次分级策略修改必须写入一条管理审计，记录操作者、时间、变更的策略键（target）、变更前后差异（before/after）及策略版本。
+   a. 验收条件：When 管理员修改任一命令分级策略项, the 系统 shall 记录 principal、时间、变更键、变更前后值与新 `policy_version`，且该记录可被管理端查询。
+7. **并发与幂等**：策略并发修改须以 `policy_version` 串行化，避免覆盖丢失；同一版本重复提交须幂等。
+   a. 验收条件：When 两个管理员基于同一旧版本并发修改, the 系统 shall 检测版本冲突并拒绝其一，不静默覆盖。
+8. **禁止项**：禁止无审计的分级变更；禁止执行侧（插件/Agent）凭证修改全局命令分级策略（须 admin 凭证）。
+   a. 验收条件：If 以执行凭证调用策略修改, then the 系统 shall 返回 403 并记录。
+
+### 10.2.2 交互流程
+
+```plantuml
+@startuml
+actor 管理员 as A
+participant "Web 控制台 / 侧边栏" as UI
+participant "AgentGuard Hub\n(策略服务)" as H
+participant "宿主插件\n(CodeArts/DSH)" as P
+A -> UI : 打开命令分级策略
+UI -> H : GET /policy/command-guard（admin）
+H --> UI : 当前策略 + policy_version
+A -> UI : 修改 deny 词集 / ask 词集 / 默认动作
+UI -> H : PUT /policy/command-guard（含 version，admin 凭证）
+H -> H : 版本校验 + 持久化 + 写管理审计(谁/何时/改了什么)
+H --> UI : 新策略 + 新 policy_version
+Note over H: 后续命令裁决即时按新策略（热更新）
+P -> H : permit_request（下一次命令）
+H --> P : 按新策略裁决（三端一致）
+Note over P: 若改的是插件本地 config：需重启宿主生效
+@enduml
+```
+
+### 10.2.3 异常场景
+
+1. **版本冲突**
+   a. 触发条件：两人基于同一 `policy_version` 并发修改。
+   b. 系统行为：后者被拒并提示刷新后重试，不覆盖。
+   c. 用户感知：`E_POLICY_VERSION_CONFLICT`。
+2. **策略字段非法**
+   a. 触发条件：提交配置超出取值域（如 `unknown_action` 非 allow/ask/deny）。
+   b. 系统行为：拒绝保存并指出非法字段，不部分生效。
+   c. 用户感知：`E_POLICY_INVALID` + 字段说明。
+3. **服务端策略与插件本地冲突**
+   a. 触发条件：两端对同一项取值不同。
+   b. 系统行为：以服务端为准，并在插件日志/界面提示“本地值与服务端不一致（以服务端为准）”。
+   c. 用户感知：提示信息。
+
+## 10.3 三端一致口径
+
+### 10.3.1 业务规则
+
+1. **服务端为最终裁决方**：CodeArts 与 DSH 插件必须上报命令特征，由服务端统一裁决；插件不得给出与最终裁决相悖的结论（本地配置仅用于离线兜底）。
+   a. 验收条件：When 任一端上报同一命令, the AgentGuard Hub shall 产出唯一三态结论，插件以其为准执行 allow/ask/deny。
+2. **插件统一上报字段**：两端插件在命令工具执行前必须上报统一特征字段：`destructive`（布尔）、`risk_tokens`（命中特征词列表）、`command_guard`（纳管状态 on/off）、`in_guard_list`（是否名单内）、`risk_tokens_version`（特征库版本），且不上报命令原文。
+   a. 验收条件：When 命令工具执行前, the 插件 shall 上报 destructive/risk_tokens/command_guard/in_guard_list/risk_tokens_version；dsh 已实现该上报，CodeArts 须补齐 `command_guard/in_guard_list/risk_tokens_version` 以对齐。
+3. **同一命令三端判定一致**：对同一命令文本、同一任务上下文，CodeArts、DSH、服务端直判三条路径必须得到同一三态结论（allow/ask/deny），差异为 0。
+   a. 验收条件：When 对同一命令在两端插件与服务端分别裁决, the 三者 shall 返回一致的 decision，一致率 100%。
+4. **ask 停等已就绪、补验收**：DSH 已实现 ask 动作边界停等（批准→重放、拒绝→终止、超时→不放行）；CodeArts 已具备命令 ask 分支（`awaitApproval` + 重放）。本轮不重写停等逻辑，**只补“服务端能返回 ask”及三端一致的验收**。
+   a. 验收条件：When 服务端对命令返回 ask, the CodeArts 与 DSH shall 进入停等并完成“批准→重放执行 / 拒绝→终止 / 超时→不放行”，并有对应验收用例。
+5. **离线兜底一致性**：当服务端不可达时，两端必须按各自本地配置兜底，并在审计/提示标注“离线兜底”；离线兜底结论不得冒充在线最终裁决。
+   a. 验收条件：If 服务端不可达, then the 插件 shall 按本地配置裁决并标注“离线兜底”，且高危默认 fail-closed（deny）。
+6. **特征库版本可追溯**：三端用于比对的词集/特征库必须有版本标识，裁决审计须带版本，便于“换版后为何判不同”追溯。
+   a. 验收条件：When 一次命令裁决完成, the 审计 shall 带 `risk_tokens_version` 与 `policy_version`。
+
+### 10.3.2 交互流程
+
+```plantuml
+@startuml
+participant "CodeArts 插件" as CA
+participant "DSH 插件" as DSH
+participant "AgentGuard Hub" as H
+actor 验收员 as T
+CA -> H : permit_request(同一命令特征)
+DSH -> H : permit_request(同一命令特征)
+H --> CA : decision(唯一)
+H --> DSH : decision(同一)
+T -> T : 比对两端 decision + 服务端直判 = 一致
+Note over T: 一致性验收：deny/ask/allow 三场景 × 三端，差异必须为 0
+@enduml
+```
+
+### 10.3.3 异常场景
+
+1. **两端上报字段不一致**
+   a. 触发条件：一端上报 `command_guard`，另一端未上报。
+   b. 系统行为：服务端按缺失字段保守处理并在审计标注“字段缺失”，同时作为验收不通过项。
+   c. 用户感知：审计/验收报告标注不一致点。
+2. **一端离线导致结论不同**
+   a. 触发条件：一端在线按服务端策略、另一端离线按本地兜底，结论不同。
+   b. 系统行为：离线端结论标注“离线兜底”，不作为三端一致性的通过样本；恢复在线后重验。
+   c. 用户感知：验收记录区分在线/离线。
+
+## 10.4 配置项 Schema 草案（跨端对接契约 · 逻辑约束）
+
+> 说明：以下为**配置契约（逻辑约束）**，供 codex(server) / dsh / codearts 对接；描述字段名、逻辑类型、默认值、取值域与语义，**不含存储方式 / 索引 / 表结构**（具体存储与端点实现见 design）。类型指业务逻辑类型，非数据库列类型。
+
+### 10.4.1 命令分级策略（CommandPolicy，服务端权威）
+
+1. **`guardCommands`**：布尔；默认 `true`；取值 `true|false`；命令纳管总开关，false 时仅观测放行。
+2. **`commandGuardList`**：字符串数组；默认 `["pwsh","bash","shell","exec","run","command","terminal"]`；元素为小写工具名；命令工具名单（工具名级）。
+3. **`deny_tokens`**：字符串数组；默认至少含 `rm,rmdir,rd,del,erase,format,mkfs,dd,shred,shutdown,reboot,halt,poweroff,sudo,su,runas,taskkill,kill,pkill,iptables,netsh,reg,regedit,remove-item,invoke-expression,iex`；元素为小写词；命中即 deny。
+4. **`ask_tokens`**：字符串数组；默认灰名单（如 `mv,cp,chmod,chown,curl,wget,scp,ssh,nc,install,pip,npm,apt,yum` 等未归 deny 者）；元素为小写词；命中即 ask。
+5. **`allow_tokens`**（安全子命令集）：字符串数组；默认 `["ls","dir","cat","type","pwd","echo","head","tail","grep","find","git status","git diff","git log"]`；命中即 allow（**含只读任务下命中即 allow、不进审批**）。
+6. **`unknown_action`**：枚举 `allow|ask|deny`；默认 `ask`；名单内命令未知（未命中任何词集）时的默认动作。
+7. **`out_of_list_action`**：枚举 `allow|ask|deny`；默认 `allow`；名单外命令的默认动作。
+8. **`readonly_task_command_action`**：枚举 `ask|deny`；默认 `ask`；只读任务执行“写类/非只读命令”的动作（**命中 `allow_tokens` 的纯只读命令仍 allow、不受此项影响**）。
+9. **`unparsable_action`**：枚举 `ask|deny`；默认 `ask`；命令无法解析时的动作。
+10. **`reminder_frequency`**：枚举 `every|first|high_risk_only`；默认 `high_risk_only`（衔接 9.2“仅高风险+首次”）；命令判定提醒频率。
+11. **`risk_tokens_version`**：字符串；默认 `dsh-risk-2026-12`；特征库版本。
+12. **`policy_version`**：整数；默认 `1`，每次修改自增；用于并发控制与审计。
+13. **`updated_by` / `updated_at`**：字符串 / 时间；策略最近修改者与时间（审计用）。
+
+### 10.4.2 插件本地配置（PluginCommandConfig，兜底；字段与 CommandPolicy 同名同义）
+
+1. **本地字段集**：`guardCommands`、`commandGuardList`、`deny_tokens`、`ask_tokens`、`allow_tokens`、`unknown_action`、`out_of_list_action`、`readonly_task_command_action`、`unparsable_action`（同名同义，作为服务端不可达时的兜底）。
+2. **约束**：本地字段缺省时回退内置默认；在线时一律以服务端 `CommandPolicy` 为准。
+
+### 10.4.3 命令裁决审计（CommandDecision，逻辑约束）
+
+1. **`session_id`**：必填；所属会话。
+2. **`tool`**：必填；命令工具名。
+3. **`command_guard`**：必填；`on|off`；本条命令纳管状态。
+4. **`in_guard_list`**：必填；布尔；是否在名单内。
+5. **`destructive`**：必填；布尔；是否高危。
+6. **`risk_tokens`**：必填；字符串数组；命中特征词（不含原文）。
+7. **`risk_tokens_version` / `policy_version`**：必填；特征库与策略版本。
+8. **`decision`**：必填；`allow|ask|deny`。
+9. **`basis`**：必填；命中依据（命中哪个词集/规则或“名单外/只读任务”等）。
+10. **`offline_fallback`**：布尔；是否离线兜底结论。
+11. **`occurred_at`**：必填；时间。
+
+## 10.5 验收标准（可核验）
+
+1. **AC1 命中高危→deny**：执行命中 `deny_tokens`（如 `rm -rf`、`Remove-Item`、`shutdown`）或 `destructive=true` 的命令 → 服务端判 deny，命令**不执行**，审计含命中特征与依据；三端（CodeArts/DSH/服务端直判）一致为 deny。
+2. **AC2 可疑 / 未知 / 只读任务写类命令→ask→审批→重放（含无 path 命令级审批闭环）**：执行命中 `ask_tokens`、或“名单内未知”、或“只读任务跑写类/非只读命令” → 服务端判 ask，插件停等并弹出/Web 审批；**命令类工具无 path 时以“工具名级目标”（如 `tool:pwsh`）建审批单**；admin 批准后重放 permit 并执行；拒绝则不执行；超时按 `E_APPROVAL_TIMEOUT` 不放行。审计见 `approval_asked` / `approval_decided`；三端一致为 ask。
+3. **AC3 名单外 / 安全→allow**：名单外命令（`out_of_list_action=allow`）或命中 `allow_tokens` 的命令 → 判 allow 直接执行，审计标注“未纳管/安全子命令”；三端一致为 allow。
+4. **AC4 修改分级后行为随之改变且有审计**：管理员将某命令从 ask 调整为 deny（或改 `unknown_action` / `out_of_list_action`）并保存后，对同一命令的下一次裁决行为随之改变；审计记录“谁（principal）在何时（updated_at）改了哪条（变更键）及变更前后（before/after）+ 新 policy_version”；服务端修改无需重启即时生效。
+5. **AC5 三端一致**：对 deny/ask/allow 三场景各至少 1 条命令，CodeArts、DSH、服务端直判结论一致（差异 0），且审计带 `risk_tokens_version` 与 `policy_version`。
+6. **AC6 只读任务判定正确（含宽松度）**：只读任务（无 write 规则/授权）执行**写类/非只读命令**判 ask；但只读任务执行 `ls`/`cat`/`pwd`/`dir`/`type` 等命中 `allow_tokens` 的**纯只读命令判 allow、不进审批**；只读任务执行命中 `deny_tokens` 的命令判 deny；含写任务的同一命令按其他规则判定；判定结论入审计。
+7. **AC7 `guardCommands` 默认开**：默认配置下 `guardCommands=true`；显式 false 时仅观测放行并在界面/日志标注“命令纳管=关”。
+8. **AC8 配置生效方式**：服务端策略改后无需重启即生效；插件本地 config 改后提示“需重启宿主”。
+9. **AC9 边界如实**：界面/文档/答辩材料限定“工具名/风险特征级”，对名单外放行如实标注“未纳管/仅观测/默认放行”，不宣称内容级/syscall 级。
+10. **AC10 命令级（无 path）审批闭环**：对命令类工具（无文件路径）触发 ask → 成功建立“工具名级”审批单（`file_target`/`path_canonical` 以 `tool:<工具名>` 替代，如 `tool:pwsh`）→ admin 批准 → 重放并执行；拒绝/超时 → 不放行；审计可查该审批单及 decide 记录（确保 AC2 闭环）。
+11. **AC11 离线高危 fail-closed**：模拟服务端不可达 → 命中 `deny_tokens` 的高危命令默认判 deny（fail-closed、不执行）；非高危命令按插件本地策略兜底，结论标注“离线兜底”并置 `offline_fallback=true`。
+12. **AC12 端点唯一落地**：本轮仅在既有 `/policy/command-guard` 上实现 `GET/PUT` 三态策略读写（含 `policy_version` 与修改审计），**不存在** `/policy/command-policy` 端点。
+
+## 10.6 与现有 B15/T09、`/policy/command-guard`、真机 TC13 的衔接与差异
+
+| 维度 | 现状（只读核对） | 本轮新增/修改 | 衔接点与差异（结论性） |
+|---|---|---|---|
+| **B15 / T09 命令纳管** | `guardCommands` 默认开已在 DSH 实现（`index.js:90`、`intercept.js:108`、`cordis.patch.yml:49`）；DSH `command_risk.js` 与 `destructive/risk_tokens/command_guard` 上报已实现；CodeArts 命令分支已能处理 ask（`index.ts:221-238`、`242-249`） | 服务端补齐**三态裁决**（当前缺 ask）；补齐**可配置分级**；CodeArts 补 `command_guard/in_guard_list/risk_tokens_version` 上报 | **差异①**：B15 只做到 deny/allow，本轮升级为 deny/ask/allow。**差异②**：B15 词集硬编码三份且不一致，本轮收敛为“服务端策略 + 版本化”。 |
+| **`/policy/command-guard`** | design.md 的 B15 规划该端点，但代码中**不存在 `/policy/*` 路由**（`main.py` 仅到 `/health`、`/ui/auth` 等） | **本轮落地端点即 `/policy/command-guard`**：实现 `GET/PUT /policy/command-guard` 并在其上扩展三态字段（字段按 10.4.1），含 `policy_version` 与修改审计；**不新增 `/policy/command-policy`** | **差异**：从“规划存在”到“必须落地”，并扩展三态字段、version 并发控制与修改审计（原规划未含版本与审计细节）。 |
+| **真机 TC13** | TC13 实际覆盖“DSH 命令命中高危→deny / 名单外仅观测”，未覆盖 ask/allow、三端一致与配置变更 | 扩展为**三态 + 三端一致 + 配置变更**验收；新增“命令 ask”审批链路（**含无 path 的工具名级审批闭环**） | **差异**：TC13 由“单场景 deny 验证”扩展为“三态 × 三端 + 配置变更审计”的完整验收矩阵。 |
+| **命令审批载体** | `permission_reviews.file_target` 要求 path，命令无 path 无法建审批行 | **纳入本轮交付与验收**：扩展审批以支持“工具名级（无 path）审批”——`file_target`/`path_canonical` 以 `tool:<工具名>`（如 `tool:pwsh`）替代，凭 tool + 命令特征 + 会话建单 | **由缺口转为本轮范围**：命令 ask 走“审批→重放”闭环（AC2/AC10）所需建单逻辑在本轮完成，不再列为待办缺口。 |
+| **三态映射机理** | `hub.py:208`：`block→deny / suspicious→ask / ok→allow`；L4 命令仅 OK/BLOCK；L5 命令直接 `return OK` | 服务端新增“命令三态判定”（**已决定案**：在 L4 扩展命令分级判定，或新增命令裁决层），使可疑命令产出 SUSPICIOUS（映射 ask）或直接产出三态 | **设计落地（已决）**：L4 扩展“命令分级判定”或新增裁决层；L5 命令分支不再无条件 `return OK`。 |
+
+> 说明：第 10 章为“命令类工具三态裁决 + 用户可配置分级”的需求规格，覆盖用户新决策（三态分级可裁决、分级可由用户设置、`guardCommands` 默认开）。具体设计（策略存储、端点实现、L4/L5 改造落点、命令级审批数据结构）由 design 阶段负责，本章不涉及实现代码。

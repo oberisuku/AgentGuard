@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from .auth import Principal
 from .lease import LeasePathError, LeaseStore, canonical_lease_key
 from .pathutil import PathError, resolve_path_context
 from .models import AgentSource, Event, EventType
@@ -42,7 +43,7 @@ class HubManager:
         # F-003：可选的主体解析器。single 模式下旧 token 仍可由 resolver 识别；
         # split 模式下 exec token 也能握手，由 principal 决定后续作用域。
         self.principal_resolver = principal_resolver
-        self.conn_principal: dict[str, object] = {}
+        self.conn_principal: dict[str, Principal | None] = {}
         # demo：每个 agent 只保留最近一条连接（同一 Agent 多会话暂不区分）
         self.conns: dict[str, WebSocket] = {}
         # M1a：hello / permit 帧上报的路径上下文（client_os / workspace_root / host）。
@@ -61,7 +62,7 @@ class HubManager:
             principal = self.principal_resolver(token)
         # 单 token 兼容：resolver 未识别时仍按旧 token 比对；
         # resolver 识别成功（split 的 exec/admin）则放行。
-        if principal is None and token != self.token:
+        if principal is None and (self.principal_resolver is not None or token != self.token):
             await websocket.close(code=4401)  # 认证失败
             return
         try:
@@ -77,11 +78,12 @@ class HubManager:
         self.conns[agent] = websocket
         self.conn_principal[agent] = principal
         # 记录 hello 声明的路径上下文；缺 client_os 时在 hello_ack 里提示升级。
-        self.conn_ctx[agent] = {
+        connection_path = {
             "client_os": first.get("client_os"),
             "workspace_root": first.get("workspace_root"),
             "host": first.get("host"),
         }
+        self.conn_ctx[agent] = connection_path
         # M4：能力声明是契约，不是礼貌用语；服务端据此决定发不发控制指令。
         self.conn_caps[agent] = first.get("capabilities") or {}
         self.conn_diagnostics[agent] = {
@@ -95,7 +97,8 @@ class HubManager:
             })
             while True:
                 msg = await websocket.receive_json()
-                await self._dispatch(agent, websocket, msg)
+                await self._dispatch(agent, websocket, msg, principal=principal,
+                                     connection_path=connection_path)
         except WebSocketDisconnect:
             pass
         finally:
@@ -130,7 +133,9 @@ class HubManager:
         if len(recent) > 32:
             del recent[next(iter(recent))]
 
-    async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any]) -> None:
+    async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any], *,
+                        principal: Principal | None = None,
+                        connection_path: dict[str, Any] | None = None) -> None:
         t = msg.get("type")
         if t == "event":
             # F-015：非法帧只回 event_ack 失败，不关闭连接；合法帧处理完必回执。
@@ -161,6 +166,7 @@ class HubManager:
         elif t == "permit_request":
             # B 档许可：把许可请求当作 TOOL_PRE_EXECUTE 事件过规则引擎。
             # 关键：任何异常都必须回 permit_response，否则插件永久 await、会话卡死。
+            metadata = {}
             try:
                 raw_tool = msg.get("tool", "")
                 tool = (raw_tool if isinstance(raw_tool, str)
@@ -169,7 +175,7 @@ class HubManager:
                 payload = {"tool": tool, "path": msg.get("path", "")}
                 # M1a：permit 帧优先，缺失时用同一连接的 hello 声明兜底。
                 # 两者都没有时 client_os=None，严格模式会拒绝（不默认 posix）。
-                base = self.conn_ctx.get(agent, {})
+                base = connection_path if connection_path is not None else self.conn_ctx.get(agent, {})
                 client_os = msg.get("client_os") or base.get("client_os")
                 workspace_root = msg.get("workspace_root") or base.get("workspace_root")
                 payload["client_os"] = client_os
@@ -180,6 +186,25 @@ class HubManager:
                     payload["destructive"] = msg["destructive"]
                 if "risk_tokens" in msg:
                     payload["risk_tokens"] = msg["risk_tokens"]
+                soft_tokens = msg.get("soft_risk_tokens")
+                if isinstance(soft_tokens, list):
+                    payload["soft_risk_tokens"] = soft_tokens[:64]
+                if msg.get('command_guard') in ('on', 'off'):
+                    payload['command_guard'] = msg['command_guard']
+                for flag in ('in_guard_list', 'parsed'):
+                    if isinstance(msg.get(flag), bool):
+                        payload[flag] = msg[flag]
+                for key in ('request_digest', 'args_digest'):
+                    value = msg.get(key)
+                    if (isinstance(value, str) and len(value) == 64
+                            and all(ch in '0123456789abcdefABCDEF' for ch in value)):
+                        payload[key] = value.lower()
+                risk_version = msg.get('risk_tokens_version')
+                if isinstance(risk_version, str) and 0 < len(risk_version) <= 128:
+                    payload['risk_tokens_version'] = risk_version
+                call_id = msg.get("call_id")
+                if isinstance(call_id, str) and 0 < len(call_id) <= 256:
+                    payload["call_id"] = call_id
                 if "operation" in msg:
                     payload["operation"] = msg["operation"]
                 ev = Event(
@@ -192,11 +217,14 @@ class HubManager:
                     workspace_root=workspace_root,
                 )
                 ev._permit_request = True
+                ev._principal = principal if connection_path is not None else self.conn_principal.get(agent)
                 self._note_session(agent, ws, ev.session_id)
                 result = await self.event_handler(ev)
                 verdict = result.get("verdict", "ok")
                 decision = {"block": "deny", "suspicious": "ask"}.get(verdict, "allow")
                 reason = result.get("reason", "")
+                metadata = {key: result[key] for key in ("approval_id", "expires_at", "error_code", "hint", "default_hit")
+                            if key in result}
             except Exception as e:  # noqa: BLE001
                 decision, reason = "deny", f"hub error（fail-closed）: {e}"
             print(f"[AgentGuard] permit from {agent}: decision={decision} reason={reason}")
@@ -205,6 +233,7 @@ class HubManager:
                 "request_id": msg.get("request_id"),
                 "decision": decision,
                 "reason": reason,
+                **metadata,
             })
 
         elif t == "lease_request":

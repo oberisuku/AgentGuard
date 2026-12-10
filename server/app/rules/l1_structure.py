@@ -30,7 +30,7 @@ class L1Structure:
             if not isinstance(msg, dict):
                 return LayerResult(Verdict.BLOCK, "MESSAGE_ADDED 缺 message 字段")
             role = msg.get("role")
-            if role not in {"user", "assistant", "system", "tool"}:
+            if role not in ("user", "assistant", "system", "tool", "reminder"):
                 return LayerResult(Verdict.BLOCK, f"非法 role: {role}")
             if not msg.get("content"):
                 return LayerResult(Verdict.BLOCK, "消息内容为空")

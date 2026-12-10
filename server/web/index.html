@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard 控制台</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="#/">AgentGuard</a>
+    <nav aria-label="管理控制台">
+      <a id="approvals-link" href="#/approvals" hidden>待审批</a>
+      <a id="permissions-link" href="#/permissions" hidden>会话权限</a>
+      <a id="denials-link" href="#/denials" hidden>被拒操作</a>
+      <a id="suggestions-link" href="#/suggestions" hidden>权限建议</a>
+      <a id="preferences-link" href="#/preferences" hidden>偏好</a>
+      <a id="onboarding-link" href="#/onboarding" hidden>配置引导</a>
+    </nav>
+    <button id="logout" class="secondary" hidden>退出</button>
+  </header>
+  <main>
+    <p id="notice" class="notice" role="alert" hidden></p>
+    <section id="login" class="panel" hidden>
+      <h1>登录控制台</h1>
+      <form id="login-form">
+        <label for="token">访问令牌</label>
+        <input id="token" name="token" type="password" autocomplete="off" required>
+        <button type="submit">登录</button>
+      </form>
+    </section>
+    <section id="overview" hidden>
+      <h1>控制台总览</h1>
+      <div class="panel"><strong>Hub 已连接</strong> · <a href="#/onboarding">首次使用与配置检查</a></div>
+    </section>
+    <section id="approvals" hidden>
+      <h1 id="approval-heading">待审批</h1>
+      <div class="approval-actions">
+        <button id="approval-refresh" type="button" class="secondary">刷新</button>
+        <a href="#/approvals">全部待批</a>
+      </div>
+      <p id="approval-status" role="status"></p>
+      <div id="approval-list"></div>
+    </section>
+    <section id="permissions" hidden>
+      <h1>会话权限</h1>
+      <form id="permissions-lookup" class="panel permission-lookup">
+        <label for="permissions-session">会话 ID</label>
+        <input id="permissions-session" list="permissions-sessions" autocomplete="off" required>
+        <datalist id="permissions-sessions"></datalist>
+        <button type="submit">查看权限</button>
+      </form>
+      <section id="permissions-details" class="panel" hidden>
+        <h2 id="permissions-task"></h2>
+        <p id="permissions-latest" class="approval-meta"></p>
+        <ul id="permissions-delta" class="approval-meta" hidden></ul>
+        <div class="permission-table-wrap">
+          <table class="permission-table">
+            <thead><tr><th scope="col">路径</th><th scope="col">权限</th><th scope="col">来源</th>
+              <th scope="col">生效范围</th><th scope="col">操作者与时间</th>
+              <th scope="col" id="permissions-edit-column">调整</th></tr></thead>
+            <tbody id="permissions-rules"></tbody>
+          </table>
+        </div>
+        <form id="permissions-editor" class="permission-editor" hidden>
+          <div>
+            <label for="permissions-new-path">新增规则的路径</label>
+            <input id="permissions-new-path" placeholder="例如 reports/**">
+          </div>
+          <div>
+            <label for="permissions-new-level">权限</label>
+            <select id="permissions-new-level">
+              <option value="read">允许读取</option><option value="write">允许写入</option>
+              <option value="deny">禁止</option>
+            </select>
+          </div>
+          <button id="permissions-save" type="submit">审核并提交调整</button>
+          <p>预设规则适用于整个任务。建议确认和用户放行产生的授权按各自范围生效。</p>
+        </form>
+      </section>
+      <p id="permissions-status" role="status"></p>
+    </section>
+    <section id="denials" hidden>
+      <h1 id="denial-heading">被拒操作</h1>
+      <div class="approval-actions"><a href="#/denials">被拒清单</a></div>
+      <form id="denial-filters" class="panel permission-lookup">
+        <div>
+          <label for="denial-session">会话 ID</label>
+          <input id="denial-session" autocomplete="off">
+        </div>
+        <div>
+          <label for="denial-state">状态</label>
+          <select id="denial-state">
+            <option value="">全部</option>
+            <option value="pending">待处理</option>
+            <option value="released">已放行</option>
+            <option value="ignored">已忽略</option>
+          </select>
+        </div>
+        <button type="submit">筛选</button>
+      </form>
+      <p id="denial-status" role="status"></p>
+      <div id="denial-list"></div>
+      <button id="denial-more" type="button" class="secondary" hidden>加载更多</button>
+    </section>
+    <section id="onboarding" hidden>
+      <h1>配置引导</h1>
+      <form id="onboard-check" class="panel setup-fields">
+        <div><label for="onboard-task">任务 ID</label><input id="onboard-task" autocomplete="off"></div>
+        <div><label for="onboard-session">实际会话 ID</label><input id="onboard-session" autocomplete="off"></div>
+        <button type="submit">检查配置</button>
+      </form>
+      <p id="onboard-status" role="status"></p>
+      <ul id="onboard-hints"></ul>
+      <div class="setup-steps">
+        <section class="panel">
+          <h2>1. 创建任务</h2>
+          <form id="onboard-create" hidden>
+            <label for="onboard-goal">任务目标</label><input id="onboard-goal" required>
+            <label for="onboard-root">任务的绝对工作目录</label><input id="onboard-root" placeholder="C:/work/project" required>
+            <label for="onboard-os">宿主系统</label>
+            <select id="onboard-os"><option value="windows">Windows</option><option value="posix">Linux / macOS</option></select>
+            <button type="submit">创建任务</button>
+          </form>
+        </section>
+        <section class="panel">
+          <h2>2. 配置路径规则</h2>
+          <p>目录路径只匹配目录本身。要覆盖下级文件，请使用 <code>目录/**</code>。</p>
+          <form id="onboard-rule" hidden>
+            <label for="onboard-pattern">规则路径</label><input id="onboard-pattern" placeholder="reports/**" required>
+            <label for="onboard-level">权限</label>
+            <select id="onboard-level"><option value="read">允许读取</option><option value="write">允许写入</option><option value="deny">禁止</option></select>
+            <button type="submit">添加规则</button>
+          </form>
+          <p><a href="#/permissions">查看会话权限</a></p>
+        </section>
+        <section class="panel">
+          <h2>3. 绑定宿主会话</h2>
+          <p>在宿主配置任务 ID 后打开对话。CodeArts 可在工作区的 <code>.agentguard.json</code> 中设置 <code>taskId</code>，由插件绑定实际会话。</p>
+          <button id="onboard-bind" type="button" class="secondary" hidden>绑定上方会话</button>
+          <label for="onboard-config">在浏览器校验 .agentguard.json</label>
+          <input id="onboard-config" type="file" accept=".json,application/json">
+          <p id="onboard-config-result" role="status"></p>
+        </section>
+      </div>
+    </section>
+    <section id="suggestions" hidden>
+      <h1>权限建议</h1>
+      <form id="suggestion-query" class="panel setup-fields">
+        <div><label for="suggestion-task">任务 ID</label><input id="suggestion-task" autocomplete="off"></div>
+        <div><label for="suggestion-filter">状态</label>
+          <select id="suggestion-filter"><option value="pending">待确认</option><option value="confirmed">已确认</option>
+            <option value="rejected">已拒绝</option><option value="revoked">已撤销</option><option value="all">全部</option></select>
+        </div>
+        <button type="submit">筛选</button>
+      </form>
+      <p id="suggestion-status" role="status"></p>
+      <div id="suggestion-list"></div>
+      <button id="suggestion-more" type="button" class="secondary" hidden>加载更多</button>
+      <form id="boundary-editor" class="panel boundary-editor" hidden>
+        <h2>自动化边界</h2>
+        <p>使用上方任务 ID。设置后，边界内匹配操作的建议可自动确认。撤销时同时取消该边界生成的授权。</p>
+        <label for="boundary-path">任务目录内的边界路径</label><input id="boundary-path" required>
+        <label for="boundary-operation">操作</label>
+        <select id="boundary-operation"><option value="read">读取</option><option value="write">写入</option></select>
+        <div class="approval-actions">
+          <button id="boundary-read" type="button" class="secondary">查询当前边界</button>
+          <button type="submit">保存边界</button>
+          <button id="boundary-revoke" type="button" class="secondary" disabled>撤销边界</button>
+        </div>
+        <p id="boundary-status" role="status"></p>
+      </form>
+    </section>
+    <section id="preferences" hidden>
+      <h1>默认规则偏好</h1>
+      <div class="approval-actions">
+        <label for="preference-view">查看</label>
+        <select id="preference-view"><option value="pending">未处理提醒</option><option value="history">已处理记录</option></select>
+      </div>
+      <p id="preference-status" role="status"></p>
+      <div id="preference-list"></div>
+      <button id="preference-more" type="button" class="secondary" hidden>加载更多</button>
+    </section>
+  </main>
+</body>
+</html>

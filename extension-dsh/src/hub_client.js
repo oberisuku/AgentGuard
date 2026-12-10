@@ -300,10 +300,15 @@ export class HubClient {
         break;
       }
       case DOWN.PERMIT_RESPONSE:
+        // B07：B05 审批状态机就绪后，Hub 可在 ask 的许可响应里回 `approval_id`
+        // （design.md §2.1.3(b)）。这里只做**透传**：插件据此轮询 `GET /approvals/{id}`，
+        // 缺省时仍走既有授权行轮询，向后兼容。
         this._settle(msg.request_id, {
           decision: msg.decision ?? 'ask',
           reason: msg.reason ?? '',
           errorCode: msg.error_code ?? null,
+          approvalId: msg.approval_id ?? msg.approvalId ?? null,
+          expiresAt: msg.expires_at ?? null,
         });
         break;
       case DOWN.LEASE_RESULT:
@@ -493,8 +498,14 @@ export class HubClient {
    * @param {unknown} [req.args]      只用来算摘要，原文不出本机
    * @param {string} [req.path]       文件类必填（D-02：缺 path 不要发空 path permit）
    * @param {'read'|'write'} [req.operation] 文件类必填；命令类可省略
-   * @param {boolean} [req.destructive] 命令类危险特征（OQ-11 方案 b，不含原文）
-   * @param {string[]} [req.riskTokens] 命中的危险 token 列表（不含完整命令串）
+   * @param {boolean} [req.destructive] 命令类：**命令位**命中 deny 词集（B17f；不含原文）
+   * @param {string[]} [req.riskTokens] 命中的词表词（三态并集，不含命令原文）
+   * @param {string[]} [req.softRiskTokens] 参数位/引号字面量的降级证据（只记录，不参与裁决）
+   * @param {'on'|'off'} [req.commandGuard] 命令纳管状态（B15/B17f）
+   * @param {boolean} [req.inGuardList] 命令工具是否在纳管名单内
+   * @param {string} [req.riskTokensVersion] 词表版本（三端一致可追溯）
+   * @param {boolean} [req.parsed] 命令串是否可解析（false → 服务端 unparsable_action）
+   * @param {string} [req.callId] DSH 工具调用 id（与审计/工具结果对齐）
    * @param {number} [req.timeoutMs]  0 = 无限期（无损暂停）；缺省用 permitTimeoutMs
    * @param {AbortSignal} [req.signal] 用户 stop / 回合取消时中止等待
    * @returns {Promise<{decision: string, reason: string, errorCode: string|null}>}
@@ -517,9 +528,18 @@ export class HubClient {
         // D-02：文件类必须带 operation 与 path；命令类两者都可省略
         ...(req.operation ? { operation: req.operation } : {}),
         ...(req.path ? { path: req.path } : {}),
-        // OQ-11 方案 b：只上报危险特征，不含命令原文
+        // B17f：命令工具的三态特征 + 版本 + 可解析性（只报特征，不含命令原文）
         ...(req.destructive !== undefined ? { destructive: Boolean(req.destructive) } : {}),
         ...(Array.isArray(req.riskTokens) ? { risk_tokens: req.riskTokens } : {}),
+        ...(Array.isArray(req.softRiskTokens) && req.softRiskTokens.length > 0
+          ? { soft_risk_tokens: req.softRiskTokens }
+          : {}),
+        ...(req.commandGuard ? { command_guard: String(req.commandGuard) } : {}),
+        ...(req.inGuardList !== undefined ? { in_guard_list: Boolean(req.inGuardList) } : {}),
+        ...(req.riskTokensVersion ? { risk_tokens_version: String(req.riskTokensVersion) } : {}),
+        ...(req.parsed !== undefined ? { parsed: Boolean(req.parsed) } : {}),
+        // B17f：call_id 与工具调用对齐（审计/排障，不含原文）
+        ...(req.callId ? { call_id: String(req.callId) } : {}),
         timeout_ms: timeoutMs,
       }),
     });

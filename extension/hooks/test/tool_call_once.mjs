@@ -10,8 +10,11 @@ const { AgentGuardPlugin: loadSecond } = await import('../dist/index.js?copy=sec
 HubClient.prototype.connect = () => {};
 let permits = 0;
 let approvals = 0;
-HubClient.prototype.event = () => {};
-HubClient.prototype.permit = async () => {
+const observed = [];
+const requested = [];
+HubClient.prototype.event = (event) => observed.push(event);
+HubClient.prototype.permit = async (request) => {
+  requested.push(request);
   permits += 1;
   return permits === 1 ? { decision: 'allow' } : { decision: 'ask', reason: 'read only' };
 };
@@ -27,6 +30,9 @@ const original = { args: { filePath: 'approval-sample.txt', newString: 'sample t
 await first[before](tool, original);
 await second[before](tool, structuredClone(original));
 assert.equal(permits, 1, 'One permit for identical successive before hooks');
+assert.equal(requested[0].callId, tool.callID, 'The permit carries the host call ID');
+assert.equal(observed.some((event) => event.type === 'tool_pre_execute'), false,
+  'A regulated file tool is audited by the permit alone');
 await assert.rejects(second[before](tool, { args: { ...original.args, newString: 'other text' } }), /参数已变化/);
 assert.equal(permits, 1, 'Changed arguments did not inherit the previous verdict');
 await first[after](tool, {});

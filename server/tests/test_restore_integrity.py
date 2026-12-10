@@ -23,16 +23,18 @@ from app.rules import L1Structure, L2Hash, L4Behavior, L5TaskPermission, RuleEng
 import app.main as m
 
 
-def _rebuild(tmp_path):
-    m.store = AuditStore(str(tmp_path / "db.sqlite"))
-    m.permission_service = PermissionService(m.store)
-    m.engine = RuleEngine(layers=[
+def _rebuild(tmp_path, monkeypatch):
+    store = AuditStore(str(tmp_path / "db.sqlite"))
+    permission_service = PermissionService(store)
+    monkeypatch.setattr(m, 'store', store)
+    monkeypatch.setattr(m, 'permission_service', permission_service)
+    monkeypatch.setattr(m, 'engine', RuleEngine(layers=[
         L1Structure(),
         L2Hash(),
         L4Behavior(rules_path=f"{settings.rules_dir}/agentguard.yaml"),
-        L5TaskPermission(m.permission_service),
-    ])
-    m.sessions.clear()
+        L5TaskPermission(permission_service),
+    ]))
+    monkeypatch.setattr(m, 'sessions', {})
 
 
 def _msg(session_id, content, ts):
@@ -43,8 +45,8 @@ def _msg(session_id, content, ts):
     )
 
 
-def test_restore_tampered_monotonic_and_verify_versioned(tmp_path):
-    _rebuild(tmp_path)
+def test_restore_tampered_monotonic_and_verify_versioned(tmp_path, monkeypatch):
+    _rebuild(tmp_path, monkeypatch)
     run(_scenario_tampered(tmp_path))
 
 
@@ -53,11 +55,20 @@ async def _scenario_tampered(tmp_path):
     await m.process_event(_msg("s1", "a", 1.0))
     await m.process_event(_msg("s1", "b", 2.0))
 
-    normal = await m.verify("s1")
+    normal = await m.verify("s1", x_agentguard_token=settings.auth_token)
     assert normal["ok"] is True
     assert normal["recorded_root_source"] == "session_head"
     assert normal["head_version"] == 2
+    assert normal["head_stage"] == 1 and normal["degraded"] is False
     assert normal["state"] == "ok"
+
+    # Existing inferred heads stay degraded when another message is admitted.
+    await m.process_event(_msg("legacy", "old", 1.0))
+    with sqlite3.connect(m.store.db_path) as db:
+        db.execute("UPDATE session_heads SET head_stage=0 WHERE session_id='legacy'")
+    await m.process_event(_msg("legacy", "new", 2.0))
+    legacy = await m.verify("legacy", x_agentguard_token=settings.auth_token)
+    assert legacy["ok"] and legacy["degraded"] and legacy["head_stage"] == 0
 
     # 直接改写库里的 admitted 消息，模拟“历史被篡改”
     db_path = str(tmp_path / "db.sqlite")
@@ -87,7 +98,7 @@ async def _scenario_tampered(tmp_path):
     assert after == before
     assert (await m.store.get_head("s1"))["state"] == "tampered"
 
-    verify = await m.verify("s1")
+    verify = await m.verify("s1", x_agentguard_token=settings.auth_token)
     assert verify["ok"] is False
     assert verify["state"] == "tampered"
     for key in ("head_stage", "head_version", "message_seq", "algo_version",

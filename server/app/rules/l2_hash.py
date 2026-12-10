@@ -23,7 +23,7 @@ from .engine import LayerResult, SessionContext
 class L2Hash:
     async def __call__(self, event: Event, ctx: SessionContext) -> LayerResult:
         # 只对"加消息"事件做链式校验；其他事件不影响上下文完整性。
-        if event.type != EventType.MESSAGE_ADDED:
+        if event.type != EventType.MESSAGE_ADDED or event.is_reminder:
             return LayerResult(Verdict.OK)
 
         if ctx.merkle_tree is None:
