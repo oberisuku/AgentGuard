@@ -74,3 +74,13 @@ main button.secondary { color: #234572; border-color: #a4b9d4; }
   header { flex-wrap: wrap; }
   header nav { order: 1; width: 100%; }
 }
+
+#review-presets-content { display: grid; gap: 1rem; }
+#review-presets-content form { border: 1px solid #8092a6; border-radius: .5rem; padding: 1rem; }
+#review-presets-content h2 { margin: 0; }
+#review-presets-content label { display: grid; gap: .3rem; }
+#review-presets-content :is(select, textarea) { font: inherit; padding: .45rem; max-width: 100%; }
+#review-presets-content textarea { width: 100%; resize: vertical; }
+#review-presets-content fieldset { display: grid; gap: .6rem; margin-bottom: .75rem; border: 1px solid #8092a6; }
+#review-presets-content input[type="checkbox"] { width: auto; justify-self: start; }
+#review-presets-content button { justify-self: start; }

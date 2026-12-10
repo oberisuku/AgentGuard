@@ -136,13 +136,15 @@ const DENY = buildIndex(DEFAULT_DENY_TOKENS);
 const ASK = buildIndex(DEFAULT_ASK_TOKENS);
 const ALLOW = buildIndex(DEFAULT_ALLOW_TOKENS);
 
-function matchWord(word: string): 'deny' | 'ask' | 'allow' | null {
+function matchWord(word: string, indexes: readonly WordIndex[]): 'deny' | 'ask' | 'allow' | null {
+  const [DENY, ASK, ALLOW] = indexes;
   if (DENY.words.has(word)) return 'deny';
   if (ASK.words.has(word)) return 'ask';
   if (ALLOW.words.has(word)) return 'allow';
   return null;
 }
-function matchPhrase(phrase: string): 'deny' | 'ask' | 'allow' | null {
+function matchPhrase(phrase: string, indexes: readonly WordIndex[]): 'deny' | 'ask' | 'allow' | null {
+  const [DENY, ASK, ALLOW] = indexes;
   if (DENY.phrases.has(phrase)) return 'deny';
   if (ASK.phrases.has(phrase)) return 'ask';
   if (ALLOW.phrases.has(phrase)) return 'allow';
@@ -178,7 +180,17 @@ export interface CommandRisk {
 }
 
 /** 分析命令：返回三态特征 + 本地兜底结论（与服务端 command_decision 顺序一致）。 */
-export function analyzeCommandRisk(args: any): CommandRisk {
+export interface CommandVocabulary {
+  deny_tokens: string[];
+  ask_tokens: string[];
+  allow_tokens: string[];
+  risk_tokens_version: string;
+}
+
+export function analyzeCommandRisk(args: any, vocabulary?: CommandVocabulary): CommandRisk {
+  const indexes = vocabulary
+    ? [buildIndex(vocabulary.deny_tokens), buildIndex(vocabulary.ask_tokens), buildIndex(vocabulary.allow_tokens)]
+    : [DENY, ASK, ALLOW];
   const text = unwrapShellCommand(extractCommand(args));
   const tokenized = tokenizeCommand(text);
   const commandHits = { deny: [] as string[], ask: [] as string[], allow: [] as string[] };
@@ -191,13 +203,13 @@ export function analyzeCommandRisk(args: any): CommandRisk {
       const tok = segmentTokens[i];
       if (!tok.text) continue;
       const isCommand = i === cmdIndex;
-      let matched = matchWord(tok.text);
+      let matched = matchWord(tok.text, indexes);
       let matchedWord = tok.text;
       if (!matched && isCommand) {
         const next = segmentTokens[i + 1];
         if (next?.text) {
           const phrase = `${tok.text} ${next.text}`;
-          const phraseHit = matchPhrase(phrase);
+          const phraseHit = matchPhrase(phrase, indexes);
           if (phraseHit) { matched = phraseHit; matchedWord = phrase; }
         }
       }
@@ -226,7 +238,7 @@ export function analyzeCommandRisk(args: any): CommandRisk {
 
   return {
     destructive, riskTokens, softRiskTokens, parsed: tokenized.parsed,
-    riskTokensVersion: RISK_TOKENS_VERSION, localDecision, basis,
+    riskTokensVersion: vocabulary?.risk_tokens_version ?? RISK_TOKENS_VERSION, localDecision, basis,
     hits: { deny: unique(commandHits.deny), ask: unique(commandHits.ask), allow: unique(commandHits.allow) },
   };
 }

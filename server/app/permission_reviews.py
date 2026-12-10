@@ -133,7 +133,7 @@ def command_identity(event, command):
     digest = event.payload.get('request_digest') or event.payload.get('args_digest')
     has_digest = (isinstance(digest, str) and len(digest) == 64
                   and all(ch in '0123456789abcdefABCDEF' for ch in digest))
-    fingerprint = json.dumps([command.tool, command.policy.policy_version, command.destructive,
+    fingerprint = json.dumps([command.tool, command.policy.policy_version, command.basis, command.destructive,
                               command.parsed, command.risk_tokens, command.reported_risk_version,
                               digest.lower() if has_digest else None])
     return call_id, hashlib.sha256(fingerprint.encode('utf-8')).hexdigest(), has_digest
@@ -212,15 +212,15 @@ def public_approval(row):
     }
 
 
-async def grant(db, *, binding, path, operation, ctx, scope, reason, actor):
+async def grant(db, *, binding, path, operation, ctx, scope, reason, actor, expires_at=None):
     """Create an exact-path authorization and confirm it inside the caller's transaction."""
     session_id = binding['session_id'] if scope in ('once', 'session') else None
     cursor = await db.execute(
         'INSERT INTO task_authorizations(task_id,path,session_id,operation,source,reason,granted_at,'
-        'path_canonical,canonical_status,client_os,workspace_root,grant_scope) '
-        "VALUES(?,?,?,?,'user',?,?,?,'ok',?,?,?)",
+        'path_canonical,canonical_status,client_os,workspace_root,grant_scope,expires_at) '
+        "VALUES(?,?,?,?,'user',?,?,?,'ok',?,?,?,?)",
         (binding['task_id'], path.path, session_id, operation, reason, time.time(), path.identity,
-         ctx.os_family, ctx.workspace_root, scope),
+         ctx.os_family, ctx.workspace_root, scope, expires_at),
     )
     auth_id = cursor.lastrowid
     operator, subject, provenance = actor
@@ -401,6 +401,17 @@ def build_review_router(get_store, authenticate):
             await expire_approvals(db, time.time())
             return public_approval(await one(db, 'SELECT * FROM approvals WHERE id=?', (approval_id,)))
 
+    @router.get('/approvals/{approval_id}/target')
+    async def approval_target(approval_id: int, x_agentguard_token: str | None = Header(None)):
+        principal = authenticate(x_agentguard_token)
+        async with transaction(get_store(), write=True) as db:
+            await expire_approvals(db, time.time())
+            row = await one(db, "SELECT * FROM approvals WHERE id=? AND state='Waiting'", (approval_id,))
+            if not row:
+                raise HTTPException(404, 'approval not pending')
+            await review_audit(db, principal, 'approval_target_read', approval_id, None)
+            return {**public_approval(row), 'target': row['path']}
+
     @router.post('/approvals/{approval_id}/decide')
     async def decide(approval_id: int, req: ApprovalBody, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token)
@@ -453,6 +464,24 @@ def build_review_router(get_store, authenticate):
                 query, serialize = GROUPED_DENIAL_QUERY + ' AND permit_id IS NULL', public_denial_group
             return await page(db, query + clauses + ' ORDER BY a.id DESC LIMIT ?', args, limit, serialize)
 
+    @router.get('/denied/{denied_id}/target')
+    async def denial_target(denied_id: int, x_agentguard_token: str | None = Header(None)):
+        principal = authenticate(x_agentguard_token)
+        async with transaction(get_store(), write=True) as db:
+            row = await one(db, DENIAL_QUERY + ' AND a.id=?', (denied_id,))
+            if not row or row['status'] != 'pending':
+                raise HTTPException(404, 'denial not pending')
+            payload = denied_payload(row)
+            binding = await binding_for(db, row['session_id'])
+            if (not binding or binding['task_id'] != row['task_id']
+                    or payload.get('operation') not in ('read', 'write')
+                    or not (row['permission_basis'] or '').startswith(('权限禁止：', '无匹配权限规则'))):
+                raise HTTPException(403, 'E_POLICY_RESTRICTED')
+            path, _ = await file_target(db, binding, payload.get('path'),
+                                        payload.get('client_os'), payload.get('workspace_root'))
+            await review_audit(db, principal, 'denied_target_read', denied_id, None)
+            return {**public_denied(row), 'target': path.path}
+
     @router.get('/denied/{denied_id}')
     async def denied_detail(denied_id: int, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token, READ_ROLES)
@@ -489,7 +518,8 @@ def build_review_router(get_store, authenticate):
                                               payload.get('client_os'), payload.get('workspace_root'))
                 scope = req.scope
                 auth_id = await grant(db, binding=binding, path=path, ctx=ctx, operation=operation,
-                                      scope=scope, reason=req.reason, actor=actor)
+                                      scope=scope, reason=req.reason, actor=actor,
+                                      expires_at=time.time() + 120 if scope == 'once' else None)
             status = 'released' if release else 'ignored'
             await db.execute('INSERT INTO denied_resolutions(denied_id,status,scope,reason,decided_by,'
                              'decided_at,auth_id) VALUES(?,?,?,?,?,?,?)',

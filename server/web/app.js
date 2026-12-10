@@ -4,6 +4,8 @@ import { permissionsPage } from './permissions_page.js';
 import { denialPage } from './denial_page.js';
 import { onboardingPage, preferencesPage, suggestionsPage } from './setup_pages.js';
 
+import { reviewPresetsPage } from './review_presets_page.js';
+
 const login = document.querySelector('#login');
 const overview = document.querySelector('#overview');
 const notice = document.querySelector('#notice');
@@ -25,6 +27,7 @@ const page = approvalPage({
   onError: showNotice,
 });
 const setupPages = {
+  '#/review-presets': { panel: reviewPresetsPage(showNotice), name: 'review-presets' },
   '#/onboarding': { panel: onboardingPage(showNotice), name: 'onboarding' },
   '#/suggestions': { panel: suggestionsPage(showNotice), name: 'suggestions' },
   '#/preferences': { panel: preferencesPage(showNotice), name: 'preferences' },

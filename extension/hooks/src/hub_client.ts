@@ -169,7 +169,7 @@ export class HubClient {
    * @param timeoutMs 0 表示无限期（插件侧负责在动作边界挂起）。
    */
   async permit(req: {
-    tool: string; path?: string; argsDigest?: string; callId?: string; sessionId?: string; timeoutMs?: number;
+    tool: string; path?: string; argsDigest?: string; callId?: string; sessionId?: string; runtimeId?: string; timeoutMs?: number;
     destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
     commandGuard?: boolean; inGuardList?: boolean; riskTokensVersion?: string; parsed?: boolean;
     softRiskTokens?: string[];
@@ -189,7 +189,7 @@ export class HubClient {
     });
     this.send({
       type: 'permit_request', request_id,
-      session_id: req.sessionId ?? this.opts.sessionId,
+      session_id: req.sessionId ?? this.opts.sessionId, runtime_id: req.runtimeId,
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
       ...(req.callId ? { call_id: req.callId } : {}),
       destructive: req.destructive, risk_tokens: req.riskTokens,

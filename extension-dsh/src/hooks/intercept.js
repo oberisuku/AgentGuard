@@ -182,6 +182,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     try {
       return await hub.requestPermit({
         sessionId,
+        runtimeId: opts.runtimeId,
         tool,
         path,
         operation,
@@ -214,6 +215,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     const args = exec?.arguments;
     const signal = exec?.signal;
     const callId = exec?.callId;
+    if (opts.runtimeId) await ensureBoundOf(sessionId);
 
     // ---- 命令类：B15——只按**工具名**判定，名单可配置，默认开 --------------
     if (isCommandTool(tool, commandGuardListOf())) {
@@ -222,7 +224,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       const risk = commandRiskPayload(args, {
         commandTool: true, commandGuard: guardCommands, inGuardList: true,
       }, commandPolicyOf());
-      if (!guardCommands) {
+      if (!guardCommands && !opts.runtimeId) {
         // 显式关闭：仅观测（A 档已带 risk_tokens），按默认策略放行 + 提醒
         notify(commandReminderText({ tool, risk, guardOn: false, decision: 'allow（默认策略）' }));
         return next();
@@ -274,10 +276,16 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
 
     // ---- 文件类：D-02 必须有 operation + path ------------------------------
     const operation = resolveOperation(tool);
-    if (!operation) return next();
+    if (!operation) {
+      if (!opts.runtimeId) return next();
+      const perm = await askPermit({ sessionId, agent, tool, args, signal, callId });
+      return (await applyDecision(perm, {
+        agent, sessionId, tool, path: '', args, signal, callId, next, isCommand: true,
+      })).value;
+    }
 
     const path = extractPath(args) ?? '';
-    if (!path) {
+    if (!path && !opts.runtimeId) {
       // F-018：不发空 path permit；本地拒绝（事件侧已由 observability 报 path_missing）
       log('warn', `[intercept] ${tool} 缺少路径参数，按 fail-closed 本地拒绝`);
       throw new Error('AgentGuard 拒绝：无法确定操作路径（path 缺失，fail-closed）');
@@ -479,8 +487,9 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     notify(text);
 
     // 3) 停等：宿主审批 / answerer / Hub 轮询，先到者为准
+    const hubRequired = Boolean(opts.runtimeId && approvalId);
     const sources = [
-      hostApproval
+      hostApproval && !hubRequired
         ? hostApprovalSource(ctx, {
           agent,
           toolName: tool,
@@ -489,7 +498,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
           displayReason: text,
         })
         : null,
-      answererSource(answerer, {
+      hubRequired ? null : answererSource(answerer, {
         tool, path, operation, reason: perm.reason, approvalId, taskId, timeoutMs: approvalWaitMs, agent,
       }),
       approvalId

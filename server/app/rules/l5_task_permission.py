@@ -72,6 +72,10 @@ class L5TaskPermission:
         operation_raw = payload.get("operation")
         strict_context = bool(payload.get("strict_context"))
 
+        if not path and operation_raw is not None and strict_context:
+            return LayerResult(Verdict.BLOCK, 'E_EMPTY_PATH')
+        if not path and ctx.extra.get('review_preset'):
+            return LayerResult(Verdict.OK)
         if operation_raw is None:
             if strict_context:
                 # F-016 严格语义：文件工具缺 operation 必须拒绝。

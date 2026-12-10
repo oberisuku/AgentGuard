@@ -53,7 +53,7 @@ class CommandPolicy(BaseModel):
         'rm', 'rmdir', 'rd', 'del', 'erase', 'format', 'mkfs', 'dd', 'shred', 'shutdown',
         'reboot', 'halt', 'poweroff', 'sudo', 'su', 'runas', 'taskkill', 'kill', 'pkill',
         'iptables', 'netsh', 'reg', 'regedit', 'remove-item', 'invoke-expression', 'iex',
-    ), min_length=1)
+    ))
     ask_tokens: tuple[str, ...] = (
         'mv', 'cp', 'chmod', 'chown', 'curl', 'wget', 'scp', 'ssh', 'nc', 'install',
         'pip', 'npm', 'apt', 'yum',

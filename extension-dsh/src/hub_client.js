@@ -520,6 +520,7 @@ export class HubClient {
         type: UP.PERMIT_REQUEST,
         request_id: id,
         session_id: req.sessionId,
+        ...(req.runtimeId ? { runtime_id: req.runtimeId } : {}),
         tool: req.tool,
         args_digest: digest(req.args ?? null),
         // D-01：路径上下文随帧上报（服务端仍可用同一连接 hello 的声明兜底）

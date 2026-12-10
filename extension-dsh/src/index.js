@@ -19,6 +19,9 @@
  */
 
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+
+const runtimeId = randomUUID();
 
 import { HubClient } from './hub_client.js';
 import { installObservability } from './hooks/observability.js';
@@ -255,6 +258,7 @@ export function apply(ctx, config) {
 
     const observability = installObservability(ctx, hub, {
       baseSessionId,
+      runtimeId,
       reportEvents: cfg.reportEvents,
       reportMessages: cfg.reportMessages,
       // B15/B17f：命令纳管状态、名单与三态词表必须进审计，且与拦截层同一口径
@@ -281,6 +285,7 @@ export function apply(ctx, config) {
           clientOs: cfg.clientOs,
           workspaceRoot: cfg.workspaceRoot,
           host: cfg.host,
+          runtimeId,
           ...(typeof title === 'string' && title.trim() ? { conversationTitle: title.trim().slice(0, 160) } : {}),
         })
         .then((res) => {
@@ -357,6 +362,7 @@ export function apply(ctx, config) {
       logger: log,
       sessionIdOf,
       ensureBoundOf: ensureBound,
+      runtimeId: cfg.taskId ? runtimeId : undefined,
       // B15：命令类**默认纳管**（工具名级）；B07：ask 走停等
       guardCommands: guardCommandsOf,
       commandGuardList: commandGuardListOf,

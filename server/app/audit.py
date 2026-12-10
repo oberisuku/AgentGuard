@@ -191,8 +191,9 @@ async def mark_authorization_confirmed(db, auth_id, confirmed_by, principal, pro
     cursor = await db.execute(
         "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=?, "
         "confirmed_by_principal=?, confirmation_provenance=?, one_time=? WHERE id=? "
-        "AND consumed_at IS NULL AND one_time=0 AND suggestion_state IS NULL AND (?=0 OR confirmed=0)",
-        (confirmed_by, time.time(), principal, provenance, int(one_time), auth_id, int(one_time)),
+        "AND consumed_at IS NULL AND one_time=0 AND suggestion_state IS NULL AND (?=0 OR confirmed=0) "
+        "AND (expires_at IS NULL OR expires_at>?)",
+        (confirmed_by, time.time(), principal, provenance, int(one_time), auth_id, int(one_time), time.time()),
     )
     return cursor.rowcount > 0
 
@@ -318,7 +319,25 @@ class AuditStore:
             from .preferences import SCHEMA as preference_schema
             from .suggestions import SCHEMA as suggestion_schema
 
-            await db.executescript(_SCHEMA + review_schema + policy_schema + preference_schema + suggestion_schema)
+            from .review_presets import SCHEMA as review_presets_schema
+
+            await db.executescript(_SCHEMA + review_schema + policy_schema + preference_schema
+                                   + suggestion_schema + review_presets_schema)
+            await db.execute('BEGIN IMMEDIATE')
+            if 'audit_id' in await _column_names(db, 'denied_resolutions'):
+                await db.execute('ALTER TABLE denied_resolutions RENAME TO denied_resolutions_legacy')
+                await db.execute("""CREATE TABLE denied_resolutions (
+                    denied_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL CHECK(status IN ('released','ignored')),
+                    scope TEXT, reason TEXT, decided_by TEXT NOT NULL,
+                    decided_at REAL NOT NULL, auth_id INTEGER
+                )""")
+                await db.execute("""INSERT INTO denied_resolutions
+                    (denied_id,status,scope,decided_by,decided_at,auth_id)
+                    SELECT audit_id,CASE action WHEN 'allow' THEN 'released' ELSE 'ignored' END,
+                    CASE scope WHEN 'long_term' THEN 'long' ELSE scope END,principal,at,auth_id
+                    FROM denied_resolutions_legacy""")
+                await db.execute('DROP TABLE denied_resolutions_legacy')
             await initialize_policy(db)
             await _ensure_columns(db, 'approvals', {
                 'target_type': "TEXT NOT NULL DEFAULT 'file'", 'request_digest': 'TEXT',
@@ -389,7 +408,9 @@ class AuditStore:
                 "consumed_at": "REAL",
                 "suggestion_state": "TEXT",
                 "grant_scope": "TEXT",
+                "expires_at": "REAL",
             })
+            await db.execute("UPDATE task_authorizations SET grant_scope='long' WHERE grant_scope='long_term'")
             await _ensure_columns(db, "session_bindings", {
                 "bound_at": "REAL",
                 "principal": "TEXT",
@@ -397,6 +418,8 @@ class AuditStore:
                 "workspace_root": "TEXT",
                 "host": "TEXT",
                 "conversation_title": "TEXT",
+                "runtime_id": "TEXT",
+                "runtime_active": "INTEGER",
             })
             # session_heads 是新表；补列用于兼容“早期版本已建表但缺字段”的开发库。
             await _ensure_columns(db, "session_heads", {
@@ -493,10 +516,11 @@ class AuditStore:
                     consumed = await db.execute(
                         "UPDATE task_authorizations SET consumed_at=? WHERE id=? "
                         "AND one_time=1 AND confirmed=1 AND consumed_at IS NULL "
+                        "AND (expires_at IS NULL OR expires_at>?) "
                         "AND EXISTS (SELECT 1 FROM session_bindings b "
                         "WHERE b.session_id=task_authorizations.session_id "
                         "AND b.task_id=task_authorizations.task_id)",
-                        (time.time(), one_time_authorization_id))
+                        (time.time(), one_time_authorization_id, time.time()))
                     if consumed.rowcount != 1:
                         raise StoreBusyError("本次授权已使用或失效，请重新申请")
                 if managed_suggestion_id is not None:
@@ -1051,11 +1075,24 @@ class AuditStore:
                            client_os: str | None = None,
                            workspace_root: str | None = None,
                            host: str | None = None, *, restrict_owner: bool = False,
-                           conversation_title: str | None = None) -> bool:
+                           conversation_title: str | None = None,
+                           runtime_id: str | None = None) -> bool:
         async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            old = await (await db.execute(
+                "SELECT task_id,principal,runtime_id,runtime_active FROM session_bindings WHERE session_id=?",
+                (session_id,),
+            )).fetchone()
+            if old and old[2] and not runtime_id and restrict_owner and (
+                    old[0] != task_id or (restrict_owner and old[1] != principal)):
+                await db.rollback()
+                return False
             cursor = await db.execute(
                 "INSERT INTO session_bindings(session_id,task_id,bound_at,principal,client_os,"
-                "workspace_root,host,conversation_title) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+                "workspace_root,host,conversation_title,runtime_id,runtime_active) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "runtime_id=coalesce(excluded.runtime_id,session_bindings.runtime_id),"
+                "runtime_active=coalesce(excluded.runtime_active,session_bindings.runtime_active),"
                 "task_id=excluded.task_id,bound_at=excluded.bound_at,principal=excluded.principal,"
                 "client_os=excluded.client_os,workspace_root=excluded.workspace_root,host=excluded.host, "
                 "conversation_title=CASE WHEN session_bindings.task_id=excluded.task_id "
@@ -1065,10 +1102,12 @@ class AuditStore:
                 "WHERE ?=0 OR session_bindings.principal=excluded.principal OR "
                 "(session_bindings.principal IS NULL AND session_bindings.task_id=excluded.task_id)",
                 (session_id, task_id, time.time(), principal, client_os, workspace_root,
-                 host, conversation_title, int(restrict_owner)),
+                 host, conversation_title, runtime_id, 1 if runtime_id else None, int(restrict_owner)),
             )
             updated = cursor.rowcount == 1
             if updated:
+                if old and (old[:2] != (task_id, principal) or (runtime_id and old[2] != runtime_id)):
+                    await self._expire_session_grants(db, session_id)
                 await db.execute(
                     "UPDATE approvals SET state='Cancelled',decided_at=? "
                     "WHERE session_id=? AND state='Waiting' AND (task_id<>? OR principal IS NOT ?)",
@@ -1076,6 +1115,31 @@ class AuditStore:
                 )
             await db.commit()
             return updated
+
+    async def end_runtime(self, session_id: str, runtime_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "UPDATE session_bindings SET runtime_active=0 "
+                "WHERE session_id=? AND runtime_id=? AND runtime_active=1",
+                (session_id, runtime_id),
+            ) as cursor:
+                ended = cursor.rowcount == 1
+            if ended:
+                await self._expire_session_grants(db, session_id)
+            await db.commit()
+            return ended
+
+    @staticmethod
+    async def _expire_session_grants(db, session_id):
+        await db.execute(
+            "UPDATE task_authorizations SET confirmed=0, expires_at=? WHERE session_id=? AND grant_scope IN ('once','session')",
+            (time.time(), session_id),
+        )
+        await db.execute(
+            "UPDATE approvals SET state='Cancelled', decided_at=? "
+            "WHERE session_id=? AND state IN ('Waiting','Approved') AND consumed_at IS NULL",
+            (time.time(), session_id),
+        )
 
     async def get_binding(self, session_id: str) -> dict | None:
         async with aiosqlite.connect(self.db_path) as db:

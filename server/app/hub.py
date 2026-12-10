@@ -141,6 +141,7 @@ class HubManager:
             # F-015：非法帧只回 event_ack 失败，不关闭连接；合法帧处理完必回执。
             try:
                 ev = Event(**msg["event"])
+                ev._principal = principal if connection_path is not None else self.conn_principal.get(agent)
                 self._note_session(agent, ws, ev.session_id)
                 result = await self.event_handler(ev)
                 # 命中熔断：主动下发 pause 指令（插件据此在动作边界暂停）
@@ -182,6 +183,9 @@ class HubManager:
                 payload["workspace_root"] = workspace_root
                 # B 档许可走新协议：显式要求严格路径上下文，不得回退 posix。
                 payload["strict_context"] = True
+                runtime_id = msg.get('runtime_id')
+                if isinstance(runtime_id, str) and len(runtime_id) <= 128:
+                    payload['runtime_id'] = runtime_id
                 if "destructive" in msg:
                     payload["destructive"] = msg["destructive"]
                 if "risk_tokens" in msg:

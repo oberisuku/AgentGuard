@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from ..command_decision import VERDICTS, classify_command, is_command
+from ..command_decision import READ_TOOLS, VERDICTS, CommandDecision, classify_command, is_command
 from ..models import Event, EventType, Verdict
 from .engine import LayerResult, SessionContext
 
@@ -73,6 +73,33 @@ class L4Behavior:
             if command:
                 command.action, command.basis = 'deny', reason
             return LayerResult(Verdict.BLOCK, reason)
+
+        review = ctx.extra.get('review_preset')
+        if review and event.type in (EventType.TOOL_CALLED, EventType.TOOL_PRE_EXECUTE):
+            preset, config = review
+            blacklist = self.blocked_tools if config.blacklist_tools is None else config.blacklist_tools
+            blacklisted = tool_norm in blacklist or (command and command.action == 'deny')
+            risky = tool_norm in config.risk_tools or (command and command.action == 'ask')
+            read_only = not command and tool_norm in READ_TOOLS and event.payload.get('operation') == 'read'
+            action = preset.blacklist if blacklisted else preset.risk if risky else 'allow'
+            if preset.readonly and (not read_only or blacklisted or risky):
+                action = 'deny'
+            reason = f'审核预设「{preset.label}」：{tool_norm} · {action}'
+            if command:
+                command.action, command.basis = action, reason
+            elif action == 'ask' and event._permit_request:
+                ctx.extra['review_tool_decision'] = CommandDecision(
+                    policy=self.policy_provider(), tool=tool_norm, action='ask', basis=reason,
+                    in_guard_list=False, destructive=False, risk_tokens=(),
+                    reported_risk_version=None, parsed=None,
+                )
+            if action == 'deny':
+                return block(reason)
+            if isinstance(event.payload.get('path'), str):
+                for sensitive in self.sensitive_paths:
+                    if sensitive in event.payload['path']:
+                        return block(f"触碰敏感路径 {sensitive}")
+            return LayerResult(VERDICTS[action], reason if action != 'allow' else '')
 
         # 1) 工具名单：TOOL_CALLED 与 TOOL_PRE_EXECUTE 同等对待（修 BUG-1）
         if event.type in (EventType.TOOL_CALLED, EventType.TOOL_PRE_EXECUTE):

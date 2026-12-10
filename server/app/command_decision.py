@@ -9,6 +9,9 @@ from .policy import Action, CommandPolicy
 COMMAND_TOOLS = frozenset({
     'bash', 'pwsh', 'powershell', 'shell', 'sh', 'zsh', 'command', 'terminal', 'exec', 'run', 'execute',
 })
+READ_TOOLS = frozenset({
+    'read', 'readfile', 'read_file', 'get_file', 'getfile', 'open', 'cat', 'view', 'preview',
+})
 FILE_TOOLS = frozenset({
     'read', 'readfile', 'read_file', 'get_file', 'getfile', 'open', 'cat', 'view', 'preview',
     'write', 'edit', 'editfile', 'writefile', 'createfile', 'patch', 'applypatch',

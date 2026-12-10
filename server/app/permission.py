@@ -18,6 +18,8 @@ strict 模式下若完全没有 OS 来源：
 """
 from __future__ import annotations
 
+import time
+
 import fnmatch
 import posixpath
 from dataclasses import dataclass, replace
@@ -132,6 +134,8 @@ class PermissionService:
         # M6：只有 confirmed=1 才算有效——source=user 不再自动生效，
         # 否则“来源写用户”仍会绕过人工确认。
         for a in auths:
+            if a.get("expires_at") is not None and a["expires_at"] <= time.time():
+                continue
             one_time = a.get("one_time") == 1
             if (best and best["level"] == "deny" and a.get("source") == "agent_suggestion"
                     and a.get("grant_scope") == "session"):

@@ -185,7 +185,7 @@ export function installObservability(ctx, hub, opts) {
       agent: 'dsh',
       type,
       timestamp: Date.now() / 1000,
-      payload,
+      payload: { ...payload, ...(opts.runtimeId ? { runtime_id: opts.runtimeId } : {}) },
     });
   };
 

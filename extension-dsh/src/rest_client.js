@@ -89,6 +89,7 @@ export class RestClient {
     try {
       const body = {
         task_id: taskId,
+        ...(extra.runtimeId ? { runtime_id: extra.runtimeId } : {}),
         ...(extra.clientOs ? { client_os: extra.clientOs } : {}),
         ...(extra.workspaceRoot ? { workspace_root: extra.workspaceRoot } : {}),
         ...(extra.host ? { host: extra.host } : {}),

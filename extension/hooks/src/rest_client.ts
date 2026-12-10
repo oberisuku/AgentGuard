@@ -34,6 +34,10 @@ export class RestClient {
     return await response.json() as Record<string, unknown>;
   }
 
+  async getCommandVocabulary() {
+    return await this.getJson('/policy/command-guard');
+  }
+
   async bindSession(sessionId: string, taskId: string, context: PathContext): Promise<void> {
     const result = await this.post(`/sessions/${encodeURIComponent(sessionId)}/bind`, {
       task_id: taskId, ...context,

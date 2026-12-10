@@ -45,13 +45,14 @@ from .lease import LeaseStore
 from .merkle import MerkleTree
 from .models import (AgentSource, AuditRecord, Event, EventType, Message,
                      PermissionLevel, RollbackRequest, Task, Verdict)
-from .permission import PermissionService
+from .permission import Decision, PermissionService
 from .onboarding import build_onboarding_router
 from .preferences import build_preferences_router
 from .suggestions import build_suggestions_router, submit_suggestion
 from .policy import PolicyService, build_policy_router
 from .session_view import build_session_view_router
 from .permission_reviews import build_review_router, command_replay, request_approval
+from .review_presets import active_review, build_review_presets_router
 from .rules import L1Structure, L2Hash, L4Behavior, L5TaskPermission, RuleEngine
 from .rules.engine import SessionContext
 from .tx import StoreBusyError, WriteCoordinator
@@ -72,6 +73,7 @@ class BindBody(BaseModel):
     workspace_root: str | None = None
     host: str | None = None
     conversation_title: str | None = Field(default=None, max_length=160)
+    runtime_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class AuthorizeBody(BaseModel):
@@ -94,10 +96,11 @@ class ConfirmBody(BaseModel):
 store = AuditStore(settings.db_path)
 policy_service = PolicyService(lambda: store)
 permission_service = PermissionService(store)
+behavior = L4Behavior(rules_path=f"{settings.rules_dir}/agentguard.yaml", policy_provider=policy_service.current)
 engine = RuleEngine(layers=[
     L1Structure(),
     L2Hash(),
-    L4Behavior(rules_path=f"{settings.rules_dir}/agentguard.yaml", policy_provider=policy_service.current),
+    behavior,
     L5TaskPermission(permission_service),
 ])
 # 每会话运行时上下文（demo 内存；生产应落 Redis/DB）
@@ -178,10 +181,23 @@ async def process_event(ev: Event) -> dict:
 
 
 async def _process_event_locked(ev: Event) -> dict:
+    binding = await store.get_binding(ev.session_id)
     if ev._principal and "admin" not in ev._principal.roles:
-        binding = await store.get_binding(ev.session_id)
         if binding and binding.get("principal") != ev._principal.subject:
             return {"verdict": "block", "error_code": "E_SESSION_SCOPE", "reason": "会话不属于当前执行凭证"}
+
+    if binding and binding.get("runtime_id"):
+        runtime_id = ev.payload.get("runtime_id")
+        if (runtime_id or ev._permit_request) and runtime_id != binding["runtime_id"]:
+            return {"verdict": "block", "error_code": "E_SESSION_RUNTIME", "reason": "Agent 进程已更换"}
+        if ev.type == EventType.SESSION_END and runtime_id == binding["runtime_id"]:
+            await store.end_runtime(ev.session_id, runtime_id)
+        elif binding["runtime_active"] == 0:
+            return {"verdict": "block", "error_code": "E_SESSION_RUNTIME", "reason": "Agent 进程已结束"}
+
+    review = await active_review(store, ev.session_id)
+    if review and review[0].id == 'off':
+        return {"verdict": "ok", "reason": "当前会话已关闭审核", "action": "continue"}
 
     if 'soft_risk_tokens' in ev.payload:
         ev.payload['soft_risk_tokens'] = soft_risk_features(
@@ -210,10 +226,21 @@ async def _process_event_locked(ev: Event) -> dict:
     # 缺陷 5：每次事件裁决前重置权限裁决槽位，避免串用上一文件事件的授权依据。
     ctx.extra["permission_decision"] = None
     ctx.extra["command_decision"] = None
+    ctx.extra["review_tool_decision"] = None
+    ctx.extra["review_preset"] = review
 
     verdict, reasons = await engine.evaluate(ev, ctx)
     command = ctx.extra["command_decision"]
     perm = ctx.extra["permission_decision"]
+    tool_review = ctx.extra["review_tool_decision"]
+    if tool_review and verdict != Verdict.BLOCK and ev._permit_request:
+        if not binding:
+            return {"verdict": "block", "error_code": "E_UNBOUND_SESSION", "reason": "请先绑定任务"}
+        command = tool_review
+        perm = Decision('ask', basis=command.basis, task_id=binding['task_id'])
+        ctx.extra["permission_decision"] = perm
+        verdict = Verdict.SUSPICIOUS
+        reasons.append(command.basis)
     command_task_id = None
     if command and not perm:
         command_task_id, command.readonly_task = await permission_service.command_task_access(ev.session_id)
@@ -361,7 +388,7 @@ app.include_router(build_router(hub, store))
 @app.post("/events")
 async def receive_event(ev: Event, x_agentguard_token: str | None = Header(None)):
     """REST 事件入口（旁路采集器/调试）。执行面与管理员均可上报事件。"""
-    _check_auth(x_agentguard_token, roles=("exec", "admin"))
+    ev._principal = _check_auth(x_agentguard_token, roles=("exec", "admin"))
     try:
         return await process_event(ev)
     except MessageIdConflict as exc:
@@ -564,13 +591,14 @@ async def bind_session(session_id: str, req: BindBody,
     if not await store.get_task(req.task_id):
         raise HTTPException(404, {"code": "E_TASK_NOT_FOUND", "missing": ["task_id"],
                                   "hint": "请先建立任务，再绑定当前对话的 session_id。"})
-    bound = await store.bind_session(session_id, req.task_id,
-                                     principal=principal.subject,
-                                     client_os=req.client_os,
-                                     workspace_root=req.workspace_root,
-                                     host=req.host,
-                                     conversation_title=(req.conversation_title or '').strip() or None,
-                                     restrict_owner="admin" not in principal.roles)
+    async with write_coordinator.lock(session_id, settings.session_lock_timeout_ms):
+        bound = await store.bind_session(session_id, req.task_id,
+                                         principal=principal.subject,
+                                         client_os=req.client_os,
+                                         workspace_root=req.workspace_root,
+                                         host=req.host,
+                                         conversation_title=(req.conversation_title or '').strip() or None,
+                                         restrict_owner="admin" not in principal.roles, runtime_id=req.runtime_id)
     if not bound:
         raise HTTPException(403, detail="E_SESSION_SCOPE")
     return {"ok": True, "session_id": session_id, "task_id": req.task_id}
@@ -679,6 +707,10 @@ async def console_auth(response: Response, x_agentguard_token: str | None = Head
 
 
 app.include_router(build_review_router(lambda: store, _check_auth))
+app.include_router(build_review_presets_router(
+    lambda: store, _check_auth, lambda: behavior.blocked_tools,
+    write_coordinator, settings.session_lock_timeout_ms,
+))
 app.include_router(build_audit_presentation_router(lambda: store, _check_auth))
 app.include_router(build_session_view_router(lambda: store, _check_auth))
 app.include_router(build_policy_router(policy_service, _check_auth))
