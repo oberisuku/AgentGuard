@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .audit import mark_authorization_confirmed
+from .auth import is_self_approval
 from .pathutil import PathContext, canonicalize, is_within, resolve_path_context
 
 
@@ -79,6 +80,17 @@ async def scoped_read(db, principal, session_id):
         binding = await binding_for(db, session_id)
         if not binding or binding['principal'] != principal.subject:
             raise HTTPException(403, 'E_SESSION_SCOPE')
+
+
+async def deny_self_approval(db, principal, requester, action, target):
+    """T13：执行侧不能批准/放行自己会话发起的申请（split 下按绑定主体判定）。"""
+    if is_self_approval(principal, requester):
+        await db.execute(
+            "INSERT INTO admin_audit(principal,action,target,result,error_code,at) "
+            "VALUES(?,?,?,'denied','E_SELF_APPROVAL',?)",
+            (principal.subject, action, str(target), time.time()))
+        await db.commit()
+        raise HTTPException(403, 'E_SELF_APPROVAL')
 
 
 def operator_for(principal, confirmed_by):
@@ -418,6 +430,8 @@ def build_review_router(get_store, authenticate):
                 if row['state'] == 'Expired':
                     raise HTTPException(410, 'E_APPROVAL_EXPIRED')
                 raise HTTPException(409, 'E_ALREADY_RESOLVED')
+            if req.action == 'approve':
+                await deny_self_approval(db, principal, row['principal'], 'approval_approve', approval_id)
             state = {'approve': 'Approved', 'cancel': 'Cancelled'}.get(req.action, 'Rejected')
             scope = req.scope if state == 'Approved' else None
             auth_id = None
@@ -479,6 +493,8 @@ def build_review_router(get_store, authenticate):
                 operator = actor[0]
                 payload = denied_payload(row)
                 binding = await binding_for(db, row['session_id'])
+                await deny_self_approval(db, principal, (binding or {}).get('principal'),
+                                         'denied_release', denied_id)
                 basis = row['permission_basis'] or ''
                 operation = payload.get('operation')
                 if (not binding or binding['task_id'] != row['task_id']

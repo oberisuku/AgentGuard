@@ -84,3 +84,47 @@ def require_role(principal: Principal | None, roles: set[str] | tuple[str, ...])
     if principal is None:
         return False
     return bool(principal.roles & set(roles))
+
+# ---- T13 / spec 7.7：审批可信加固 ----
+
+LOW_TRUST_WARNING = (
+    "W_LOW_TRUST_APPROVAL：single 凭证模式下审批人来自请求体自报或共享凭证，"
+    "执行侧与审批侧无法区分；生产环境请改用 AGENTGUARD_AUTH_MODE=split")
+
+
+def validate_auth_config(*, auth_mode: str | None = None, exec_token: str | None = None,
+                         admin_token: str | None = None) -> list[str]:
+    """split 配置自检：缺钥匙或两把钥匙相同即视为配置错误（启动 fail-closed）。
+
+    两把钥匙相同时 `resolve_principal` 会优先匹配 admin，执行侧就静默拿到管理权。
+    """
+    mode = (auth_mode or settings.auth_mode or "single").strip().lower()
+    if mode == "single":
+        return []
+    if mode != "split":
+        return [f"E_AUTH_MODE_UNKNOWN：未知凭证模式 {mode!r}（仅支持 single/split）"]
+    admin = admin_token if admin_token is not None else settings.admin_token
+    exe = exec_token if exec_token is not None else settings.exec_token
+    errors = []
+    if not admin or not exe:
+        errors.append("E_SPLIT_TOKEN_MISSING：split 模式必须同时配置 "
+                      "AGENTGUARD_ADMIN_TOKEN 与 AGENTGUARD_EXEC_TOKEN")
+    elif _same_token(str(admin), str(exe)):
+        errors.append("E_SPLIT_TOKEN_REUSED：split 模式下管理凭证与执行凭证不能相同")
+    return errors
+
+
+def approval_trust(principal: Principal, provenance: str | None) -> tuple[str, str | None]:
+    """审批结论的可信等级：split 下来自凭证主体为 high；single 一律 low 并给出告警。"""
+    if principal.auth_mode == "split" and provenance in (None, "endpoint"):
+        return "high", None
+    return "low", LOW_TRUST_WARNING
+
+
+def is_self_approval(principal: Principal, requester: str | None) -> bool:
+    """审批人与申请会话的绑定主体相同即为自批。
+
+    仅 split 模式可判定；single 下所有请求同为 legacy，无法区分（由 approval_trust 告警）。
+    """
+    return (principal.auth_mode == "split" and bool(requester)
+            and requester == principal.subject)

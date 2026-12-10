@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,7 +36,8 @@ from starlette.requests import Request
 
 from .audit import AuditStore, MessageIdConflict, redact_payload
 from .audit_presentation import build_audit_presentation_router
-from .auth import Principal, require_role, resolve_principal
+from .auth import (Principal, approval_trust, is_self_approval, require_role,
+                   resolve_principal, validate_auth_config)
 from .command_decision import soft_risk_features
 from .config import settings
 from .control import build_router
@@ -55,6 +57,8 @@ from .permission_reviews import build_review_router, command_replay, request_app
 from .rules import L1Structure, L2Hash, L4Behavior, L5TaskPermission, RuleEngine
 from .rules.engine import SessionContext
 from .tx import StoreBusyError, WriteCoordinator
+
+log = logging.getLogger("agentguard.main")
 
 
 # ---- 任务/权限 REST 请求体（创新点一） ----
@@ -328,6 +332,12 @@ hub = HubManager(token=settings.auth_token, event_handler=process_event,
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # T13：split 凭证配置错误（缺钥匙/两钥匙相同）直接拒绝启动，避免执行侧静默拿到管理权。
+    auth_errors = validate_auth_config()
+    if auth_errors:
+        raise RuntimeError("; ".join(auth_errors))
+    if settings.auth_mode.strip().lower() == "single":
+        log.warning("AGENTGUARD_AUTH_MODE=single：执行与审批共用凭证，审批结论标记为低可信")
     await store.init()
     await policy_service.load()
     # F-004：启动先核对所有会话；篡改/超时保持异常，不能因重启而“洗白”。
@@ -620,6 +630,13 @@ async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
         if req.one_time and (not auth.get("path_canonical") or not auth.get("session_id")
                              or auth.get("operation") not in ("read", "write")):
             raise HTTPException(status_code=422, detail="E_SINGLE_USE_SCOPE_REQUIRED")
+        # T13：执行侧不能批准自己会话发起的申请（split 下按绑定主体判定）。
+        binding = await store.get_binding(auth["session_id"]) if auth.get("session_id") else None
+        if is_self_approval(principal, (binding or {}).get("principal")):
+            await store.insert_admin_audit(
+                principal.subject, "confirm_authorization", f"{task_id}:{auth_id}",
+                result="denied", error_code="E_SELF_APPROVAL")
+            raise HTTPException(status_code=403, detail="E_SELF_APPROVAL")
         if principal.auth_mode == "split":
             # split：操作者来自凭证主体，请求体只作一致性校验；
             # 自报 confirmed_by 不能作为唯一依据。
@@ -644,14 +661,24 @@ async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
             one_time=req.one_time,
         ):
             raise HTTPException(status_code=409, detail="E_AUTHORIZATION_STATE")
+        trust, warning = approval_trust(principal, provenance)
     else:
         await store.reject_authorization(auth_id)
+        trust, warning = approval_trust(principal, None)
+    if warning:
+        # T13：single 模式审批强告警 + 低可信标记（日志、审计、响应三处可见）。
+        log.warning("%s（auth=%s:%s operator=%s）", warning, task_id, auth_id,
+                    operator if req.action == "confirm" else principal.subject)
     # 管理面留痕：确认/拒绝都必须记录主体、目标、结果（F-003/F-006）。
     await store.insert_admin_audit(
         principal.subject,
         "confirm_authorization" if req.action == "confirm" else "reject_authorization",
-        f"{task_id}:{auth_id}", result="ok")
-    return {"ok": True, "auth_id": auth_id, "action": req.action}
+        f"{task_id}:{auth_id}", result="ok",
+        error_code="W_LOW_TRUST_APPROVAL" if warning else None)
+    body = {"ok": True, "auth_id": auth_id, "action": req.action, "trust": trust}
+    if warning:
+        body["warnings"] = [warning]
+    return body
 
 
 @app.get("/tasks/{task_id}/authorizations/{auth_id}")

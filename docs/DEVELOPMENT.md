@@ -256,3 +256,13 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 ### 八、责任边界（防重复/冲突）
 - `server/` 与 `server/web/`：codex；`extension/hooks/`：codearts；`extension-dsh/`：dsh。跨端契约改动先在对应对接文档对齐后再改代码。
 - 本地 agent 过程/交接细节不入库（`docs/handoff/`，已 gitignore）；本文件仅保留本条汇总。
+## [2026-12-10] T13 split 凭证与审批可信加固（server，代码部分）
+
+- 人员：oberisuku（Claude Code 协助实现）；建议 codex 复核。
+- 采用架构：不新增凭证模型，在既有 `auth.Principal` 上加三项判定，由各审批入口共用。
+  - `auth.validate_auth_config()`：split 缺钥匙（`E_SPLIT_TOKEN_MISSING`）、两钥匙相同（`E_SPLIT_TOKEN_REUSED`）、未知模式（`E_AUTH_MODE_UNKNOWN`）→ lifespan 拒绝启动（原实现两钥匙相同时 exec 会静默匹配为 admin）。
+  - `auth.is_self_approval()`：split 下审批人主体 == 申请会话绑定主体 → `403 E_SELF_APPROVAL` 并写 `admin_audit(result=denied)`；接入 `/tasks/{id}/authorizations/{id}/confirm`、`/approvals/{id}/decide`（approve）、`/denied/{id}/release`。single 下所有请求同为 legacy，无法判定，改由低可信告警兜底。
+  - `auth.approval_trust()`：confirm 响应新增 `trust: high|low`；single 下附 `warnings:[W_LOW_TRUST_APPROVAL…]`，同时写日志与 `admin_audit.error_code`。启动时 single 模式也打一条告警。
+- 文件：`server/app/auth.py`、`server/app/main.py`、`server/app/permission_reviews.py`、`server/tests/test_approval_trust.py`（新增 7 测试）。
+- 验收：`pytest` 160 passed（基线 153 + 7）。exec 调 `/tasks`、confirm → 403 由既有 `test_credentials` 覆盖。
+- 未完成：**M03 真机 split 验证**仍需负责人本机执行（RUNBOOK H-3），本次不宣称真机通过。默认仍 single（已决 B9）。
