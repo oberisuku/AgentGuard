@@ -12,7 +12,6 @@ syncBuiltinESMExports();
 
 const { HubClient } = await import('../dist/hub_client.js');
 const { RestClient } = await import('../dist/rest_client.js');
-const { showDesktopNotice } = await import('../dist/desktop_notice.js');
 const { AgentGuardPlugin } = await import('../dist/index.js');
 
 HubClient.prototype.connect = () => {};
@@ -29,9 +28,5 @@ const hook = await AgentGuardPlugin();
 await hook['tool.execute.before']({ tool: 'edit', sessionID: 'fixture', callID: 'fractional-expiry' },
   { args: { filePath: 'fixture.txt' } });
 assert.equal(permits, 2, 'approved file tool replays its permit');
-showDesktopNotice('Fixture', 'Fractional timeout', 'http://127.0.0.1:8080/ui/', 1000.68);
-if (process.platform === 'win32') {
-  assert.equal(popupTimeouts.length, 2);
-  assert.equal(popupTimeouts[1], 1001);
-}
+assert.equal(popupTimeouts.length, 0, 'the execution Hook does not launch a system approval popup');
 console.log('APPROVAL_TIMEOUT_PASS');

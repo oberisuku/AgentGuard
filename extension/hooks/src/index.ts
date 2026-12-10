@@ -23,7 +23,6 @@ import { MessageDeduper, identityOf } from './message_identity.js';
 import { authorizeFileCall, finishFileCall } from './tool_call_once.js';
 import { HttpPollingApprovalPort, type ApprovalRequest } from './approval.js';
 import { analyzeCommandRisk, RISK_TOKENS_VERSION, type CommandVocabulary } from './command_risk.js';
-import { showDesktopNotice } from './desktop_notice.js';
 
 // 命令风险词表已抽到 ./command_risk.js（与服务端 spec 10.4.1 三类词表口径对齐，B17g）。
 
@@ -50,12 +49,21 @@ function detectRisk(tool: string, args: any, vocabulary?: CommandVocabulary): {
 }
 
 
-export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: string } = {}) => {
+interface HostContext {
+  worktree?: string;
+  directory?: string;
+  client?: {
+    session?: {
+      get?: (input: { path: { id: string } }) => Promise<{ data?: { id?: string; title?: string } }>;
+    };
+  };
+}
+
+export const AgentGuardPlugin = async (ctx: HostContext = {}) => {
   const config = loadRuntimeConfig(ctx);
   const { taskId } = config;
   const context = { client_os: config.clientOs, workspace_root: config.workspaceRoot, host: config.host };
-  const bindingContext = { ...context, runtime_id: runtimeId,
-    ...(config.conversationTitle ? { conversation_title: config.conversationTitle } : {}) };
+  const bindingContext = { ...context, runtime_id: runtimeId };
   const h = new HubClient({ url: config.wsUrl, agent: 'codearts', sessionId: config.sessionId,
     pluginVersion: BUILD_VERSION, context });
   const rest = new RestClient({ baseUrl: config.baseUrl, token: config.token });
@@ -81,7 +89,7 @@ export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: str
   h.onReady(() => { connectionVersion++; });
   h.connect();
 
-  function sessionHooks(sessionId: string) {
+  function sessionHooks(sessionId: string, initialTitle: string) {
     const permitScope = createHash('sha256').update(JSON.stringify([
       config.baseUrl, config.wsUrl, config.workspaceRoot, sessionId, taskId,
     ])).digest('hex');
@@ -94,17 +102,30 @@ export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: str
 
     let binding: Promise<void> | undefined;
     let boundVersion = -1;
+    let title = initialTitle;
+    let boundTitle = '';
     function ensureBound(): Promise<void> {
       if (!taskId) throw new Error('AgentGuard 未配置任务，请设置 taskId 或 AGENTGUARD_TASK');
-      if (boundVersion !== connectionVersion) {
-        boundVersion = connectionVersion;
-        binding = undefined;
-      }
-      binding ??= rest.bindSession(sessionId, taskId, bindingContext).then(() => undefined).catch((error) => {
-        binding = undefined;
-        throw error;
-      });
-      return binding;
+      if (binding && boundVersion === connectionVersion && boundTitle === title) return binding;
+      boundVersion = connectionVersion;
+      boundTitle = title;
+      const fields = { ...bindingContext, ...(title ? { conversation_title: title } : {}) };
+      const pending = (binding?.catch(() => undefined) ?? Promise.resolve())
+        .then(() => rest.bindSession(sessionId, taskId, fields))
+        .catch((error) => {
+          if (binding === pending) binding = undefined;
+          throw error;
+        });
+      binding = pending;
+      return pending;
+    }
+
+    async function setTitle(value: unknown, onlyIfMissing = false) {
+      if (onlyIfMissing && title) return;
+      const nextTitle = typeof value === 'string' ? value.trim().slice(0, 160) : '';
+      if (!nextTitle || nextTitle === title) return;
+      title = nextTitle;
+      if (taskId) await ensureBound().catch(console.warn);
     }
 
     /** Web 控制台地址（B08 引导跳转 / B09 打开 Web 共用）。 */
@@ -153,16 +174,13 @@ export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: str
       }
       const timeoutMs = approvalWaitMs(expiresAt);
       const url = `${webConsoleUrl()}#/approvals/${encodeURIComponent(approvalId)}`;
-      const operation = req.operation === 'write' ? '写入' : req.operation === 'read' ? '读取' : '执行';
-      const closeNotice = showDesktopNotice(`AgentGuard 待审批 #${approvalId}`,
-        `会话 ID：${sessionId}\n操作：${operation}（${req.tool}）\n目标：${req.path ?? '见审批详情'}\n\n` +
-        `请在 Web 控制台处理。剩余约 ${Math.ceil(timeoutMs / 1000)} 秒。`, url, timeoutMs);
+      console.info(`[AgentGuard] 待审批 #${approvalId}（${req.tool}）。可在 IDE 侧边栏或 ${url} 处理。`);
       const port = new HttpPollingApprovalPort(rest, {
         intervalMs: 1500,
         timeoutMs,
         log: (m) => console.warn('[AgentGuard]', m),
       });
-      const decision = await port.request({ ...req, approvalId, sessionID: sessionId }).finally(closeNotice);
+      const decision = await port.request({ ...req, approvalId, sessionID: sessionId });
       if (decision === 'confirm') return;
       if (decision === 'reject') throw new Error(`AgentGuard 审批被拒绝：${req.reason || '管理员拒绝'}`);
       if (decision === 'cancel') throw new Error('AgentGuard 审批已被取消');
@@ -194,6 +212,7 @@ export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: str
 
     console.info(`[AgentGuard] build=${BUILD_VERSION} session=${sessionId} task=${taskId || '(未配置)'}`);
     return {
+      setTitle,
       'tool.execute.before': async (input: any, output: any) => {
         const rawTool = input?.tool;
         const tool: string = typeof rawTool === 'string'
@@ -321,24 +340,39 @@ export const AgentGuardPlugin = async (ctx: { worktree?: string; directory?: str
     };
   }
 
-  function hooksFor(input: any, output: any) {
-    const native = input?.sessionID ?? input?.sessionId ?? output?.message?.sessionID
-      ?? output?.messages?.at(-1)?.info?.sessionID;
-    const sessionId = typeof native === 'string' && native
-      ? config.sessionId + '-' + createHash('sha256').update(native).digest('hex').slice(0, 24)
+  function hooksFor(native: unknown, lookupTitle = true) {
+    const nativeId = typeof native === 'string' && native ? native : undefined;
+    const sessionId = nativeId
+      ? config.sessionId + '-' + createHash('sha256').update(nativeId).digest('hex').slice(0, 24)
       : config.sessionId;
     let hooks = sessions.get(sessionId);
     if (!hooks) {
-      hooks = sessionHooks(sessionId);
-      sessions.set(sessionId, hooks);
+      const created = sessionHooks(sessionId, nativeId ? '' : config.conversationTitle);
+      sessions.set(sessionId, created);
+      const hostSessions = ctx.client?.session;
+      if (lookupTitle && nativeId && hostSessions?.get) {
+        // Existing chats may already have a title before this Hook starts.
+        void Promise.resolve().then(() => hostSessions.get?.({ path: { id: nativeId } }))
+          .then(result => {
+            if (result?.data?.id === nativeId) return created.setTitle(result?.data?.title, true);
+          })
+          .catch(() => undefined);
+      }
+      hooks = created;
     }
     return hooks;
   }
 
-  const route = (name: keyof ReturnType<typeof sessionHooks>) =>
-    (input: any, output: any) => hooksFor(input, output)[name](input, output);
+  const route = (name: Exclude<keyof ReturnType<typeof sessionHooks>, 'setTitle'>) =>
+    (input: any, output: any) => hooksFor(input?.sessionID ?? input?.sessionId
+      ?? output?.message?.sessionID ?? output?.messages?.at(-1)?.info?.sessionID)[name](input, output);
   return {
-    event: async ({ event }: { event: { type: string } }) => {
+    event: async ({ event }: { event: { type: string; properties?: { info?: { id?: string; title?: string } } } }) => {
+      if (event.type === 'session.created' || event.type === 'session.updated') {
+        const info = event.properties?.info;
+        if (info?.id && info.title) await hooksFor(info.id, false).setTitle(info.title);
+        return;
+      }
       if (event.type !== 'server.instance.disposed') return;
       for (const sessionId of sessions.keys()) {
         h.event({ session_id: sessionId, agent: 'codearts', type: 'session_end',

@@ -1,10 +1,39 @@
 'use strict';
 const vscode = require('vscode');
 const { randomBytes } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { codeArtsSessionReader } = require('./codearts-session.cjs');
+
+const stylesheet = readFileSync(join(__dirname, 'sidebar.css'), 'utf8');
+const actionLabels = { allow: '放行', ask: '询问', deny: '拦截' };
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]
 ));
+
+const recordTime = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  hourCycle: 'h23',
+});
+
+const sessionTime = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function timeTag(seconds) {
+  if (!Number.isFinite(seconds)) return '';
+  const occurred = new Date(seconds * 1000);
+  if (!Number.isFinite(occurred.getTime())) return '';
+  return '<time datetime="' + occurred.toISOString() + '">' + escape(recordTime.format(occurred)) + '</time>';
+}
+
+function presetHint(preset) {
+  if (preset.id === 'off') return '停止此会话的审核和操作审计';
+  if (preset.readonly) return '仅允许可识别的文件读取，拦截风险操作和黑名单操作';
+  const actions = actionLabels[preset.risk] + '风险操作、' + actionLabels[preset.blacklist] + '黑名单操作';
+  return preset.id === 'minimal' ? actions + '；仍执行任务权限规则并记录审计' : actions;
+}
 
 function hubUrl(value) {
   const url = new URL(value);
@@ -22,6 +51,9 @@ function activate(context) {
   let view, busy = false, disposed = false, popupBusy = false;
   let approvals = [], denials = [], sessions = [], config, selectedSession = '';
   let renderedState;
+  let observedChat, manuallySelected = false;
+  const viewedAt = new Map();
+  const readHostSession = codeArtsSessionReader(vscode, context);
   let error = '请先配置 Hub 与管理凭证。';
   const prompted = new Map();
   const settings = () => vscode.workspace.getConfiguration('agentguard');
@@ -99,9 +131,10 @@ function activate(context) {
     await api(path + '/' + action, 'POST', action === 'release' ? { scope: 'once' } : {});
   }
 
-  async function selectPreset(id) {
+  async function selectPreset(id, sessionId) {
+    syncSessionSelection();
+    if (!config || sessionId !== selectedSession) return;
     const preset = [...config.builtins, ...config.presets].find(item => item.id === id);
-    const sessionId = selectedSession;
     if (!preset || !sessions.some(item => item.session_id === sessionId)) return;
     if (id === 'off') {
       const answer = await vscode.window.showWarningMessage('关闭当前会话的 AgentGuard 审核？', {
@@ -112,58 +145,127 @@ function activate(context) {
     await api('/review-presets/sessions/' + encodeURIComponent(sessionId), 'PUT', { preset: id });
   }
 
+  function syncSessionSelection() {
+    const hostSession = readHostSession();
+    const switched = hostSession !== undefined && hostSession !== observedChat;
+    if (switched) {
+      observedChat = hostSession;
+      manuallySelected = false;
+    }
+    if (observedChat !== undefined && !manuallySelected) {
+      const matches = observedChat
+        ? sessions.filter(item => item.session_id.endsWith('-' + observedChat)) : [];
+      const match = matches.length === 1 ? matches[0] : undefined;
+      const id = match?.session_id ?? '';
+      if (id && (switched || id !== selectedSession)) viewedAt.set(id, Date.now() / 1000);
+      selectedSession = id;
+    } else if (!sessions.some(item => item.session_id === selectedSession)) {
+      manuallySelected = false;
+      selectedSession = sessions[0]?.session_id ?? '';
+    }
+  }
+
   function render(force = false) {
     if (!view) return;
-    const state = JSON.stringify([approvals, denials, sessions, config, selectedSession, error]);
+    const state = JSON.stringify([approvals, denials, sessions, config, selectedSession, observedChat, manuallySelected, error]);
     if (!force && state === renderedState) return;
     renderedState = state;
     view.badge = { value: approvals.length, tooltip: '待审批' };
     const nonce = randomBytes(18).toString('base64');
     const current = sessions.find(item => item.session_id === selectedSession);
-    const builtinIndex = config?.builtins.findIndex(item => item.id === current?.preset) ?? -1;
-    const options = sessions.map(item => '<option value="' + escape(item.session_id) + '"'
-      + (item === current ? ' selected' : '') + '>'
-      + escape(item.conversation_title || item.session_id) + ' · ' + escape(item.task_id) + '</option>').join('');
-    const levels = (config?.builtins ?? []).map(item => '<span>' + escape(item.label) + '</span>').join('');
-    const custom = (config?.presets ?? []).map(item => '<option value="' + escape(item.id) + '"'
-      + (current?.preset === item.id ? ' selected' : '') + '>' + escape(item.label) + '</option>').join('');
-    const approvalRows = approvals.map(item => card(item, 'approval_id',
-      '<button data-action="approve" data-id="' + escape(item.approval_id) + '">核对并审批</button>')).join('');
-    const denialRows = denials.map(item => card(item, 'denied_id', ['release', 'ignore'].map((action, index) =>
-      '<button data-action="' + action + '" data-id="' + escape(item.denied_id) + '">'
-      + ['放行一次', '忽略'][index] + '</button>').join(''))).join('');
-    const label = [...(config?.builtins ?? []), ...(config?.presets ?? [])].find(item => item.id === current?.preset)?.label;
-    const range = current && config ? [
-      '<label for="session">会话</label><select id="session">' + options + '</select>',
-      '<label for="level">审核严格度 · ' + escape(label) + '</label>',
-      '<input id="level" type="range" min="0" max="5" step="1" value="' + (builtinIndex < 0 ? 3 : builtinIndex)
-        + '" aria-label="审核严格度" aria-valuetext="' + escape(label) + '">',
-      '<div class="ticks">' + levels + '</div>',
-      custom ? '<label for="custom">自定义预设</label><select id="custom"><option value="">请选择</option>' + custom + '</select>' : '',
-    ].join('') : '<p>暂无已绑定会话。</p>';
-    view.webview.html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
-      + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-' + nonce + '\'; script-src \'nonce-' + nonce + '\'">'
-      + '<style nonce="' + nonce + '">'
-      + 'body{font:13px var(--vscode-font-family);padding:12px;color:var(--vscode-foreground)} '
-      + 'button,select{font:inherit;margin:4px 4px 4px 0;padding:5px;color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:0} '
-      + 'input,select{width:100%} .ticks{display:flex;justify-content:space-between;gap:2px;font-size:10px} '
-      + 'article{padding:10px 0;border-bottom:1px solid var(--vscode-panel-border);overflow-wrap:anywhere} label{display:block;margin-top:8px} .error{color:var(--vscode-errorForeground)}'
-      + '</style><p class="error">' + escape(error) + '</p>'
-      + '<button data-action="configure">配置连接</button><button data-action="refresh">刷新</button>'
-      + '<button data-action="review-presets">打开 Web 配置</button><h3>会话审核</h3>' + range
-      + '<h3>待审批 ' + approvals.length + '</h3>' + (approvalRows || '<p>暂无待审批操作。</p>')
-      + '<h3>被拒操作</h3>' + (denialRows || '<p>暂无待处理记录。</p>')
-      + '<button data-action="denials">在 Web 查看全部</button>'
-      + '<script nonce="' + nonce + '">const vscode=acquireVsCodeApi();'
-      + 'for(const b of document.querySelectorAll("[data-action]"))b.onclick=()=>vscode.postMessage({action:b.dataset.action,id:b.dataset.id});'
-      + 'for(const id of ["session","level","custom"]){const el=document.getElementById(id);if(el)el.onchange=()=>vscode.postMessage({action:id,id:el.value});}'
-      + '</script></html>';
+    const options = sessionOptions(current);
+    const levels = current && config ? controls(current) : '';
+    const used = current ? lastUsed(current) : 0;
+    const recent = used ? '<p class="follow">最近使用 ' + timeTag(used) + '</p>' : '';
+    const follow = manuallySelected ? '手动选择' : observedChat === undefined ? '' : '跟随右侧聊天';
+    const pending = observedChat ? '此聊天尚未绑定，请在右侧发送一条消息。' : '暂无已绑定会话。';
+    const approvalRows = approvals.map(item => card(item, true,
+      button('核对并审批', 'approve', item.approval_id))).join('');
+    const denialRows = denials.map(item => card(item, false,
+      button('放行一次', 'release', item.denied_id, 'secondary') +
+      button('忽略', 'ignore', item.denied_id, 'quiet'))).join('');
+    view.webview.html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
+<style nonce="${nonce}">${stylesheet}</style></head><body>
+<p class="error" role="status">${escape(error)}</p>
+<nav class="toolbar" aria-label="AgentGuard 操作">
+${button('配置连接', 'configure', '', 'secondary')}${button('刷新', 'refresh', '', 'quiet')}${button('Web 配置', 'review-presets', '', 'link')}
+</nav>
+<section class="scope" aria-labelledby="scope-title">
+<h2 id="scope-title">会话审核</h2>
+<label for="session">会话${follow ? ' · ' + follow : ''}</label>
+<select id="session"${sessions.length ? '' : ' disabled'}>${options}</select>
+${recent}
+${levels || '<p class="empty">' + pending + '</p>'}
+</section>
+<section class="group" aria-labelledby="approvals-title">
+<div class="group-title"><h2 id="approvals-title">待审批</h2><span class="count">${approvals.length} 项</span></div>
+<div class="cards">${approvalRows || '<p class="empty">暂无待审批操作。</p>'}</div>
+</section>
+<section class="group" aria-labelledby="denials-title">
+<div class="group-title"><h2 id="denials-title">被拒操作</h2>${button('在 Web 查看全部', 'denials', '', 'link')}</div>
+<div class="cards">${denialRows || '<p class="empty">暂无待处理记录。</p>'}</div>
+</section>
+<script nonce="${nonce}">
+const vscode = acquireVsCodeApi();
+for (const button of document.querySelectorAll('[data-action]')) {
+  button.onclick = () => vscode.postMessage({ action: button.dataset.action, id: button.dataset.id, session: button.dataset.session });
+}
+for (const id of ['session', 'custom']) {
+  const select = document.getElementById(id);
+  if (select) select.onchange = () => vscode.postMessage({ action: id, id: select.value, session: select.dataset.session });
+}
+</script>
+</body></html>`;
   }
 
-  function card(item, key, actions) {
-    return '<article><strong>#' + escape(item[key]) + ' · ' + escape(item.tool || item.operation)
-      + '</strong><p>' + escape(item.target) + '</p><small>' + escape(item.reason) + '</small><div>'
-      + actions + '</div></article>';
+  function lastUsed(item) {
+    return Math.max(item.last_used_at ?? 0, viewedAt.get(item.session_id) ?? 0);
+  }
+
+  function sessionOptions(current) {
+    const label = item => (item.conversation_title || '会话 ' + item.session_id.slice(-6)) + ' · ' + item.task_id;
+    const counts = new Map();
+    for (const item of sessions) counts.set(label(item), (counts.get(label(item)) ?? 0) + 1);
+    const options = sessions.map(item => {
+      const name = label(item);
+      const suffix = counts.get(name) > 1 ? ' · ' + item.session_id.slice(-6) : '';
+      const used = lastUsed(item);
+      const time = used ? ' · ' + sessionTime.format(used * 1000) : '';
+      return `<option value="${escape(item.session_id)}"${item === current ? ' selected' : ''}>${escape(name + suffix + time)}</option>`;
+    });
+    if (!current) options.unshift('<option value="" selected disabled>选择会话</option>');
+    return options.join('');
+  }
+
+  function controls(current) {
+    const { builtins, presets } = config;
+    const selected = [...builtins, ...presets].find(preset => preset.id === current.preset);
+    const session = escape(current.session_id);
+    const levels = builtins.map((preset, index) => `<button type="button" class="level" data-action="level"
+      data-id="${escape(preset.id)}" data-session="${session}" aria-pressed="${preset === selected}"
+      aria-describedby="level-tip-${index}">${escape(preset.label)}<span class="tooltip" id="level-tip-${index}" role="tooltip">${escape(presetHint(preset))}</span></button>`).join('');
+    const options = presets.map(preset => `<option value="${escape(preset.id)}"${preset === selected ? ' selected' : ''}>${escape(preset.label)}</option>`).join('');
+    return `<div class="level-title"><strong id="level-label">审核严格度</strong><span>${escape(selected?.label)}</span></div>
+      <div class="levels" role="group" aria-labelledby="level-label">${levels}</div>
+      ${options ? `<label for="custom">自定义预设</label><select id="custom" data-session="${session}"><option value="">请选择</option>${options}</select>` : ''}`;
+  }
+
+  function button(label, action, id, style = '') {
+    return `<button type="button" class="button ${style}" data-action="${action}" data-id="${escape(id)}">${label}</button>`;
+  }
+
+  function card(item, approval, actions) {
+    const id = approval ? item.approval_id : item.denied_id;
+    const operation = { read: '读取', write: '写入', execute: '执行' }[item.operation] ?? '工具调用';
+    const title = operation + (item.tool ? ' · ' + item.tool : '');
+    return `<article class="card ${approval ? 'pending' : 'denied'}">
+      <header class="card-top"><strong>${escape(title)}</strong><small>#${escape(id)}</small></header>
+      ${timeTag(approval ? item.created_at : item.occurred_at)}
+      ${item.target ? `<p class="target">${escape(item.target)}</p>` : ''}
+      ${item.reason ? `<p class="reason">${escape(item.reason)}</p>` : ''}
+      <div class="actions">${actions}</div>
+    </article>`;
   }
 
   async function refresh() {
@@ -180,13 +282,16 @@ function activate(context) {
         prompted.set(fresh.approval_id, fresh.expires_at);
         void decide(fresh).catch(report).finally(render);
       }
+      const focused = readHostSession();
+      const sessionsRoute = '/review-presets/sessions'
+        + (focused ? '?focused_chat=' + encodeURIComponent(focused) : '');
       const [deniedPage, active, presets] = await Promise.all([
-        api('/denied?status=pending&grouped=true&limit=10'), api('/review-presets/sessions'), api('/review-presets'),
+        api('/denied?status=pending&grouped=true&limit=10'), api(sessionsRoute), api('/review-presets'),
       ]);
       denials = deniedPage.items;
       sessions = active;
       config = presets;
-      if (!sessions.some(item => item.session_id === selectedSession)) selectedSession = sessions[0]?.session_id ?? '';
+      syncSessionSelection();
       error = '';
     } catch (err) {
       error = err.message;
@@ -205,13 +310,16 @@ function activate(context) {
       selected.webview.options = { enableScripts: true, localResourceRoots: [] };
       const listener = selected.webview.onDidReceiveMessage(async msg => {
         try {
-          const { action, id } = msg;
+          const { action, id, session } = msg;
           if (action === 'configure') await configure();
           else if (action === 'refresh') await refresh();
           else if (['denials', 'review-presets'].includes(action)) await openConsole(action);
-          else if (action === 'session' && sessions.some(item => item.session_id === id)) selectedSession = id;
+          else if (action === 'session' && sessions.some(item => item.session_id === id)) {
+            selectedSession = id;
+            manuallySelected = true;
+          }
           else if (action === 'level' || action === 'custom') {
-            await selectPreset(action === 'level' ? config?.builtins[Number(id)]?.id : id);
+            await selectPreset(id, session);
           } else if (action === 'approve') {
             const item = approvals.find(row => row.approval_id === id);
             if (item) await decide(item);

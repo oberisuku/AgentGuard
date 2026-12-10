@@ -1,0 +1,103 @@
+:root {
+  color-scheme: light dark;
+  --surface: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  --stroke: var(--vscode-editorWidget-border, var(--vscode-panel-border));
+  --muted: var(--vscode-descriptionForeground);
+  --accent: var(--vscode-focusBorder);
+  --pending: var(--vscode-editorWarning-foreground, var(--accent));
+  --denied: var(--vscode-editorError-foreground, var(--vscode-errorForeground));
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 14px 12px 24px;
+  color: var(--vscode-foreground);
+  font: 13px/1.45 var(--vscode-font-family);
+}
+button, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.toolbar, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.toolbar { margin-bottom: 14px; }
+.button {
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  font-weight: 600;
+}
+.button:hover { background: var(--vscode-button-hoverBackground); }
+.button.secondary { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+.button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+.button.quiet { color: var(--muted); background: transparent; border-color: var(--stroke); }
+.button.quiet:hover { color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground); }
+.button.link { padding-inline: 0; color: var(--vscode-textLink-foreground); background: transparent; }
+.group { margin-top: 18px; }
+.group h2 { margin: 0; font-size: 13px; font-weight: 650; }
+.group-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+.count { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+.scope, .card {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.scope h2 { margin: 0 0 2px; font-size: 13px; }
+.scope label { color: var(--muted); font-size: 11px; }
+.scope select {
+  width: 100%;
+  min-height: 30px;
+  padding: 3px 5px;
+  border: 1px solid var(--vscode-dropdown-border, var(--stroke));
+  border-radius: 5px;
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+  text-overflow: ellipsis;
+}
+.level-title { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; justify-content: space-between; }
+.level-title strong { font-size: 12px; }
+.level-title span { color: var(--muted); overflow-wrap: anywhere; }
+.levels { position: relative; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 0; }
+.levels::before {
+  content: ''; position: absolute; top: 12px; left: 8.33%; right: 8.33%; height: 2px;
+  background: var(--stroke); border-radius: 4px;
+}
+.level {
+  z-index: 1; position: relative; min-width: 0; padding: 5px 0 3px; border: 0;
+  background: transparent; color: var(--muted); border-radius: 4px; font-size: 11px; white-space: nowrap;
+}
+.level::before {
+  content: ''; display: block; width: 12px; height: 12px; margin: 1px auto 5px;
+  border: 2px solid var(--surface); border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+}
+.level[aria-pressed="true"] { color: var(--vscode-foreground); font-weight: 700; }
+.level:is(:hover,:focus-visible) { color: var(--vscode-foreground); }
+.level[aria-pressed="true"]::before {
+  background: var(--vscode-button-background); box-shadow: 0 0 0 1px var(--accent);
+}
+.tooltip {
+  display: none; position: absolute; z-index: 3; pointer-events: none; bottom: calc(100% + 3px);
+  left: 50%; width: max-content; max-width: min(188px, 65vw); transform: translateX(-50%);
+  padding: 6px 8px; border: 1px solid var(--stroke); border-radius: 5px; background: var(--surface);
+  color: var(--vscode-foreground); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+.level:nth-child(-n+2) .tooltip { left: 0; transform: none; }
+.level:nth-last-child(-n+2) .tooltip { right: 0; left: auto; transform: none; }
+.level:is(:hover,:focus-visible) { z-index: 2; }
+.level:is(:hover,:focus-visible) .tooltip { display: block; }
+.cards { display: grid; gap: 8px; }
+.card { border-inline-start: 3px solid var(--pending); }
+.card.denied { border-inline-start-color: var(--denied); }
+.card-top { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px; }
+.card-top strong, .target, .reason { overflow-wrap: anywhere; }
+.card-top small, time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+.target { margin: 0; font: 12px/1.4 var(--vscode-editor-font-family, monospace); }
+.reason, .empty, .follow { margin: 0; color: var(--muted); font-size: 11px; }
+.error { color: var(--denied); margin: 0 0 10px; }
+.error:empty { display: none; }

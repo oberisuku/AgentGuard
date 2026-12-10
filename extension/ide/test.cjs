@@ -1,17 +1,41 @@
 'use strict';
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const { createHash } = require('node:crypto');
+const path = require('node:path');
 
 let provider, choose, onMessage, detailFailure = false, approvalWaiting = true;
 const writes = [], errors = [], opened = [], commands = new Map();
 const origin = 'http://127.0.0.1:8080';
 const secrets = new Map([['agentguard.adminToken', 'fixture-secret'], ['agentguard.adminOrigin', origin]]);
-const context = { subscriptions: [], secrets: { get: async key => secrets.get(key) } };
+const folder = path.resolve('fixture-workspace');
+const context = {
+  subscriptions: [], secrets: { get: async key => secrets.get(key) },
+  globalStorageUri: { fsPath: path.resolve('fixture-global-storage', 'agentguard.agentguard-console') },
+};
+let activeChat = 'chat-a';
+const sessionFor = id => 'codearts-' + createHash('sha256').update(id).digest('hex').slice(0, 24);
+const firstSession = sessionFor('chat-a');
+const secondSession = sessionFor('chat-b');
+const database = { DatabaseSync: class {
+  constructor(file, opts) {
+    assert.equal(file, path.resolve('fixture-global-storage', 'state.vscdb'));
+    assert.equal(opts.readOnly, true);
+  }
+  prepare(query) {
+    assert.match(query, /SELECT value FROM ItemTable/);
+    return { get: (key) => {
+      assert.equal(key, 'huaweicloud.codearts-snap');
+      return { value: JSON.stringify({ LATEST_SESSION_ID: { [folder]: activeChat } }) };
+    } };
+  }
+  close() {}
+} };
 const disposable = () => ({ dispose() {} });
 const ide = {
   Uri: { parse: value => value },
-  env: { openExternal: async url => opened.push(url) },
-  workspace: { getConfiguration: () => ({ get: () => origin }) },
+  env: { appName: 'CodeArts Agent', openExternal: async url => opened.push(url) },
+  workspace: { workspaceFolders: [{ uri: { fsPath: folder } }], getConfiguration: () => ({ get: () => origin }) },
   commands: { registerCommand(name, callback) { commands.set(name, callback); return disposable(); } },
   window: {
     registerWebviewViewProvider(_id, value) { provider = value; return disposable(); },
@@ -23,14 +47,17 @@ const ide = {
   },
 };
 const load = Module._load;
-Module._load = function (name, ...args) { return name === 'vscode' ? ide : load.call(this, name, ...args); };
+Module._load = function (name, ...args) {
+  if (name === 'vscode') return ide;
+  if (name === 'node:sqlite') return database;
+  return load.call(this, name, ...args);
+};
 const { activate, hubUrl } = require('./extension.cjs');
-Module._load = load;
 
 const approval = { approval_id: '1', task_id: 'task', session_id: 'chat', tool: '<img>',
   operation: 'write', target: '目标 #11', state: 'Waiting', expires_at: Date.now() / 1000 + 120 };
 const denied = { denied_id: 7, session_id: 'chat', task_id: 'task', tool: 'edit',
-  operation: 'write', target: '目标 #22', status: 'pending' };
+  operation: 'write', target: '目标 #22', status: 'pending', occurred_at: 1796896800 };
 const response = data => ({ ok: true, json: async () => data });
 global.fetch = async (url, options) => {
   assert.equal(options.headers['X-AgentGuard-Token'], 'fixture-secret');
@@ -49,10 +76,14 @@ global.fetch = async (url, options) => {
       : response({ ...denied, target: '/repo/b.txt' });
   }
   if (path === '/review-presets/sessions') {
-    return response([{ session_id: 'chat', task_id: 'task', conversation_title: 'Example', preset: 'moderate' }]);
+    return response([
+      { session_id: firstSession, task_id: 'task', conversation_title: 'Example', preset: 'moderate', last_used_at: 1796896800 },
+      { session_id: secondSession, task_id: 'task', conversation_title: 'Example', preset: 'moderate', last_used_at: 1796820000 },
+    ]);
   }
   if (path === '/review-presets') {
-    return response({ builtins: ['off', 'minimal', 'relaxed', 'moderate', 'strict', 'readonly'].map(id => ({ id, label: id })),
+    return response({ builtins: ['off', 'minimal', 'relaxed', 'moderate', 'strict', 'readonly']
+      .map((id, index) => ({ id, label: id, risk: index < 3 ? 'allow' : 'ask', blacklist: index === 2 ? 'ask' : 'deny', readonly: id === 'readonly' })),
       presets: [{ id: 'custom', label: 'Custom' }] });
   }
   throw new Error('Unexpected request: ' + path);
@@ -65,6 +96,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     assert.throws(() => hubUrl('http://user:password@localhost'));
     assert.throws(() => hubUrl('http://example.com'));
     activate(context);
+    Module._load = load;
     const view = {
       onDidDispose() {},
       webview: { html: '', onDidReceiveMessage(cb) { onMessage = cb; return disposable(); } },
@@ -73,7 +105,14 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     await settle();
     assert.equal(view.badge.value, 1);
     assert.match(view.webview.html, /&lt;img&gt;/);
-    assert.match(view.webview.html, /type="range"/);
+    assert.match(view.webview.html, /class="levels"/);
+    assert.match(view.webview.html, /放行风险操作、询问黑名单操作/);
+    assert.match(view.webview.html, /class="card pending"/);
+    assert.match(view.webview.html, /class="card denied"/);
+    assert.match(view.webview.html, /<time datetime="2026-12-10T[^"]+">[^<]+<\/time>/);
+    assert.ok(view.webview.html.includes('Example · task · ' + firstSession.slice(-6) + ' · '));
+    assert.ok(view.webview.html.includes('Example · task · ' + secondSession.slice(-6) + ' · '));
+    assert.ok(view.webview.html.includes('value="' + firstSession + '" selected'));
     assert.doesNotMatch(view.webview.html, /fixture-secret|\/repo\//);
     assert.equal(commands.has('agentguard.approve'), false);
     assert.equal(writes.length, 0);
@@ -96,14 +135,22 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     await release;
     assert.deepEqual(writes.shift(), ['/denied/7/release', { scope: 'once' }]);
 
-    await onMessage({ action: 'level', id: '4' });
-    assert.deepEqual(writes.shift(), ['/review-presets/sessions/chat', { preset: 'strict' }]);
-    const off = onMessage({ action: 'level', id: '0' });
+    activeChat = 'chat-b';
+    await onMessage({ action: 'refresh' });
+    assert.ok(view.webview.html.includes('value="' + secondSession + '" selected'));
+    await onMessage({ action: 'level', id: 'strict', session: firstSession });
+    assert.equal(writes.length, 0, 'an action from the old chat cannot change the new chat');
+    await onMessage({ action: 'level', id: 'strict', session: secondSession });
+    assert.deepEqual(writes.shift(), ['/review-presets/sessions/' + secondSession, { preset: 'strict' }]);
+    const off = onMessage({ action: 'level', id: 'off', session: secondSession });
     await settle();
     assert.equal(writes.length, 0);
     choose('关闭审核');
     await off;
-    assert.deepEqual(writes.shift(), ['/review-presets/sessions/chat', { preset: 'off' }]);
+    assert.deepEqual(writes.shift(), ['/review-presets/sessions/' + secondSession, { preset: 'off' }]);
+    activeChat = 'not-bound';
+    await onMessage({ action: 'refresh' });
+    assert.match(view.webview.html, /此聊天尚未绑定/);
     await onMessage({ action: 'review-presets' });
     assert.deepEqual(opened, [origin + '/ui/#/review-presets']);
     console.log('IDE_T19_SIDEBAR_PASS');

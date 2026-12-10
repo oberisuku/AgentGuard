@@ -44,7 +44,16 @@ def test_session_presets_and_runtime_authorizations(tmp_path, monkeypatch):
 
             await bind('chat-a')
             await bind('chat-b')
-            assert (await api.get('/review-presets/sessions', headers=ADMIN)).json()[0]['preset'] == 'moderate'
+            closed_hash = '1' * 24
+            closed_session = 'codearts-' + closed_hash
+            await bind(closed_session)
+            assert await store.end_runtime(closed_session, runtime)
+            sessions = (await api.get('/review-presets/sessions', headers=ADMIN)).json()
+            assert sessions[0]['preset'] == 'moderate'
+            assert all(item['session_id'] != closed_session for item in sessions)
+            focused = (await api.get('/review-presets/sessions', headers=ADMIN,
+                                     params={'focused_chat': closed_hash})).json()
+            assert focused[0]['session_id'] == closed_session
             assert (await api.put('/review-presets/sessions/chat-a', headers=EXEC, json={'preset': 'off'})).status_code == 403
             config = {
                 'risk_tools': ['previewer', 'double-hit'], 'blacklist_tools': ['stop-tool', 'double-hit'],
@@ -53,6 +62,9 @@ def test_session_presets_and_runtime_authorizations(tmp_path, monkeypatch):
             assert (await api.put('/review-presets', json=config, headers=ADMIN)).status_code == 200
             assert (await permit('double-hit'))['decision'] == 'deny'
             assert (await permit('ordinary'))['decision'] == 'allow'
+            listed = (await api.get('/review-presets/sessions', headers=ADMIN)).json()
+            assert listed[0]['session_id'] == 'chat-a'
+            assert listed[0]['last_used_at'] > listed[1]['last_used_at']
             ask = await permit('previewer')
             assert ask['decision'] == 'ask'
             approval_url = '/approvals/' + ask['approval_id']

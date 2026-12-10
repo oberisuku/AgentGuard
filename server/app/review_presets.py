@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from .permission_reviews import one, review_audit, transaction
@@ -108,13 +108,22 @@ def build_review_presets_router(get_store, authenticate, get_default_blacklist, 
         return await get_config(x_agentguard_token)
 
     @router.get('/review-presets/sessions')
-    async def sessions(x_agentguard_token: str | None = Header(None)):
+    async def sessions(
+        focused_chat: str | None = Query(None, pattern=r'^[a-f0-9]{24}$'),
+        x_agentguard_token: str | None = Header(None),
+    ):
         authenticate(x_agentguard_token)
+        suffix = '-' + focused_chat if focused_chat else None
         async with transaction(get_store()) as db:
             async with db.execute('''SELECT b.session_id,b.task_id,b.conversation_title,
-                coalesce(s.preset,'moderate') AS preset FROM session_bindings b
-                LEFT JOIN session_review_presets s USING (session_id)
-                WHERE coalesce(b.runtime_active,1)=1 ORDER BY b.bound_at DESC LIMIT 200''') as cursor:
+                coalesce(s.preset,'moderate') AS preset,
+                max(coalesce(b.bound_at,0),coalesce((
+                    SELECT a.timestamp FROM audit_log a WHERE a.session_id=b.session_id ORDER BY a.id DESC LIMIT 1
+                ),0)) AS last_used_at
+                FROM session_bindings b LEFT JOIN session_review_presets s USING (session_id)
+                WHERE coalesce(b.runtime_active,1)=1 OR substr(b.session_id,-25)=?
+                ORDER BY substr(b.session_id,-25)=? DESC, last_used_at DESC, b.session_id LIMIT 200''',
+                                  (suffix, suffix)) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
 
     @router.put('/review-presets/sessions/{session_id}')

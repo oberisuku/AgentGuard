@@ -3,10 +3,10 @@
   "displayName": "AgentGuard 审批与权限",
   "description": "独立的人类审批入口、侧边栏和本地 Web 控制台入口。",
   "publisher": "agentguard",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "engines": { "vscode": "^1.85.0" },
   "main": "./extension.cjs",
-  "files": ["extension.cjs", "shield.svg"],
+  "files": ["extension.cjs", "codearts-session.cjs", "sidebar.css", "shield.svg"],
   "activationEvents": ["onStartupFinished"],
   "capabilities": { "untrustedWorkspaces": { "supported": false } },
   "contributes": {

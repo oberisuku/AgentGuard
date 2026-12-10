@@ -82,6 +82,20 @@ async def main():
 asyncio.run(main())
 ```
 
+### 4. Web 控制台访问令牌
+
+打开所连接 Hub 的 `/ui/` 页面，输入该 Hub 配置的访问令牌。完整的审批、放行和审核配置需要管理凭证。
+
+| 环境 | 管理令牌的来源 | 执行端 |
+| ---- | -------------- | ------ |
+| 本地隔离真机测试 | 启动时生成随机管理令牌，在本机该轮测试目录的 `demo-connection.txt` 读取。手动启动 split Hub 时，使用启动前自行设置的 `AGENTGUARD_ADMIN_TOKEN`。 | CodeArts Hook 和 DSH 使用同一测试 Hub 的 `AGENTGUARD_EXEC_TOKEN`。 |
+| 仅限本机的 single 冒烟测试 | 使用启动服务时设置的 `AGENTGUARD_TOKEN`。未设置时使用内置开发值 `dev-token-change-me`。 | 同一个令牌兼有管理和执行角色。 |
+| 生产部署计划 | 由部署负责人通过批准的密钥渠道向操作者交付该实例的 `AGENTGUARD_ADMIN_TOKEN`。 | 执行端只使用该实例的 `AGENTGUARD_EXEC_TOKEN`。 |
+
+生产部署采用 `AGENTGUARD_AUTH_MODE=split`。部署负责人独立生成两枚高熵随机令牌，通过部署环境或密钥管理服务注入 Hub，并通过 HTTPS 提供控制台访问。当前 Web 控制台校验 Hub 预先配置的令牌。账号登录、自助发放以及自动轮换尚未实现。更换令牌时，更新对应的部署配置并重启 Hub，再更新使用该令牌的客户端。
+
+登录出现 401 时，核对当前 Hub 地址与令牌是否来自同一环境，以及 Hub 与 Hook 是否载入同一枚执行令牌。能打开 Web 页面但审批或改档返回 403 时，核对登录凭证是否具有管理角色。个人令牌、测试连接文件和数据库留在各自环境中。
+
 ## 演示场景（参赛 demo 主线）
 
 1. 启动服务端 + CodeArts 扩展 + DSH 插件。
