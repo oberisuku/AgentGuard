@@ -112,7 +112,10 @@ CREATE TABLE IF NOT EXISTS task_authorizations (
     client_os TEXT,
     workspace_root TEXT,
     confirmation_provenance TEXT,
-    confirmed_by_principal TEXT
+    confirmed_by_principal TEXT,
+    decision TEXT,
+    expires_at REAL,
+    grant_scope TEXT
 );
 CREATE TABLE IF NOT EXISTS session_bindings (
     session_id TEXT PRIMARY KEY,
@@ -349,6 +352,9 @@ class AuditStore:
                 "confirmed_by_principal": "TEXT",
                 "one_time": "INTEGER NOT NULL DEFAULT 0",
                 "consumed_at": "REAL",
+                "decision": "TEXT",
+                "expires_at": "REAL",
+                "grant_scope": "TEXT",
             })
             await _ensure_columns(db, "session_bindings", {
                 "bound_at": "REAL",
@@ -404,13 +410,15 @@ class AuditStore:
             try:
                 await db.execute("BEGIN IMMEDIATE")
                 if one_time_authorization_id is not None:
+                    _now = time.time()
                     consumed = await db.execute(
                         "UPDATE task_authorizations SET consumed_at=? WHERE id=? "
                         "AND one_time=1 AND confirmed=1 AND consumed_at IS NULL "
+                        "AND (expires_at IS NULL OR expires_at > ?) "
                         "AND EXISTS (SELECT 1 FROM session_bindings b "
                         "WHERE b.session_id=task_authorizations.session_id "
                         "AND b.task_id=task_authorizations.task_id)",
-                        (time.time(), one_time_authorization_id))
+                        (_now, one_time_authorization_id, _now))
                     if consumed.rowcount != 1:
                         raise StoreBusyError("本次授权已使用或失效，请重新申请")
                 # F-007 幂等：同一会话 + 同一 message_id 只追加一次。
@@ -876,6 +884,32 @@ class AuditStore:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def authorization_status(self, auth_id: int) -> str | None:
+        """审批状态：优先 decision 列；未消费且已过有效期即 expired（含一次性已确认）。"""
+        auth = await self.get_authorization(auth_id)
+        if auth is None:
+            return None
+        if auth.get("consumed_at"):
+            return "consumed"  # 消费终态优先（P3）
+        exp = auth.get("expires_at")
+        if exp is not None and time.time() > exp:
+            return "expired"
+        decision = auth.get("decision")
+        if decision:
+            return decision
+        return "confirmed" if auth.get("confirmed") else "pending"
+
+    async def invalidate_session_authorizations(self, session_id: str) -> int:
+        """会话结束：仅使 grant_scope=session 的授权失效；task/long_term 保持有效（T02）。"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "UPDATE task_authorizations SET confirmed=0, decision='expired' "
+                "WHERE session_id=? AND grant_scope='session' AND consumed_at IS NULL "
+                "AND (decision IS NULL OR decision IN ('pending','confirmed'))",
+                (session_id,))
+            await db.commit()
+            return cur.rowcount
+
     async def confirm_authorization(self, auth_id: int, confirmed_by: str,
                                     *, confirmed_by_principal: str | None = None,
                                     confirmation_provenance: str | None = None,
@@ -891,19 +925,25 @@ class AuditStore:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "UPDATE task_authorizations SET confirmed=1, confirmed_by=?, confirmed_at=?, "
-                "confirmed_by_principal=?, confirmation_provenance=?, one_time=? WHERE id=? "
-                "AND consumed_at IS NULL AND one_time=0 AND (?=0 OR confirmed=0)",
+                "confirmed_by_principal=?, confirmation_provenance=?, one_time=?, "
+                "decision='confirmed' WHERE id=? "
+                "AND consumed_at IS NULL AND one_time=0 "
+                "AND (decision IS NULL OR decision='pending') AND (?=0 OR confirmed=0)",
                 (confirmed_by, time.time(), confirmed_by_principal,
                  confirmation_provenance, int(one_time), auth_id, int(one_time)),
             )
             await db.commit()
             return cur.rowcount > 0
 
-    async def reject_authorization(self, auth_id: int) -> None:
-        """拒绝授权：作废该记录（删除方案，design 允许）。"""
+    async def reject_authorization(self, auth_id: int) -> bool:
+        """拒绝授权：仅「待处理（未确认、未消费）」可删；已处理返回 False（先到者为准，P3）。"""
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("DELETE FROM task_authorizations WHERE id=?", (auth_id,))
+            cur = await db.execute(
+                "DELETE FROM task_authorizations WHERE id=? AND consumed_at IS NULL "
+                "AND confirmed=0 AND (decision IS NULL OR decision='pending')",
+                (auth_id,))
             await db.commit()
+            return cur.rowcount > 0
 
     async def delete_task(self, task_id: str) -> bool:
         """删除任务及其权限/授权/绑定（应用层级联）。

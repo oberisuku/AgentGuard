@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -31,6 +32,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 from starlette.requests import Request
 
+from . import interaction
 from .audit import AuditStore, MessageIdConflict, redact_payload
 from .auth import Principal, require_role, resolve_principal
 from .config import settings
@@ -132,6 +134,21 @@ def _check_auth(x_agentguard_token: str | None,
     return principal
 
 
+def _check_approval(x_agentguard_approval: str | None) -> Principal:
+    """审批主体：独立审批凭证（settings.approval_key）或具备 admin 角色的凭证。
+
+    执行/管理/审批分离时，只有审批凭证（或 admin）可访问 /approvals 完整视图。
+    """
+    principal = resolve_principal(x_agentguard_approval)
+    if principal is not None and "admin" in principal.roles:
+        return principal
+    key = settings.approval_key
+    if key and x_agentguard_approval == key:
+        return Principal(subject="approver", roles=frozenset({"admin", "reader"}),
+                         auth_mode="approval")
+    raise HTTPException(status_code=401, detail="approval unauthorized")
+
+
 def _redact_payload(payload_text: str) -> str:
     """向后兼容包装：实现移至 audit.redact_payload，供 FastAPI 与 MCP 共用。"""
     return redact_payload(payload_text)
@@ -154,12 +171,34 @@ async def _check_session_scope(principal: Principal, session_id: str) -> None:
 write_coordinator = WriteCoordinator()
 
 
-async def process_event(ev: Event) -> dict:
+async def _may_invalidate_session(session_id: str, principal: Principal | None) -> bool:
+    """收权前校验归属：内部调用/管理员可失效；执行凭证仅限自身绑定的会话。"""
+    if principal is None or "admin" in principal.roles:
+        return True
+    binding = await store.get_binding(session_id)
+    return bool(binding and binding.get("principal") == principal.subject)
+
+
+async def process_event(ev: Event, principal: Principal | None = None) -> dict:
     """核心处理：会话串行 + 单事务写入（F-010）。
 
     锁顺序固定：session_lock → SQLite 单一写者（BEGIN IMMEDIATE）。
     事务内不做网络/审批等待；任一步失败整体回滚，不写半条审计。
     """
+    if ev.type == EventType.SESSION_END:
+        # 会话结束：仅使 grant_scope=session 的授权失效；task/long_term 保持有效（T02）。
+        # 短暂断线不发送 SESSION_END，不在此失效；同 session_id 重绑不会继承已失效会话授权。
+        # 归属校验：非归属执行凭证伪造 SESSION_END 不得失效他人会话授权（拒绝记账）。
+        if await _may_invalidate_session(ev.session_id, principal):
+            count = await store.invalidate_session_authorizations(ev.session_id)
+            if count:
+                await store.insert_admin_audit(
+                    "system", "session_authorizations_invalidated", ev.session_id,
+                    result=f"count:{count}")
+        else:
+            await store.insert_admin_audit(
+                principal.subject if principal else "system",
+                "session_invalidation_denied", ev.session_id, result="not_owner")
     async with write_coordinator.lock(
             ev.session_id, settings.session_lock_timeout_ms):
         return await _process_event_locked(ev)
@@ -267,6 +306,11 @@ hub = HubManager(token=settings.auth_token, event_handler=process_event,
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await store.init()
+    # T19：权限交互（审批/被拒/权限视图）所需的附加表随启动幂等创建。
+    import aiosqlite
+    async with aiosqlite.connect(store.db_path) as _interaction_db:
+        await _interaction_db.executescript(interaction.SCHEMA)
+        await _interaction_db.commit()
     # F-004：启动先核对所有会话；篡改/超时保持异常，不能因重启而“洗白”。
     await reconcile_all(store)
     # F-011：启动清扫超时未回执的指令，避免“永远停在 sent”。
@@ -293,14 +337,18 @@ async def _event_validation_handler(request: Request,
 
 app.add_api_websocket_route("/ws/agent", hub.handle)
 app.include_router(build_router(hub, store))
+# T19：挂载权限交互路由（/console、/approvals、/denied、/session-permissions、
+# /command-records、/denied/{id}/resolve 等）；侧边栏与本地 Web 复用同一 REST，
+# 审批走既有授权状态机，先到者为准。
+app.include_router(interaction.build_router(sys.modules[__name__]))
 
 
 @app.post("/events")
 async def receive_event(ev: Event, x_agentguard_token: str | None = Header(None)):
     """REST 事件入口（旁路采集器/调试）。执行面与管理员均可上报事件。"""
-    _check_auth(x_agentguard_token, roles=("exec", "admin"))
+    principal = _check_auth(x_agentguard_token, roles=("exec", "admin"))
     try:
-        return await process_event(ev)
+        return await process_event(ev, principal)
     except MessageIdConflict as exc:
         raise HTTPException(status_code=409, detail="E_MESSAGE_ID_CONFLICT") from exc
     except StoreBusyError as exc:
@@ -492,6 +540,14 @@ async def bind_session(session_id: str, req: BindBody,
         raise HTTPException(status_code=422, detail="E_BIND_PLACEHOLDER")
     if not await store.get_task(req.task_id):
         raise HTTPException(status_code=404, detail="task not found")
+    existing = await store.get_binding(session_id)
+    if existing and existing.get("task_id") != req.task_id:
+        # 任务绑定切换：旧会话级授权失效；同任务重绑不失效，task/long_term 不受影响（T02）。
+        changed = await store.invalidate_session_authorizations(session_id)
+        if changed:
+            await store.insert_admin_audit(
+                principal.subject, "session_rebind_invalidated", session_id,
+                result=f"count:{changed}")
     await store.bind_session(session_id, req.task_id,
                              principal=principal.subject,
                              client_os=req.client_os,
@@ -557,9 +613,21 @@ async def authorize(task_id: str, req: AuthorizeBody,
 
 @app.post("/tasks/{task_id}/authorizations/{auth_id}/confirm")
 async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
-                                x_agentguard_token: str | None = Header(None)):
-    """人工确认/拒绝授权。确认缺 confirmed_by -> 422；不存在/跨任务 -> 404；鉴权 -> 401/403。"""
-    principal = _check_auth(x_agentguard_token, roles=("admin",))
+                                x_agentguard_token: str | None = Header(None),
+                                x_agentguard_approval: str | None = Header(None)):
+    """人工确认/拒绝授权。
+
+    审批主体：优先独立审批凭证（X-AgentGuard-Approval），无效则回退管理凭证；
+    `confirmed_by` 仅作展示，可信主体取自凭证。不存在/跨任务 -> 404。
+    """
+    principal = None
+    if isinstance(x_agentguard_approval, str) and x_agentguard_approval:
+        try:
+            principal = _check_approval(x_agentguard_approval)
+        except HTTPException:
+            principal = None
+    if principal is None:
+        principal = _check_auth(x_agentguard_token, roles=("admin",))
     auth = await store.get_authorization(auth_id)
     if auth is None or auth["task_id"] != task_id:
         raise HTTPException(status_code=404, detail="authorization not found")
@@ -567,9 +635,13 @@ async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
         if req.one_time and (not auth.get("path_canonical") or not auth.get("session_id")
                              or auth.get("operation") not in ("read", "write")):
             raise HTTPException(status_code=422, detail="E_SINGLE_USE_SCOPE_REQUIRED")
-        if principal.auth_mode == "split":
-            # split：操作者来自凭证主体，请求体只作一致性校验；
-            # 自报 confirmed_by 不能作为唯一依据。
+        if principal.auth_mode == "approval":
+            # 独立审批凭证：主体即审批人；confirmed_by 仅展示（P2）。
+            operator = principal.subject
+            principal_id = principal.subject
+            provenance = "endpoint"
+        elif principal.auth_mode == "split":
+            # split 管理凭证：自报 confirmed_by 须与凭证主体一致，防自报冒充。
             body_value = (req.confirmed_by or "").strip()
             if body_value and body_value != principal.subject:
                 raise HTTPException(status_code=400, detail="E_CONFIRMED_BY_MISMATCH")
@@ -577,13 +649,12 @@ async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
             principal_id = principal.subject
             provenance = "endpoint"
         else:
-            # single：保持旧行为（body 必填），但在审计里标 legacy_body。
+            # single：保持旧行为（body 必填），审计标 legacy_body。
             if not req.confirmed_by:
                 raise HTTPException(status_code=422, detail="confirmed_by is required")
             operator = req.confirmed_by
             principal_id = None
             provenance = "legacy_body"
-
         if not await store.confirm_authorization(
             auth_id, operator,
             confirmed_by_principal=principal_id,
@@ -592,7 +663,9 @@ async def confirm_authorization(task_id: str, auth_id: int, req: ConfirmBody,
         ):
             raise HTTPException(status_code=409, detail="E_AUTHORIZATION_STATE")
     else:
-        await store.reject_authorization(auth_id)
+        # 晚到拒绝不得覆盖已批准/已消费结果：仅待处理可删，否则冲突（先到者为准，P3）。
+        if not await store.reject_authorization(auth_id):
+            raise HTTPException(status_code=409, detail="E_ALREADY_RESOLVED")
     # 管理面留痕：确认/拒绝都必须记录主体、目标、结果（F-003/F-006）。
     await store.insert_admin_audit(
         principal.subject,

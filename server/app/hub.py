@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -21,7 +22,21 @@ from .pathutil import PathError, resolve_path_context
 from .models import AgentSource, Event, EventType
 
 # 事件处理回调：由 main.process_event 注入，避免 hub 反向依赖 main（循环导入）。
-EventHandler = Callable[[Event], Awaitable[dict]]
+# 真实处理器接受 (ev, principal)；兼容只看单参的旧替身。
+EventHandler = Callable[..., Awaitable[dict]]
+
+
+def _handler_takes_principal(handler: object) -> bool:
+    """处理器是否接受 principal 第二参数；旧单参替身保持可用。"""
+    if handler is None:
+        return False
+    try:
+        params = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = [p for p in params
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    return len(positional) >= 2 or any(p.kind == p.VAR_POSITIONAL for p in params)
 
 
 def _to_agent(name: str) -> AgentSource:
@@ -51,6 +66,8 @@ class HubManager:
         # F-011 / M4：hello 声明的能力；服务端发指令前据此判断能否真正执行。
         self.conn_caps: dict[str, dict] = {}
         self.conn_diagnostics: dict[str, dict] = {}
+        # P1：WebSocket 入口把已认证连接主体传给 process_event，避免退化为内部可信调用。
+        self._handler_accepts_principal = _handler_takes_principal(event_handler)
 
     async def handle(self, websocket: WebSocket) -> None:
         """WebSocket 端点。先校验 query token，再等 hello 握手。"""
@@ -59,9 +76,8 @@ class HubManager:
         principal = None
         if self.principal_resolver is not None:
             principal = self.principal_resolver(token)
-        # 单 token 兼容：resolver 未识别时仍按旧 token 比对；
-        # resolver 识别成功（split 的 exec/admin）则放行。
-        if principal is None and token != self.token:
+        # 网络入口必须有已认证身份；不再走“裸 token 相等”兼容分支制造 principal=None 的伪内部连接（P1）。
+        if principal is None:
             await websocket.close(code=4401)  # 认证失败
             return
         try:
@@ -95,7 +111,8 @@ class HubManager:
             })
             while True:
                 msg = await websocket.receive_json()
-                await self._dispatch(agent, websocket, msg)
+                await self._dispatch(agent, websocket, msg, principal=principal,
+                                     require_identity=True)
         except WebSocketDisconnect:
             pass
         finally:
@@ -130,14 +147,31 @@ class HubManager:
         if len(recent) > 32:
             del recent[next(iter(recent))]
 
-    async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any]) -> None:
+    async def _call_event_handler(self, ev: Event, principal: object | None) -> dict:
+        """向真实处理器传递连接身份；旧单参替身不带 principal。"""
+        if self._handler_accepts_principal:
+            return await self.event_handler(ev, principal)
+        return await self.event_handler(ev)
+
+    async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any],
+                        principal: object | None = None,
+                        *, require_identity: bool = False) -> None:
+        """处理帧。网络入口显式传入本连接身份；测试可直接调用（不要求身份）。"""
         t = msg.get("type")
         if t == "event":
+            # P1：网络入口身份缺失时拒绝，绝不让 process_event 退化为“内部可信”。
+            if require_identity and principal is None:
+                await ws.send_json({
+                    "type": "event_ack", "event_id": msg.get("event_id"),
+                    "ok": False, "error_code": "E_AUTH_REQUIRED",
+                    "reason": "连接身份缺失，拒绝处理",
+                })
+                return
             # F-015：非法帧只回 event_ack 失败，不关闭连接；合法帧处理完必回执。
             try:
                 ev = Event(**msg["event"])
                 self._note_session(agent, ws, ev.session_id)
-                result = await self.event_handler(ev)
+                result = await self._call_event_handler(ev, principal)
                 # 命中熔断：主动下发 pause 指令（插件据此在动作边界暂停）
                 if result.get("action") == "freeze":
                     await self._send_instruction(
@@ -159,6 +193,13 @@ class HubManager:
                 })
 
         elif t == "permit_request":
+            # P1：身份缺失时 fail-closed，绝不给出 allow。
+            if require_identity and principal is None:
+                await ws.send_json({
+                    "type": "permit_response", "request_id": msg.get("request_id"),
+                    "decision": "deny", "reason": "连接身份缺失（fail-closed）",
+                })
+                return
             # B 档许可：把许可请求当作 TOOL_PRE_EXECUTE 事件过规则引擎。
             # 关键：任何异常都必须回 permit_response，否则插件永久 await、会话卡死。
             try:
@@ -193,7 +234,7 @@ class HubManager:
                 )
                 ev._permit_request = True
                 self._note_session(agent, ws, ev.session_id)
-                result = await self.event_handler(ev)
+                result = await self._call_event_handler(ev, principal)
                 verdict = result.get("verdict", "ok")
                 decision = {"block": "deny", "suspicious": "ask"}.get(verdict, "allow")
                 reason = result.get("reason", "")

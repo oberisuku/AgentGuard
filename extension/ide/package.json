@@ -1,0 +1,24 @@
+{
+  "name": "agentguard-console",
+  "displayName": "AgentGuard 审批与权限",
+  "description": "独立的人类审批入口、侧边栏和本地 Web 控制台入口。",
+  "publisher": "agentguard",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.cjs",
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "contributes": {
+    "commands": [
+      { "command": "agentguard.configure", "title": "AgentGuard: 配置 Hub 与审批凭证" },
+      { "command": "agentguard.openConsole", "title": "AgentGuard: 打开 Web 控制台" }
+    ],
+    "viewsContainers": { "activitybar": [{ "id": "agentguard", "title": "AgentGuard", "icon": "shield.svg" }] },
+    "views": { "agentguard": [{ "type": "webview", "id": "agentguard.sidebar", "name": "审批与权限" }] },
+    "configuration": {
+      "title": "AgentGuard",
+      "properties": { "agentguard.hubUrl": { "type": "string", "scope": "machine", "default": "http://127.0.0.1:8080", "description": "当前 Hub 地址（machine 级，禁止工作区覆盖）。凭证通过 SecretStorage 单独保存并绑定到该 origin。" } }
+    }
+  },
+  "scripts": { "test": "node test.cjs" }
+}

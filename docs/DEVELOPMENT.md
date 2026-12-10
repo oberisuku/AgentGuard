@@ -214,3 +214,57 @@ codex 等 ────── collectors（进程旁路 /events）─────
   - 命令工具默认纳管 + 危险 token 风险特征 + 命中提醒（B1）；
   - 固化全部任务取值，供三人分工认领；约定“架构仅为建议，须在更新日志记录采用的架构与成果”；
   - 本次仅新增规划文档，未改动任何业务代码。
+## [2026-12-10] T19 完成：CodeArts 左侧边栏与本地 Web 审批入口
+
+- 提交时间：2026-12-10（本地，未推送）
+- 开发人员：codearts（实现）/ 用户（宿主实际操作确认）
+- 采用架构：独立 IDE 扩展（`agentguard-console`）+ 活动栏侧边栏；凭证经 VS Code SecretStorage 保存并绑定 Hub origin；复用现有 Hub 审批接口，前端复用本地 Web 控制台，不另建后端。
+- 修改文件列表：
+  - 新增 `extension/ide/`：`extension.cjs`、`package.json`、`README.md`、`shield.svg`、`test.cjs`
+  - 新增打包产物 `extension/ide/agentguard-console-0.1.0.vsix`
+  - 新增 `server/app/interaction.py` 及 `server/app/static/console.html`、`console.js`、`console.css`（审批与本地 Web 入口）
+  - 修改 `server/app/main.py`（挂载交互路由、审批凭证校验）、`server/app/config.py`（独立审批凭证配置）、`server/app/audit.py`（授权状态查询）
+- 修改/增加的功能：
+  - CodeArts 左侧边栏快捷入口与“打开 Web 控制台”命令；
+  - 从侧边栏启动/跳转本地 Web 控制台；
+  - 待审批列表、放行与 Web 状态同步，重复放行幂等；
+  - 待审批计数展示；
+  - 管理/执行/审批凭证鉴权与授权作用域限制；
+  - Hub/Web 不可用时给出提示，并保留刷新、打开控制台等核心快捷操作。
+- 验收结果：
+  - IDE 扩展替身测试与服务端针对性接口验证通过；
+  - 宿主验收：**用户实际操作确认通过**；T19 原任务卡验收项均无问题，正式标记完成。
+  - 真实文件拦截、自动补绑、T02 完整作用域与后续重新打包不作为 T19 的额外门槛。
+
+## [2026-12-10] T02 核心实现与 T19/T02 审计状态补充
+
+- 记录时间：2026-12-10（北京时间）；截至本条记录，相关开发改动及本条文档均未提交、未推送。
+- 开发/记录人员：codearts（功能实现与修复）/ Codex（代码审计、测试复核及本条记录）/ 用户（此前 T19 宿主操作确认）。
+- 对比基准：本地最新提交 `74ebe0c`；本地记录的 `origin/main` 同为 `74ebe0c`。本轮未重新 fetch，远端引用仅代表本地已获取状态。以下记录当前工作区相对该基准增加的相关能力及验收边界。
+- 采用架构：沿用上一条 T19 日志的独立 IDE 扩展 + 本地 Web + 同一 Hub REST 接口；T02 从 SQLite 审计聚合被拒操作，以 `denied_resolutions` 保存处理结果，在同一数据库事务中写入授权、处理状态与管理审计，复用既有授权表和许可裁决。Web 提供完整作用域选择，侧边栏提供“放行一次/忽略”快捷操作；WebSocket 事件传递当前连接的认证主体。
+- 涉及实现文件列表（相对上述基准；本次补记操作只修改本文件）：
+  - 新增 `server/app/interaction.py`、`server/app/static/console.html`、`server/app/static/console.js`、`server/app/static/console.css`：被拒清单、处理接口及 Web 操作页面。
+  - 修改 `server/app/audit.py`、`server/app/permission.py`、`server/app/main.py`、`server/app/hub.py`：授权字段与迁移、状态与有效期、作用域裁决、会话级授权失效、事件主体传递及缺失身份拒绝处理。
+  - 新增 `server/tests/test_denied_t02.py`；修改 `server/tests/test_audit_migration.py`：T02 行为、权限、生命周期、WebSocket 身份及迁移回归验证。
+  - 新增的 `extension/ide/extension.cjs`、`extension/ide/test.cjs` 在本轮开发中继续完善：放行前获取真实目标、详情失败中止、按记录 ID 复读及相应替身测试。
+  - 追加 `docs/DEVELOPMENT.md`：本条统一开发日志。
+- 修改/增加的功能与已修复问题：
+  - 被拒清单支持鉴权与会话范围过滤、待处理/已处理筛选、分页及总数、按 ID 查询、默认目标脱敏、拒绝依据展示和空态。
+  - 放行支持“仅本次（120 秒内使用一次）/本会话/本任务/长期（当前任务内，直至撤销）”；忽略保留历史；同一拒绝记录重复处理返回 `E_ALREADY_RESOLVED`，授权与审计只写入一次。
+  - 许可裁决校验授权有效期、消费状态、操作、路径与作用域；服务端收到 `SESSION_END` 时仅失效本会话级授权，绑定切换任务时失效旧会话级授权，同任务重绑不失效，任务级与长期授权不受上述失效操作影响。
+  - REST 会话收权检查调用者归属；WebSocket 使用当前连接持有的主体，避免同名 Agent 的连接登记覆盖造成身份串用；网络事件/许可路径缺少身份时拒绝处理。
+  - 放行确认前读取实际目标、操作与作用域；详情请求失败、记录缺失或仍为脱敏目标时中止放行。Web 将失败抛给统一处理，保留错误提示，不再误报“已受理”。
+- 验证结果与证据层级：
+  - 最近一次服务端全量：`python -B -m pytest tests -q -p no:cacheprovider` → **148 passed，97.57s**。
+  - 本次完成状态审计复跑：`python -B -m pytest tests/test_denied_t02.py -q -p no:cacheprovider` → **10 passed，29.14s**；覆盖清单筛选/分页/重复处理、四种作用域裁决、一次性消费、过期与撤销、会话结束/换绑、详情权限与审计、越界拒绝、WebSocket 身份隔离与缺失身份拒绝。
+  - `node extension/ide/test.cjs` → **IDE_T19_SIDEBAR_PASS**；IDE 扩展与 Web 脚本的 `node --check`、`git diff --check` 通过。
+  - single/split 模式的进程内 WebSocket 替身握手及事件身份传递通过；Web 页面内存替身确认详情失败后不弹出放行确认、不提交请求，并保留“已中止放行”提示。
+  - 上述 ASGI、连接及界面替身验证属于自动化代码证据，不替代真实 CodeArts 宿主的文件执行与会话生命周期验收。
+- 当前完成情况与剩余工作：
+  - **T19 已完成**：沿用上一条日志中用户确认的真实宿主验收结果；本次替身回归通过，保持完成状态。继续开发期间的重新打包与安装按用户安排进行。
+  - **T02 服务端和界面核心实现完成，整体宿主闭环尚未完成**：被拒清单、人工处理、四种作用域、审计、幂等及权限校验已有代码与自动化证据；尚不能记录为真实宿主全项验收通过。
+  - 明确代码接线缺口：当前 CodeArts `extension/hooks/src/runtime_config.ts` 默认按主机和工作区生成固定 `sessionId`；`extension/hooks/src/index.ts` 尚未上报 `session_end`。因此新聊天不一定形成新会话，聊天结束也尚未通过该 Hook 触发服务端收回本会话授权；服务端测试主动发送结束事件，不能证明此宿主触发链已接通。
+  - 待完成：明确并接通真实宿主的会话边界/结束事件，验证“本会话”授权不会跨已结束会话沿用；再执行实际文件被拒 → 人工放行 → 重试写入，以及四种作用域、忽略、重复处理、侧边栏/Web 状态同步的完整人工验收并记录结果。
+  - 完成口径更正：此前对 T02 的“开发完成”描述仅适用于服务端与界面核心实现；正式整体完成结论须以上述接线与真实宿主验收收口为准。本条未将其他规划任务标记为完成。
+- 提交收尾范围：按用户授权，将上述 T19/T02 相关源代码、测试及开发记录提交到当前 `nod1fk` 分支，推送目标为 `origin/nod1fk`。现有 VSIX 保留为本地产物，不重新打包；`docs/RUNBOOK.md`、双端 `completion` 草稿、`file_leases.ts` 及 `tools/` 下的验收/启动草稿不纳入本次提交。
+- 推送前远端核对补充：随后执行 `git fetch origin`，获取到最新 `origin/main=15d3510`（相比 `74ebe0c` 新增三个提交）。本分支本次提交仍基于 `74ebe0c`；尚未整合或验收该批远端改动，以上功能记录的比较基准仍为 `74ebe0c`，最新 main 的兼容性与差异需后续单独核对。

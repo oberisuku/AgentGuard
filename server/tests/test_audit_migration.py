@@ -147,9 +147,13 @@ async def _confirm_reject(tmp_path):
     assert confirmed["confirmed_by"] == "operator-1"
     assert confirmed["confirmed_at"] is not None
 
-    # reject 删除作废
-    await store.reject_authorization(sid)
-    assert await store.get_authorization(sid) is None
+    # reject 仅待处理可删；已批准的拒绝被拒（先到者为准，P3）
+    assert await store.reject_authorization(sid) is False
+    assert (await store.get_authorization(sid))["confirmed"] == 1
+    rid = await store.insert_authorization("t-1", "/repo/c.py", "s-1", "write",
+                                           "agent_suggestion", "待拒")
+    assert await store.reject_authorization(rid) is True
+    assert await store.get_authorization(rid) is None
 
     # 不存在 id 返回 None
     assert await store.get_authorization(9999) is None

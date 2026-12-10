@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentGuard · 审批与权限</title><link rel="stylesheet" href="/console/console.css"><script defer src="/console/console.js"></script></head>
+<body><header><div><small>AGENTGUARD</small><h1>审批与权限</h1><p>确认每一次例外，查看操作的依据。</p></div><span id="connection">尚未连接</span></header>
+<main><section id="login"><h2>连接本地 Hub</h2><p>凭证仅用于当前页面，不写入浏览器存储。执行凭证可以查看自己的记录，不能批准。</p>
+<form id="connect"><label>管理或读取凭证<input id="token" type="password" autocomplete="off" required></label>
+<label>独立审批凭证（如有）<input id="approval-token" type="password" autocomplete="off"></label>
+<div class="actions"><button>连接</button><button id="disconnect" type="button" class="secondary">断开并清除凭证</button></div></form></section>
+<div id="status" role="status" aria-live="polite"></div>
+<nav><button data-tab="approvals">待审批与历史 <b id="count">0</b></button><button data-tab="denied">被拒操作</button><button data-tab="permissions">会话权限</button><button data-tab="commands">命令记录</button><button data-tab="boundaries">自动化边界</button><button data-tab="setup">上手指引</button></nav>
+<section id="panel"><div class="toolbar"><h2 id="heading">待审批与历史</h2><label class="inline"><input id="targets" type="checkbox">查看目标与依据（仅管理端，记录审计）</label><button id="bulk-approve" class="secondary">批准所选申请</button><button id="refresh" class="secondary">刷新</button></div><p id="hint">连接后查看审批请求。批准只对所选申请生效。</p><div id="content"><p class="empty">暂无数据，请先连接。</p></div></section>
+<section id="boundary-form" hidden><h2>创建自动化边界</h2><p>仅管理员可配置。范围、次数和时效均受限制；到达上限后恢复人工审批，可随时撤销。</p><form id="create-boundary"><label>任务<input name="task_id" required></label><label>允许范围（任务工作区内）<input name="path" required></label><label>操作<select name="operation"><option value="read">允许读取</option><option value="write">允许写入</option></select></label><label>最多使用次数<input name="max_uses" type="number" min="1" max="100" value="5"></label><label>有效期（秒）<input name="ttl_seconds" type="number" min="1" max="86400" value="3600"></label><button>确认创建</button></form></section>
+<section id="setup" hidden><h2>从创建任务开始</h2><ol><li>启动 Hub，打开健康检查，确认服务可用。</li><li>运行 <code>python -m app.operator_cli create-workspace 任务ID 工作区绝对路径 --os windows --access read</code>。目录权限应使用 <code>/**</code> 覆盖子文件。</li><li>把返回的任务标识与绑定密钥填入项目 <code>.agentguard.json</code> 的 <code>taskId</code>、<code>bindKey</code>。旧任务可由管理员轮换绑定密钥。</li><li>重新加载 CodeArts 插件或重启 DSH。不同对话默认分开记录；显式设置 sessionId 时由你决定共享范围。</li><li>生产默认不上报消息正文；需要完整性演示时显式设置 <code>reportMessages=true</code>，再核对非空结果。</li></ol><p>当前为单机部署；租约冲突会阻断工具，需要重新发起操作。工具执行前等待审批不等于任意时刻无损暂停。</p></section>
+</main><dialog id="approval-dialog"><h2>有操作正在等待你的决定</h2><p id="dialog-summary"></p><p>请先在列表核对目标和原因。页面刷新不会自动批准。</p><div class="actions"><button id="dialog-view">查看申请</button><button id="dialog-close" class="secondary">稍后处理</button></div></dialog>
+<footer>AgentGuard · 单机演示 · 所有权限变更均受服务端鉴权和审计约束</footer></body></html>

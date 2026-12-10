@@ -35,6 +35,8 @@ class Settings:
     auth_mode: str = os.getenv("AGENTGUARD_AUTH_MODE", "single")
     exec_token: str = os.getenv("AGENTGUARD_EXEC_TOKEN", "")
     admin_token: str = os.getenv("AGENTGUARD_ADMIN_TOKEN", "")
+    # 独立审批凭证（侧边栏/Web 审批用，T19）：与执行/管理凭证分离；为空时回退到管理主体校验。
+    approval_key: str = os.getenv("AGENTGUARD_APPROVAL_KEY", "")
     # 读取端点默认脱敏 payload；设为 0 仅用于回滚展示（有泄露正文风险）。
     redact_payload: bool = os.getenv("AGENTGUARD_REDACT_PAYLOAD", "1") != "0"
     # 每会话写锁等待（毫秒）。超时返回 E_STORE_BUSY，绝不放行。

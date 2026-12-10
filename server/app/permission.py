@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import posixpath
+import time
 from dataclasses import dataclass, replace
 
 from .pathutil import (
@@ -115,9 +116,17 @@ class PermissionService:
         # 有效授权须同时满足：会话约束 + 操作约束 + 确认门控 + 路径约束（五重判定）。
         # M6：只有 confirmed=1 才算有效——source=user 不再自动生效，
         # 否则“来源写用户”仍会绕过人工确认。
+        now = time.time()
         for a in auths:
+            exp = a.get("expires_at")
+            if exp is not None and exp <= now:
+                continue  # 过期授权不再生效（P1：裁决须检查有效期）
             one_time = a.get("one_time") == 1
-            if (a.get("session_id") == session_id
+            scope = a.get("grant_scope")
+            sid = a.get("session_id")
+            # session：限本会话；task/long_term：本任务内任意会话（auths 已按 task 载入）。
+            in_scope = (sid == session_id) or (sid is None and scope in ("task", "long_term"))
+            if (in_scope
                     and a.get("operation") == operation
                     and a.get("confirmed") == 1
                     and (not one_time or (canonical and permit_request and a.get("consumed_at") is None))
