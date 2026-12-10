@@ -256,3 +256,14 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 ### 八、责任边界（防重复/冲突）
 - `server/` 与 `server/web/`：codex；`extension/hooks/`：codearts；`extension-dsh/`：dsh。跨端契约改动先在对应对接文档对齐后再改代码。
 - 本地 agent 过程/交接细节不入库（`docs/handoff/`，已 gitignore）；本文件仅保留本条汇总。
+## [2026-12-10] T17 部署边界与多机一致性（server）
+- **人员**：Claude Code（受托实现，待负责人复核）。
+- **采用架构**：按已决 B8 只做“边界显式 + fail-closed”，不实现多机共享存储。新增 `server/app/deployment.py`（`DeploymentRegistry`）：在审计同库新增 `hub_instances`（实例心跳，10s）与 `session_owners`（会话归属）两表；存活判定 = 心跳 30s 内且（异主机，或同主机 PID 仍存在），崩溃残留不会卡住重启。
+- **功能**：
+  - `GET /health` 新增 `deploy_mode`、`instance_id`、`workers`、`multi_instance_policy`、`state_store_type`（audit=sqlite，sessions/leases/connections=memory）、`shared_state=false`、`deployment_warnings`。
+  - 启动检测：同库存在其他存活实例 → `E_MULTI_INSTANCE` 告警；`WEB_CONCURRENCY`/`AGENTGUARD_WORKERS`>1 → `E_MULTI_WORKER` 告警；`AGENTGUARD_MULTI_INSTANCE_POLICY=refuse` 时拒绝启动（默认 `warn`）。
+  - 会话漂移：`process_event`（REST `/events` 与 WS 事件/许可共用）入口校验归属，会话已由另一存活实例处理 → `verdict=block, error_code=E_SESSION_NOT_LOCAL`。仅 lifespan 启动后生效，不影响既有单测与单机路径。
+  - 新配置：`AGENTGUARD_DEPLOY_MODE`（默认 single）、`AGENTGUARD_MULTI_INSTANCE_POLICY`（warn|refuse）。
+- **文件清单**：`server/app/deployment.py`（新增）、`server/app/config.py`、`server/app/main.py`、`server/tests/test_deployment.py`（新增 8 例）。
+- **验收**：server `pytest` **161 passed**（153 + 8）；本机双进程冒烟（同库 18081/18082）：A 处理会话后 B 返回 `E_SESSION_NOT_LOCAL`，B `/health` 含部署字段与 `E_MULTI_INSTANCE` 告警。
+- **边界**：不宣称多机可用；租约/连接仍为进程内存态，多实例下仅告警、未做跨实例租约一致（属 T08/后续）。

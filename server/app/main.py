@@ -39,6 +39,7 @@ from .auth import Principal, require_role, resolve_principal
 from .command_decision import soft_risk_features
 from .config import settings
 from .control import build_router
+from .deployment import DeploymentRegistry
 from .hub import HubManager
 from .integrity import reconcile_all, reconcile_session
 from .lease import LeaseStore
@@ -103,6 +104,9 @@ engine = RuleEngine(layers=[
 # 每会话运行时上下文（demo 内存；生产应落 Redis/DB）
 sessions: dict[str, SessionContext] = {}
 lease_store = LeaseStore()
+# T17：部署边界登记（实例存活 + 会话归属）；仅在 lifespan 启动后生效。
+deployment = DeploymentRegistry(settings.db_path, deploy_mode=settings.deploy_mode,
+                                multi_instance_policy=settings.multi_instance_policy)
 
 
 def _get_ctx(session_id: str) -> SessionContext:
@@ -172,6 +176,13 @@ async def process_event(ev: Event) -> dict:
     锁顺序固定：session_lock → SQLite 单一写者（BEGIN IMMEDIATE）。
     事务内不做网络/审批等待；任一步失败整体回滚，不写半条审计。
     """
+    # T17：会话已由另一存活实例处理时 fail-closed，避免内存态会话上下文分叉。
+    owner = await deployment.claim_session(ev.session_id)
+    if owner is not None:
+        return {"verdict": "block", "action": "freeze",
+                "error_code": "E_SESSION_NOT_LOCAL",
+                "reason": f"会话不在本实例（由 {owner['instance_id']}@{owner['host']} 处理），"
+                          "本期仅支持单实例部署"}
     async with write_coordinator.lock(
             ev.session_id, settings.session_lock_timeout_ms):
         return await _process_event_locked(ev)
@@ -334,7 +345,14 @@ async def lifespan(app: FastAPI):
     await reconcile_all(store)
     # F-011：启动清扫超时未回执的指令，避免“永远停在 sent”。
     await store.expire_instructions(settings.control_ack_timeout_ms)
-    yield
+    # T17：登记本实例；多实例/多 worker 告警（refuse 策略下拒绝启动）。
+    # 与审计库同库登记（测试/部署替换 store 时随之切换）。
+    deployment.db_path = store.db_path
+    await deployment.start()
+    try:
+        yield
+    finally:
+        await deployment.stop()
 
 
 app = FastAPI(title="AgentGuard", lifespan=lifespan)
@@ -668,7 +686,8 @@ async def get_authorization(task_id: str, auth_id: int,
 async def health():
     # F-017：采集器指标（lazy import，避免 main 启动即依赖 watchdog/psutil）。
     from .collectors.process_sidecar import collector_stats
-    return {"status": "ok", "time": time.time(), **collector_stats}
+    return {"status": "ok", "time": time.time(), **collector_stats,
+            **deployment.describe()}
 
 
 @app.get("/ui/auth", include_in_schema=False)

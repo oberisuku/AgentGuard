@@ -48,6 +48,10 @@ class Settings:
         os.getenv("AGENTGUARD_CONTROL_ACK_TIMEOUT_MS", "30000"))
     # 指令状态机开关（回滚用；不影响真实发送）。
     control_state: bool = os.getenv("AGENTGUARD_CONTROL_STATE", "1") != "0"
+    # T17 / B8：部署模式。本期仅 single（单机单进程）；其他取值按单机语义运行并告警。
+    deploy_mode: str = os.getenv("AGENTGUARD_DEPLOY_MODE", "single")
+    # 检测到多实例共库或多 worker 时：warn=告警继续；refuse=拒绝启动。
+    multi_instance_policy: str = os.getenv("AGENTGUARD_MULTI_INSTANCE_POLICY", "warn")
 
 
 settings = Settings()
