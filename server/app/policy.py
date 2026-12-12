@@ -219,13 +219,13 @@ def build_policy_router(service, authenticate):
     @router.get('', response_model=CommandPolicy)
     async def get_policy(x_agentguard_token: str | None = Header(None)):
         authenticate(x_agentguard_token, ('admin', 'exec', 'reader'))
-        return await service.load()
+        return await service().load()
 
     @router.put('', response_model=CommandPolicy)
     async def put_policy(request: Request, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token, ('admin', 'exec', 'reader'))
         if 'admin' not in principal.roles:
-            await service.store().insert_admin_audit(principal.subject, 'policy_update', 'command-guard',
+            await service().store().insert_admin_audit(principal.subject, 'policy_update', 'command-guard',
                                                      result='denied', error_code='E_AUTH_FORBIDDEN')
             raise HTTPException(403, detail='E_AUTH_FORBIDDEN')
         try:
@@ -233,13 +233,13 @@ def build_policy_router(service, authenticate):
         except ValidationError as exc:
             field = '.'.join(map(str, exc.errors(include_input=False)[0]['loc'])) or 'body'
             raise HTTPException(422, detail={'code': 'E_POLICY_INVALID', 'field': field}) from exc
-        return await service.update(update, principal)
+        return await service().update(update, principal)
 
     @router.get('/history')
     async def policy_history(limit: int = Query(50, ge=1, le=100),
                              cursor: int | None = Query(None, ge=1),
                              x_agentguard_token: str | None = Header(None)):
         authenticate(x_agentguard_token)
-        return await service.history(limit, cursor)
+        return await service().history(limit, cursor)
 
     return router

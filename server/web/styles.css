@@ -24,6 +24,15 @@ h1 { margin: 0 0 1.25rem; font-size: clamp(1.5rem, 4vw, 2rem); }
   padding: clamp(1.25rem, 4vw, 2rem);
 }
 #login { max-width: 28rem; margin: 5vh auto 0; }
+.space-context { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin-bottom: 1.5rem; }
+.space-context select { font: inherit; padding: .35rem; }
+.work-section, #group-settings form { margin-bottom: 1rem; }
+.work-section h2 { margin-top: 0; font-size: 1.2rem; }
+.work-entry { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between;
+  border-top: 1px solid #d6e0eb; padding: .8rem 0; }
+.work-entry h3, .work-entry p { margin: 0; overflow-wrap: anywhere; }
+.work-entry p { color: #46586e; }
+#group-settings input[type="checkbox"] { width: auto; margin-right: .5rem; }
 form { display: grid; gap: .75rem; }
 label { font-weight: 600; }
 input, button { font: inherit; border-radius: .4rem; padding: .6rem .85rem; }
@@ -84,3 +93,17 @@ main button.secondary { color: #234572; border-color: #a4b9d4; }
 #review-presets-content fieldset { display: grid; gap: .6rem; margin-bottom: .75rem; border: 1px solid #8092a6; }
 #review-presets-content input[type="checkbox"] { width: auto; justify-self: start; }
 #review-presets-content button { justify-self: start; }
+
+:is(#integrity, #operations, #rollbacks, #alerts) details.panel { margin-top: .75rem; }
+:is(#integrity, #operations, #rollbacks, #alerts) summary { cursor: pointer; overflow-wrap: anywhere; }
+:is(#integrity, #operations, #rollbacks, #alerts) dl {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) minmax(0, 1fr);
+  gap: .4rem 1rem;
+}
+:is(#integrity, #operations, #rollbacks, #alerts) dd { margin: 0; overflow-wrap: anywhere; }
+:is(#rollbacks, #alerts) button.secondary { margin: .25rem .5rem .25rem 0; }
+#rollbacks label:has(input[type="checkbox"]) { margin-right: .75rem; }
+#rollbacks input[type="checkbox"] { width: auto; margin-right: .45rem; }
+:is(#integrity, #operations, #rollbacks) .permission-lookup { grid-template-columns: minmax(10rem, 1fr) auto; align-items: end; }
+#alerts .permission-lookup { display: flex; flex-wrap: wrap; align-items: end; }

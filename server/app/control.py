@@ -33,13 +33,19 @@ def _require_admin(token: str | None):
     return principal
 
 
-def build_router(hub, store) -> APIRouter:
+def build_router(hub, store, *, get_hub=None, get_store=None) -> APIRouter:
     router = APIRouter()
+    hub_for_request = get_hub or (lambda: hub)
+    store_for_request = get_store or (lambda: store)
 
     @router.post("/control")
     async def control(req: ControlRequest,
                       x_agentguard_token: str | None = Header(None)):
         principal = _require_admin(x_agentguard_token)
+        hub = hub_for_request()
+        store = store_for_request()
+        if req.action.strip().lower().startswith("rollback"):
+            raise HTTPException(400, "E_ROLLBACK_NO_TRIGGER")
         agent = req.agent.value
         caps = hub.capabilities(agent)
 
@@ -91,6 +97,7 @@ def build_router(hub, store) -> APIRouter:
     async def get_control(instruction_id: str,
                           x_agentguard_token: str | None = Header(None)):
         _require_admin(x_agentguard_token)
+        store = store_for_request()
         row = await store.get_instruction(instruction_id)
         if row is None:
             raise HTTPException(status_code=404, detail="instruction not found")

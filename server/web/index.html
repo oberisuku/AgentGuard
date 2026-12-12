@@ -11,9 +11,15 @@
   <header>
     <a class="brand" href="#/">AgentGuard</a>
     <nav aria-label="管理控制台">
+      <a id="work-link" href="#/" hidden>待处理</a>
+      <a id="group-link" href="#/organization" hidden>组织管理</a>
       <a id="approvals-link" href="#/approvals" hidden>待审批</a>
       <a id="permissions-link" href="#/permissions" hidden>会话权限</a>
       <a id="denials-link" href="#/denials" hidden>被拒操作</a>
+      <a id="integrity-link" href="#/integrity" hidden>完整性</a>
+      <a id="operations-link" href="#/operations" hidden>操作账本</a>
+      <a id="rollbacks-link" href="#/rollbacks" hidden>回滚</a>
+      <a id="alerts-link" href="#/alerts" hidden>告警</a>
       <a id="suggestions-link" href="#/suggestions" hidden>权限建议</a>
       <a id="review-presets-link" href="#/review-presets" hidden>审核预设</a>
       <a id="preferences-link" href="#/preferences" hidden>偏好</a>
@@ -32,8 +38,12 @@
       </form>
     </section>
     <section id="overview" hidden>
-      <h1>控制台总览</h1>
-      <div class="panel"><strong>Hub 已连接</strong> · <a href="#/onboarding">首次使用与配置检查</a></div>
+      <h1>待处理</h1>
+      <div id="work-items"></div>
+    </section>
+    <section id="organization" hidden>
+      <h1>组织管理</h1>
+      <div id="group-settings"></div>
     </section>
     <section id="approvals" hidden>
       <h1 id="approval-heading">待审批</h1>
@@ -107,9 +117,17 @@
     </section>
     <section id="onboarding" hidden>
       <h1>配置引导</h1>
+      <div class="panel">
+        <label for="onboard-config">导入宿主工作区的 .agentguard.json</label>
+        <p id="onboard-config-help">在本机选择该文件。网页读取其中的任务 ID 和工作目录，填写表单供你核对。文件只在浏览器内读取。</p>
+        <input id="onboard-config" type="file" accept=".json,application/json" aria-describedby="onboard-config-help">
+        <p id="onboard-config-result" role="status"></p>
+      </div>
       <form id="onboard-check" class="panel setup-fields">
-        <div><label for="onboard-task">任务 ID</label><input id="onboard-task" autocomplete="off"></div>
-        <div><label for="onboard-session">实际会话 ID</label><input id="onboard-session" autocomplete="off"></div>
+        <div><label for="onboard-task">任务 ID</label><input id="onboard-task" autocomplete="off" placeholder="例如 ecs-codearts-test" aria-describedby="onboard-task-help">
+          <small id="onboard-task-help">用来关联权限和会话。同一个值填在工作区配置的 taskId 中。</small></div>
+        <div><label for="onboard-session">实际会话 ID（可选）</label><input id="onboard-session" autocomplete="off" aria-describedby="onboard-session-help">
+          <small id="onboard-session-help">首次配置可留空。打开 IDE 新对话后由插件自动绑定。</small></div>
         <button type="submit">检查配置</button>
       </form>
       <p id="onboard-status" role="status"></p>
@@ -118,18 +136,19 @@
         <section class="panel">
           <h2>1. 创建任务</h2>
           <form id="onboard-create" hidden>
-            <label for="onboard-goal">任务目标</label><input id="onboard-goal" required>
-            <label for="onboard-root">任务的绝对工作目录</label><input id="onboard-root" placeholder="C:/work/project" required>
-            <label for="onboard-os">宿主系统</label>
+            <label for="onboard-goal">任务目标</label><input id="onboard-goal" placeholder="例如 CodeArts 跨机回滚测试" required>
+            <label for="onboard-root">IDE 打开的本机工作区绝对路径</label><input id="onboard-root" placeholder="I:/work/agentguard-test" required aria-describedby="onboard-root-help">
+            <small id="onboard-root-help">填运行 IDE 的电脑上的目录。Windows 示例为 I:/work/agentguard-test。</small>
+            <label for="onboard-os">运行 IDE 的电脑系统</label>
             <select id="onboard-os"><option value="windows">Windows</option><option value="posix">Linux / macOS</option></select>
             <button type="submit">创建任务</button>
           </form>
         </section>
         <section class="panel">
           <h2>2. 配置路径规则</h2>
-          <p>目录路径只匹配目录本身。要覆盖下级文件，请使用 <code>目录/**</code>。</p>
+          <p>测试单个文件时填相对于工作区的文件名，例如 <code>rollback-e2e.txt</code>。需要覆盖目录内所有文件时使用 <code>目录/**</code>。</p>
           <form id="onboard-rule" hidden>
-            <label for="onboard-pattern">规则路径</label><input id="onboard-pattern" placeholder="reports/**" required>
+            <label for="onboard-pattern">文件路径或目录规则</label><input id="onboard-pattern" placeholder="rollback-e2e.txt" required>
             <label for="onboard-level">权限</label>
             <select id="onboard-level"><option value="read">允许读取</option><option value="write">允许写入</option><option value="deny">禁止</option></select>
             <button type="submit">添加规则</button>
@@ -140,9 +159,6 @@
           <h2>3. 绑定宿主会话</h2>
           <p>在宿主配置任务 ID 后打开对话。CodeArts 可在工作区的 <code>.agentguard.json</code> 中设置 <code>taskId</code>，由插件绑定实际会话。</p>
           <button id="onboard-bind" type="button" class="secondary" hidden>绑定上方会话</button>
-          <label for="onboard-config">在浏览器校验 .agentguard.json</label>
-          <input id="onboard-config" type="file" accept=".json,application/json">
-          <p id="onboard-config-result" role="status"></p>
         </section>
       </div>
     </section>
@@ -174,6 +190,10 @@
       </form>
     </section>
     <section id="review-presets" hidden><h1>审核预设</h1><div id="review-presets-content"></div></section>
+    <section id="integrity" hidden><h1>完整性</h1><div></div></section>
+    <section id="operations" hidden><h1>操作账本</h1><div></div></section>
+    <section id="rollbacks" hidden><h1>文件回滚</h1><div></div></section>
+    <section id="alerts" hidden><h1>语义告警</h1><div></div></section>
     <section id="preferences" hidden>
       <h1>默认规则偏好</h1>
       <div class="approval-actions">

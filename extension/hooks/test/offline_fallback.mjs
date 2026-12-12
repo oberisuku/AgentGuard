@@ -3,6 +3,8 @@ import { HubClient } from '../dist/hub_client.js';
 import { RestClient } from '../dist/rest_client.js';
 
 process.env.AGENTGUARD_TASK = 'fixture-task';
+delete process.env.AGENTGUARD_CODEARTS_PROFILE;
+process.env.AGENTGUARD_EXEC_TOKEN = 'fixture-token';
 process.env.AGENTGUARD_SESSION = 'fixture-session';
 const { AgentGuardPlugin } = await import('../dist/index.js?copy=offline');
 

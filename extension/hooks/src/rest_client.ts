@@ -45,6 +45,12 @@ export class RestClient {
     if (result.ok !== true) throw new Error(`AgentGuard 会话绑定失败（task=${taskId}）`);
   }
 
+  async registerWorkspace(sessionId: string, context: PathContext & { runtime_id: string }): Promise<string> {
+    const result = await this.post('/space/workspaces/register', { session_id: sessionId, ...context });
+    if (result.state === 'ready' && typeof result.task_id === 'string') return result.task_id;
+    throw new Error('AgentGuard 工作区等待确认，请到网页控制台的「待处理」批准工作区。');
+  }
+
   async createAuthorization(taskId: string, req: PathContext & {
     path: string; sessionId: string; operation: 'read' | 'write'; reason: string;
   }): Promise<number> {
@@ -113,5 +119,33 @@ export class RestClient {
     } catch {
       return false;
     }
+  }
+
+  /** T22：写前上传文件内容快照（服务端在 ECS、宿主在本机，跨机必须由插件上传）。 */
+  async uploadWriteSnapshot(sessionId: string, snapshot: Record<string, unknown>): Promise<void> {
+    await this.post(`/sessions/${encodeURIComponent(sessionId)}/write-snapshot`, snapshot);
+  }
+
+  /** T15：从 /verify 读取当前会话已接纳的消息序号，供插件重启后 best-effort 续接序号。 */
+  async getMessageSeq(sessionId: string): Promise<number | undefined> {
+    try {
+      const body = await this.getJson(`/verify/${encodeURIComponent(sessionId)}`);
+      return typeof body.message_seq === 'number' ? body.message_seq : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** T23：统计未处置的语义告警数量（侧边栏角标用）。 */
+  async countSemanticAlerts(): Promise<number> {
+    const body = await this.getJson('/alerts', { status: 'unhandled', limit: '100' });
+    return Array.isArray(body.items) ? body.items.length : 0;
+  }
+
+  /** T22：统计当前会话可回滚候选数量（侧边栏角标用）。 */
+  async countRollbackCandidates(sessionId: string): Promise<number> {
+    const body = await this.getJson(`/sessions/${encodeURIComponent(sessionId)}/rollback-candidates`);
+    const items = Array.isArray(body.items) ? body.items as Array<Record<string, unknown>> : [];
+    return items.filter(item => item && item.rollbackable === true).length;
   }
 }

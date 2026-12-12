@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from ..models import Event, EventType, Verdict
+from ..integrity import without_body
 from .engine import LayerResult, SessionContext
 
 
@@ -25,7 +26,7 @@ class L1Structure:
         ctx.last_timestamp = max(ctx.last_timestamp, event.timestamp)
 
         # MESSAGE_ADDED 必须有合法 message
-        if event.type == EventType.MESSAGE_ADDED:
+        if event.type == EventType.MESSAGE_ADDED and not without_body(event):
             msg = event.payload.get("message")
             if not isinstance(msg, dict):
                 return LayerResult(Verdict.BLOCK, "MESSAGE_ADDED 缺 message 字段")

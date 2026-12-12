@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const path = require('node:path');
 
 let provider, choose, onMessage, detailFailure = false, approvalWaiting = true;
-const writes = [], errors = [], opened = [], commands = new Map();
+const writes = [], errors = [], opened = [], copied = [], commands = new Map();
 const origin = 'http://127.0.0.1:8080';
 const secrets = new Map([['agentguard.adminToken', 'fixture-secret'], ['agentguard.adminOrigin', origin]]);
 const folder = path.resolve('fixture-workspace');
@@ -34,7 +34,10 @@ const database = { DatabaseSync: class {
 const disposable = () => ({ dispose() {} });
 const ide = {
   Uri: { parse: value => value },
-  env: { appName: 'CodeArts Agent', openExternal: async url => opened.push(url) },
+  env: {
+    appName: 'CodeArts Agent', openExternal: async url => opened.push(url),
+    clipboard: { writeText: async text => copied.push(text) },
+  },
   workspace: { workspaceFolders: [{ uri: { fsPath: folder } }], getConfiguration: () => ({ get: () => origin }) },
   commands: { registerCommand(name, callback) { commands.set(name, callback); return disposable(); } },
   window: {
@@ -44,6 +47,7 @@ const ide = {
       return new Promise(resolve => { choose = resolve; });
     },
     showErrorMessage: async error => errors.push(error),
+    showInformationMessage: async () => {},
   },
 };
 const load = Module._load;
@@ -138,6 +142,9 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     activeChat = 'chat-b';
     await onMessage({ action: 'refresh' });
     assert.ok(view.webview.html.includes('value="' + secondSession + '" selected'));
+    await onMessage({ action: 'copy-session', id: firstSession });
+    await onMessage({ action: 'copy-session', id: secondSession });
+    assert.deepEqual(copied, [secondSession]);
     await onMessage({ action: 'level', id: 'strict', session: firstSession });
     assert.equal(writes.length, 0, 'an action from the old chat cannot change the new chat');
     await onMessage({ action: 'level', id: 'strict', session: secondSession });
@@ -153,6 +160,17 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     assert.match(view.webview.html, /此聊天尚未绑定/);
     await onMessage({ action: 'review-presets' });
     assert.deepEqual(opened, [origin + '/ui/#/review-presets']);
+    // SB-23：语义告警 / 可疑操作回滚 区块与入口（T23/T22）
+    assert.match(view.webview.html, /语义告警/);
+    assert.match(view.webview.html, /可疑操作 \/ 回滚/);
+    assert.match(view.webview.html, /id="alerts-title"/);
+    assert.match(view.webview.html, /id="rollback-title"/);
+    await onMessage({ action: 'alerts' });
+    activeChat = 'chat-b';
+    await onMessage({ action: 'refresh' });
+    await onMessage({ action: 'rollback' });
+    assert.deepEqual(opened, [origin + '/ui/#/review-presets', origin + '/ui/#/alerts',
+      origin + '/ui/#/rollbacks?session_id=' + secondSession]);
     console.log('IDE_T19_SIDEBAR_PASS');
   } finally {
     context.subscriptions.forEach(item => item.dispose());

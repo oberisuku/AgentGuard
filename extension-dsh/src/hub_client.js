@@ -25,6 +25,10 @@ const DEFAULT_CAPABILITIES = Object.freeze({
   intercept: true,
   // C 档（pause/resume 无损暂停）在阶段 3 打开
   control: false,
+  // T22：写前快照采集/上传能力（Hub 据此判断该端能否参与跨机回滚）
+  write_snapshot: true,
+  // T22：回滚写回能力（Hub 下发 rollback* 指令前可据此门控，避免"假发送"）
+  rollback: true,
 });
 
 /** 请求类消息的默认超时（8s）；`timeout_ms=0` 表示无限期，不再套这个值（F-019）。 */
@@ -45,9 +49,13 @@ export class HubClient {
    * @param {string} [opts.workspaceRoot] 本次工作区根（§5.1，缺省空串则不上报，由服务端判断）
    * @param {string} [opts.host]          宿主标识（§5.1）
    * @param {number} [opts.permitTimeoutMs] 许可请求缺省超时（F-019：仅用于缺省，0 表示无限期）
+   * @param {'on'|'off'} [opts.reportBody] T16 数据源声明：本端是否上报消息正文（写进 hello）
+   * @param {string} [opts.reportBodySource] 该声明的来源（config/default，便于审计区分）
    * @param {(level: string, msg: string) => void} [opts.logger]
-   * @param {(instruction: object) => Promise<boolean>|boolean} [opts.onInstruction]
-   *        C 档入口：返回 true 表示已执行（会 ack ok:true），false/抛错 → ack ok:false
+   * @param {(instruction: object) => Promise<boolean|object>|boolean|object} [opts.onInstruction]
+   *        下行指令入口：返回 true / `{ok:true,...}` 表示已执行（会 ack ok:true 并带上明细），
+   *        false / `{ok:false,...}` → ack ok:false；**返回 `undefined` 表示不认领该指令**
+   *        （回执按"能力不支持"如实说明，绝不假装成功）
    */
   constructor(opts) {
     if (!opts || typeof opts.hubUrl !== 'string' || !opts.hubUrl) {
@@ -70,7 +78,13 @@ export class HubClient {
       ? Number(opts.permitTimeoutMs)
       : REQUEST_TIMEOUT_MS;
     this.capabilities = { ...DEFAULT_CAPABILITIES, ...(opts.capabilities ?? {}) };
+    // T16：数据源策略声明值必须如实（不发正文就声明 off），随 hello 上报，服务端
+    // 据此区分"没有消息"与"客户端选择不上报正文"，避免空数据被误判为可完整验证。
+    this.reportBody = opts.reportBody === 'on' || opts.reportBody === 'off' ? opts.reportBody : 'off';
+    this.reportBodySource = String(opts.reportBodySource ?? 'default');
     this.onInstruction = opts.onInstruction;
+    /** @type {object|null} 最近一条下行指令及其回执明细（排障/自测用） */
+    this.lastInstruction = null;
     this.log = opts.logger ?? (() => {});
 
     /** @type {WebSocket | null} */
@@ -215,6 +229,9 @@ export class HubClient {
         client_os: this.clientOs,
         ...(this.workspaceRoot ? { workspace_root: this.workspaceRoot } : {}),
         ...(this.host ? { host: this.host } : {}),
+        // T16：数据源策略声明（report_body=on/off；source 说明来源）
+        report_body: this.reportBody,
+        data_source: { report_body: this.reportBody, source: this.reportBodySource },
         leases_supported: true,
       });
     });
@@ -290,6 +307,7 @@ export class HubClient {
     switch (msg?.type) {
       case DOWN.HELLO_ACK: {
         this.ready = true;
+        this.messageBodyAllowed = msg.report_body_allowed !== false;
         this._attempt = 0;
         this.hubVersion = msg.hub_version ?? null;
         this.policy = msg.policy === POLICY.FAIL_CLOSED ? POLICY.FAIL_CLOSED : POLICY.FAIL_OPEN;
@@ -413,21 +431,46 @@ export class HubClient {
   }
 
   /**
-   * 处理 Hub 下发的控制指令（C 档）。
+   * 处理 Hub 下发的控制指令（C 档 / T22 回滚写回）。
    *
-   * 阶段 1 只做**如实回执**：没有实现的动作回 `ok:false` + 原因，
-   * 而不是假装成功——否则 Hub 侧与答辩口径都会高估能力（§5.5/§7）。
+   * 回执必须**如实**：能执行 ok:true；做不到 ok:false + reason + error_code。
+   * T22 回滚写回需要把"逐项结果"带回服务端（`POST /rollback` 的 `results[]` 要反映
+   * 插件写回后的真实结果），因此允许处理器返回对象：
+   * `{ok, result:'success'|'failed'|'conflict', reason, error_code?, operation_id?, path?,
+   *   content_digest?, noop?, removed?}`——这些字段会并进 `instruction_ack`。
+   *
+   * 处理器返回 `undefined` 表示**不认领**该指令（例如回滚模块关闭时），此时按
+   * "能力不支持"回执，绝不当成执行成功。
    */
   async _handleInstruction(instr) {
     let ok = false;
     let reason = 'C 档未实现：本插件不执行 pause/resume（control=false）';
     let errorCode = 'E_CAPABILITY_UNSUPPORTED';
+    /** @type {Record<string, unknown>} ack 里的附加明细（回滚结果等） */
+    const details = {};
     if (typeof this.onInstruction === 'function') {
       try {
-        ok = await this.onInstruction(instr);
-        if (ok) {
+        const outcome = await this.onInstruction(instr);
+        if (outcome === true) {
+          ok = true;
           reason = 'executed';
           errorCode = null;
+        } else if (outcome && typeof outcome === 'object') {
+          ok = outcome.ok === true;
+          reason = String(outcome.reason ?? (ok ? 'executed' : '未执行'));
+          errorCode = outcome.error_code ?? (ok ? null : 'E_INSTRUCTION_FAILED');
+          // 回滚写回的逐项明细（只透传已知字段，避免把任意对象塞进 ack）
+          for (const key of [
+            'action', 'result', 'operation_id', 'path', 'content_digest',
+            'noop', 'removed', 'mode', 'triggered_by', 'instruction_id',
+          ]) {
+            if (outcome[key] !== undefined) details[key] = outcome[key];
+          }
+        } else if (outcome === false || outcome === undefined) {
+          // 不认领/明确失败：保持 ok:false + 原因（不假装执行）
+          if (outcome === undefined) {
+            reason = `该指令不由本插件处理（action=${String(instr?.action ?? '')}）`;
+          }
         }
       } catch (err) {
         reason = `执行失败：${String(err)}`;
@@ -441,8 +484,11 @@ export class HubClient {
       ok,
       reason,
       ...(errorCode ? { error_code: errorCode } : {}),
+      // T22：回滚写回的逐项结果（服务端 `POST /rollback` 据此汇总 success/failed/conflict）
+      ...details,
     });
-    this._emit('instruction', { instruction: instr, ok, reason, errorCode });
+    this.lastInstruction = { instruction: instr, ok, reason, errorCode, details };
+    this._emit('instruction', { instruction: instr, ok, reason, errorCode, details });
   }
 
   // -------------------------------------------------------------------------
@@ -506,12 +552,15 @@ export class HubClient {
    * @param {string} [req.riskTokensVersion] 词表版本（三端一致可追溯）
    * @param {boolean} [req.parsed] 命令串是否可解析（false → 服务端 unparsable_action）
    * @param {string} [req.callId] DSH 工具调用 id（与审计/工具结果对齐）
+   * @param {string} [req.operationId] T21 操作标识（三段共用；缺省回落到 callId）
    * @param {number} [req.timeoutMs]  0 = 无限期（无损暂停）；缺省用 permitTimeoutMs
    * @param {AbortSignal} [req.signal] 用户 stop / 回合取消时中止等待
    * @returns {Promise<{decision: string, reason: string, errorCode: string|null}>}
    */
   requestPermit(req) {
     const timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+    // T21：操作标识以调用方给的 operation_id 为准；缺省回落到 call_id（同一次工具调用同值）
+    const operationId = String(req.operationId || req.callId || '').trim();
     return this._request({
       what: 'permit',
       timeoutMs,
@@ -541,6 +590,9 @@ export class HubClient {
         ...(req.parsed !== undefined ? { parsed: Boolean(req.parsed) } : {}),
         // B17f：call_id 与工具调用对齐（审计/排障，不含原文）
         ...(req.callId ? { call_id: String(req.callId) } : {}),
+        // T21：操作账本的关联线索（= call_id 或插件生成的稳定标识）；
+        // 观测段/结果段带同一个值，服务端据此归并三段
+        ...(operationId ? { operation_id: operationId } : {}),
         timeout_ms: timeoutMs,
       }),
     });

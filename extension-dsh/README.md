@@ -10,6 +10,8 @@
 提供 **A 观测 / B 熔断 / C 控制编排** 三档能力。**深度来自插件钩子，不来自 MCP**
 （MCP 是工具调用协议，不是监控/拦截协议）。
 
+空间模式连接使用成员执行令牌，并启用 `workspaceRegistration: true` 或 `AGENTGUARD_DSH_MODE=spaces`。工作区登记后在网页「待处理」确认。组织正文策略和本轮跨机验收范围见 [空间模式交付与验收](../docs/RELEASE_HANDOFF_2026-12-12.md)。
+
 ## 1. 当前状态（B17f + 4 项裁决落地后，2026-12-09）
 
 > 2026-12-09 用户裁决：**1-A**（`soft_risk_tokens` 不参与裁决，只审计）、**2-C**（服务端策略只能更严）、
@@ -30,7 +32,12 @@
 | **命令纳管提醒（B15）** | ✅ 已实现（e2e 验文案与通道调用） | 工具名/风险特征/纳管状态/结论；宿主通知服务不存在时退到插件日志（**真机可见性未验证**） |
 | 文件租约（申请/释放/资源身份/请求级 id） | ✅ 已实现 | `request_id` 精确配对，缺失时回退 FIFO；释放优先 `lease_id` |
 | C 档控制（`instruction` pause/resume） | ❌ 未实现（D-5 已决） | 保持 `control=false`；指令**如实回 `ok:false` + `E_CAPABILITY_UNSUPPORTED`**；**真实无损暂停未实现** |
-| `message_added`（上下文消息/Merkle 叶子） | ✅ 已实现，**默认关闭** | 数据源 `session/event`（OQ-10 已查证）；开启会上报消息正文 |
+| `message_added`（上下文消息/Merkle 叶子） | ✅ 已实现，**默认关闭** | 数据源 `session/event`（OQ-10 已查证）；开启会上报消息正文；**T15** 起带消息追加序号 `sequence` |
+| **T15 消息追加序号** | ✅ 已实现并 e2e/自测通过 | `sequence` **只按消息 +1**（非消息事件不计数）；`source_seq` 仅追溯；`sequence_semantics="message_append"`；`message_id` 去重不变 |
+| **T16 数据源策略声明** | ✅ 已实现并 e2e/自测通过 | `reportMessages` 是**显式开关**；`report_body=on/off` 同时写进 `hello` 与 `session_start`；关闭正文时不发 `message_added`（诚实降级、不假通过） |
+| **T21 操作账本三段** | ✅ 上报侧已实现并 e2e 通过 | 观测/许可/执行结果三段共用同一 `operation_id`（`call_id` 或稳定标识）；结果段 `state=success\|fail\|not_executed`，被拦时**不伪造成功** |
+| **T22 写前快照 + 回滚写回** | ✅ 已实现并自测通过（跨机联调待服务端 SX-22） | 写前采集文件内容随 `fs_write_intent` 上传（`write_intent/operation_id/path/content/content_digest`）；**只**在服务端下发 `rollback*` 指令时写回，写回后自校验摘要 |
+| **T23 语义判定输入** | ✅ 消息流已可供判定 | 正文是否上报由 T16 开关决定；关态由服务端产出显式"未判定"（不误判） |
 
 ## 2. 交付形态与安装
 
@@ -71,7 +78,11 @@
 | `commandPolicyFetch` | `true` | **B17f**：是否允许向服务端拉策略；纯离线演示可关（只用本地/内置词表） |
 | `offlineFallback` | **`true`** | **AC11**：Hub 不可达时命令类是否按本地策略兜底（高危 deny / 只读 allow / 可疑本地审批）。显式 `false` 恢复旧行为（一律 fail-closed） |
 | `requireBinding` | `false` | 是否要求**本地**绑定成功才放行；权威判定在 Hub（见 §8 事故） |
-| `reportMessages` | `false` | **OQ-10 / D-12**：是否上报 `message_added`（**会上报消息正文**）。**本仓库 demo 配置已置 `true`**，生产默认 `false` |
+| `reportMessages` | `false` | **OQ-10 / D-12 / T16**：是否上报 `message_added`（**会上报消息正文**）。**本仓库 demo 配置已置 `true`**，生产默认 `false`。它的取值同时决定上报给服务端的 `report_body=on/off` 声明（声明与实际行为永远同源） |
+| `reportSnapshots` | `true` | **T22**：写类工具执行**前**是否采集目标文件内容并随 `fs_write_intent` 上传（跨机回滚的唯一快照来源）。关掉则服务端只能标"不可回滚"，插件会如实上报 `snapshot_state=disabled` |
+| `snapshotMaxBytes` | `1048576` | **T22**：单文件快照/写回上限（1 MiB）。超过如实标 `too_large`，**绝不截断**（截断内容写回会毁文件） |
+| `rollbackRestore` | `true` | **T22**：是否接受服务端下发的回滚写回指令。`false` → 一律回 `E_CAPABILITY_UNSUPPORTED`，**不改动任何文件** |
+| `rollbackRequireTrigger` | `true` | **T22**：回滚下发是否必须带用户触发主体 `triggered_by`（契约 `POST /rollback` 本就有该字段）；缺它一律拒绝（`E_ROLLBACK_NO_TRIGGER`），保证"零自动改动" |
 | `permitTimeoutMs` | `8000` | **D-05**：许可缺省超时；`0` = 无限期（无损暂停） |
 | `approvalWaitMs` | `120000` | **B07**：ask 停等的审批等待上限；超时按 `E_APPROVAL_TIMEOUT` 收口（**不放行**） |
 | `approvalPollMs` | `1500` | **B07**：审批结论轮询间隔（既有授权行 / B05 `GET /approvals/{id}`） |
@@ -93,15 +104,17 @@ Hub WS 地址与任务 ID。REST 地址由 `AGENTGUARD_HTTP` 另行控制；连�
 
 | DSH 钩子 | 上报 `type` | `payload` |
 |---|---|---|
-| `agent/created` | `session_start` | `{agent_id, source, pid}` |
+| `agent/created` | `session_start` | `{agent_id, source, pid, report_body:"on"\|"off", data_source:{report_body, source}}`（**T16** 数据源声明） |
 | `agent/disposed` | `session_end` | `{agent_id}` |
 | `agent/status` | `agent_status` | `{state}`（`running/busy/streaming→turn_start`、`idle/done→turn_end`，未知值原样上报） |
-| `tools/pre-execute`（waterfall） | `tool_pre_execute` | `{tool, args_digest, call_id, operation?}`；文件工具缺路径时额外带 `path_missing:true`（D-02/F-018）；**命令工具额外带 `destructive, risk_tokens, soft_risk_tokens, command_guard:"on"\|"off", in_guard_list, risk_tokens_version, parsed, command_basis, command_policy_source`（B15/B17f，不含命令原文）** |
-| 同上且工具名像写操作 + 参数含路径 | `fs_write_intent` | `{path, mode:"write"}` |
-| `tools/result`（emit） | `tool_result` | `{tool, ok, result_digest, call_id}` |
-| B 档 ask 停等（B07） | `approval_asked` | `{tool, reason, path?, operation?, approval_id?, waiting:true, wait_timeout_ms, tool_level}` |
-| B 档 ask 停等（B07） | `approval_decided` | `{decision, tool, by:"hub"\|"host"\|"answerer"\|"timeout"\|"cancelled"\|"confirm_failed", path?, error_code?, reject_reason?, approval_id?}` |
-| `session/event`（`user`/`assistant`/`system`-`/message`） | `message_added` | `{message:{role, content, timestamp}, message_id, sequence}`；**默认关闭**，`reportMessages=true` 才上报 |
+| `tools/pre-execute`（waterfall） | `tool_pre_execute` | `{tool, args_digest, call_id, operation_id, operation?, target?, write_intent?, path?}`；文件工具缺路径时额外带 `path_missing:true`（D-02/F-018）；**命令工具额外带 `destructive, risk_tokens, soft_risk_tokens, command_guard:"on"\|"off", in_guard_list, risk_tokens_version, parsed, command_basis, command_policy_source`（B15/B17f，不含命令原文）** |
+| 同上且工具名像写操作 + 参数含路径 | `fs_write_intent` | **T22**：`{write_intent:true, operation_id, path, path_raw, mode:"write", snapshot_state:"captured"\|"missing"\|"too_large"\|"binary"\|"directory"\|"unreadable"\|"disabled", file_existed, content?, content_digest?, content_bytes?, snapshot_error_code?, call_id?}` |
+| `tools/result`（emit） | `tool_result` | `{tool, ok, state:"success"\|"fail", result_digest, call_id, operation_id, target?}`（**T21** 执行结果段） |
+| B 档拦截（deny/拒绝/超时/取消/本地 fail-closed） | `tool_result` | **T21**：`{tool, ok:false, state:"not_executed", operation_id, call_id, target?, by, reason?, error_code?}`——宿主不会为被拦的工具派发结果事件，由插件**如实补报**，且同一 `exec` 只报一次（不会被后续 `tools/result` 改写成 success） |
+| B 档 ask 停等（B07） | `approval_asked` | `{tool, reason, path?, operation?, approval_id?, operation_id?, waiting:true, wait_timeout_ms, tool_level}` |
+| B 档 ask 停等（B07） | `approval_decided` | `{decision, tool, by:"hub"\|"host"\|"answerer"\|"timeout"\|"cancelled"\|"confirm_failed", path?, error_code?, reject_reason?, approval_id?, operation_id?}` |
+| 回滚写回（T22，服务端下发后） | `file_edited` | `{rollback:true, rollback_mode, operation_id, instruction_id, triggered_by, result:"success"\|"failed"\|"conflict", path?, content_digest?, noop?, removed?, error_code?, reason?}` |
+| `session/event`（`user`/`assistant`/`system`-`/message`） | `message_added` | **T15/T16**：`{message:{role, content, timestamp}, message_id, sequence, source_seq?, sequence_semantics:"message_append", report_body:"on"}`；**默认关闭**，`reportMessages=true` 才上报 |
 
 **隐私**：`args_digest` / `result_digest` 是 `sha256:<hex>`（对象先按键排序再序列化，
 保证摘要稳定）。**原文不出本机**，符合契约 §4。
@@ -156,6 +169,71 @@ Hub 连不上（`HUB_OFFLINE` / `HUB_DISCONNECTED`）或许可请求超时（`TI
 - 事件在离线时进入 `HubClient` 缓冲，恢复连接后补发；因此审计能看到"这是离线兜底结论"。
 - **口径**：离线兜底**不得当作在线最终裁决**（spec 10.3.1-5 / AC11）；答辩时如实说明"Hub 不可达时
   只读命令可按本地策略放行"。
+
+### 4.3 安全加固上报字段（T15 / T16 / T21 / T22 / T23）
+
+契约来源：`design_security_hardening.md` 2.2.2-⑥。**只增字段，不改既有 `event`/`permit` 语义**。
+
+**T15 消息追加序号**
+
+- `sequence` = **消息追加序号**：只有真正上报的 `message_added` 才 +1；工具观测、状态、审批等
+  非消息事件**不占用**序号（这与服务端 `head.message_seq+1` 的缺口校验口径一致）。
+- `source_seq` = 宿主源事件序号（`session/event.seq`），**仅供追溯**，绝不作缺口校验依据。
+- `sequence_semantics="message_append"` 明示语义；`message_id` 去重语义不变（同一条消息重复派发
+  既不重复计数、也不重复上报）。
+- 每个会话（`<baseSessionId>:<agentId>`）独立计数；插件重启会换新会话 id，因此不存在跨重启续接问题。
+
+**T16 数据源策略声明**
+
+- `reportMessages` 为**显式开关**；其取值同时决定声明值 `report_body=on|off`：
+  - `hello`：`report_body` + `data_source:{report_body, source}`（`source=config|default`）；
+  - `session_start`：同样的 `report_body` / `data_source`；
+  - `message_added`：`report_body:"on"`（与内容一致）。
+- **关闭时不上报 `message_added`**（不假装有数据），由服务端据声明判 `verifiability_level=none`、
+  `ok=false & degraded=true`，而不是把"空数据"当"完整可验证"。
+
+**T21 三段 `operation_id`**
+
+- `operation_id` = 宿主 `callId`；宿主没给时按同一 `exec` 对象生成稳定 id（`op-<ts>-<n>`）。
+- 三段：观测（`tool_pre_execute`/`fs_write_intent`）、许可（`permit_request`）、执行结果
+  （`tool_result`）——**同一次工具调用三段同值**。
+- 执行结果段 `state ∈ success|fail|not_executed`：
+  - 工具返回（`tools/result`）→ `success` / `fail`（按 `isError`）；
+  - 工具被拦（Hub deny/拒绝/超时/取消/本地 fail-closed）→ 插件**补报**`not_executed` +
+    `by`/`reason`/`error_code`。宿主不会为被拦工具派发结果事件，不补报就只能算"结果未知"。
+- **不伪造成功**：同一 `exec` 的执行结果段只报一次（`WeakSet` 记账），被拦工具之后即便偶发
+  `tools/result` 也不会把 `not_executed` 改写成 `success`。
+
+**T22 写前快照与回滚写回（跨机）**
+
+- 写前（A 档 `tools/pre-execute`，**只读、不阻断**）：读目标文件当前内容 → 算
+  `sha256`（对字节）→ 随 `fs_write_intent` 上传 `content` + `content_digest`；
+  读不到/超限/二进制/目录/关闭采集都**如实标** `snapshot_state`，服务端据此判 `rollbackable=false`。
+- 回滚（`src/hooks/rollback.js`，**唯一写文件中转站**）：只认服务端下发的 `rollback*` 指令，
+  不订阅任何宿主事件、不做定时任务——**没有指令就没有任何文件改动**。
+- 下发帧（沿用 Hub 既有 `instruction` 帧，不新增帧类型；`action` 以 `rollback` 开头即认领）：
+
+  ```json
+  {"type":"instruction","instruction_id":"…","action":"rollback_restore","scope":"operation",
+   "args":{"operation_id":"…","path":"…","content":"…","content_digest":"sha256:…",
+           "expect_current_digest":"sha256:…","remove":false,"mode":"file_chain",
+           "triggered_by":"admin","session_id":"…"}}
+  ```
+
+- 回执：`instruction_ack{ok, reason, error_code?, action:"rollback_restore", result:"success"|"failed"|"conflict",
+  operation_id, path?, content_digest?, noop?, removed?}`，并另发一条 `file_edited{rollback:true,…}` 进审计。
+- 校验链（任一不符就**不写**，文件保持原样）：`content` 与 `content_digest` 必须自洽 →
+  `expect_current_digest`（服务端冲突检测结果）必须与当前文件一致 → 写回 → **读回复验摘要**。
+- 幂等：目标内容已等于恢复内容 → `noop=true`；重复回滚不报错。
+- `remove=true` 仅用于"操作前本不存在"的新建文件（**必须显式下发**，插件不会自己推断删除）。
+- 红线：`triggered_by` 缺失 → `E_ROLLBACK_NO_TRIGGER` 拒绝执行；超限/二进制不写入；
+  `rollbackRestore:false` → 回能力不支持。
+
+**T23 语义判定输入**
+
+- `message_added` 的正文（T16 开关决定）就是服务端语义判定的输入；关闭正文时服务端应产出
+  显式"未判定"而非误判。DSH 侧不新增判定逻辑（判定属 `SX-23`）。
+
 
 ## 5. 硬边界（必须进答辩口径）
 
@@ -212,12 +290,29 @@ cd server && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 -
 # 2) 在另一个终端跑联调（Node ≥ 22，内置 WebSocket，无需 npm install）
 cd extension-dsh && node test/e2e_hub.mjs
 
-# 3) 不依赖 Hub 的秒级快检（B07 停等结论 / B15 命令纳管 / 提醒文案）
+# 3) 安全加固离线自测（T15/T16/T21/T22，**不需要 Hub**；假 Hub + 假 WebSocket + 真文件）
+cd extension-dsh && node test/security_hardening.mjs
+
+# 4) 不依赖 Hub 的秒级快检（B07 停等结论 / B15 命令纳管 / 提醒文案）
 cd extension-dsh && node test/approval_flow.mjs
 
-# 4) 三端一致性矩阵（AC5 门槛，B17h 用；需 CodeArts 先构建 dist/）
+# 5) 三端一致性矩阵（AC5 门槛，B17h 用；需 CodeArts 先构建 dist/）
 cd extension-dsh && node test/consistency_matrix.mjs
+
+# 6) 语法自检（handoff 要求的三文件）
+cd extension-dsh && node --check src/index.js src/hooks/intercept.js src/hooks/observability.js
 ```
+
+**`security_hardening.mjs` 覆盖**（离线、秒级、逐字段断言）：
+
+| 段 | 覆盖 |
+|---|---|
+| [1] T15 | 3 条消息 + 非消息事件穿插 → `sequence=1/2/3`；`source_seq` 如实；重复派发不重复计数；`sequence_semantics` |
+| [2] T16 | 开/关两态 `report_body` 声明（`session_start.data_source`）；关态不发 `message_added` |
+| [3] T21 | 成功/失败/未执行三态 `state`；三段 `operation_id` 一致；被拦后到的 `tools/result` **不伪造 success**；无 `callId` 时仍同值 |
+| [4] T22 | 写前帧字段与摘要自洽；**无下发零改动**；缺 `triggered_by`/摘要不符/冲突 → 不写；写回后哈希=操作前；幂等 noop；超限/二进制/目录/关闭采集如实标状态 |
+| [5] HubClient 帧 | `hello.data_source.report_body`、`capabilities.rollback/write_snapshot`、`permit_request.operation_id`、回滚 `instruction_ack` 逐项结果、未实现指令如实 `ok:false` |
+
 
 **`consistency_matrix.mjs` 说明**：同一批 12 条命令分别用 DSH 与 CodeArts 的分词/词表生成特征、
 发到真实 Hub 比较最终裁决；**退出码 0 = 全一致，1 = 有差异，2 = 前置缺失跳过**。
@@ -241,7 +336,8 @@ cd extension-dsh && node test/consistency_matrix.mjs
    管理员拒绝 → 不执行 → **B07 宿主审批 seam**（人工点批准 + Hub 审批落地 → 重放放行，
    审计 `approval_decided(allow, by=host)`）→ **B05 五态映射**（Approved / Rejected / 404）→
    超时 → `E_APPROVAL_TIMEOUT` 且不放行 →
-   **B15 默认纳管**（名单内 `pwsh` 走许可、`rm -rf` 被 Hub L4 拒绝、名单外 `npm` 不发许可）→
+   **B15 默认纳管**（名单内 `pwsh` 走许可、`rm -rf` 被 Hub L4 拒绝、名单外 `npm` **不按命令纳管**：
+   permit 帧里没有命令三态字段）→
    **B17f 命令三态口径**（`echo "rm"` / `grep 'del'` / `Write-Output 'remove-item'` 不被误熔断；
    permit 帧含 `command_guard/in_guard_list/risk_tokens_version/parsed/call_id` 且不含原文；
    命令位 `rm` 仍 deny）→
@@ -252,18 +348,32 @@ cd extension-dsh && node test/consistency_matrix.mjs
    **批准后审批事实注入（TC-C2/C5）**：`by=hub` 批准后 `agent.inject()` 收到 1 条含审批编号、
    不含命令原文的上下文，审计 `context_injected=true`；拒绝分支不注入 →
    租约授予/释放 → **并发租约按 `request_id` 不串配（D-09）** →
-   **BUG-1 复测**（黑名单工具 permit 必须 deny）→ `session/event → message_added`（OQ-10）→
+   **BUG-1 复测**（黑名单工具 permit 必须 deny）→
+   **安全加固上报字段（T15/T16/T21/T22，`[7.8/8]`）**：3 条消息 `sequence=1/2/3`（非消息事件不跳变、
+   无 `E_SEQ_GAP` 误报）、`source_seq` 如实、`session_start.data_source.report_body=on`、
+   `fs_write_intent` 含 `write_intent/operation_id/path/content/content_digest`（摘要与服务端内容自洽）、
+   三段 `operation_id` 一致且结果段 `state=success` →
+   `session/event → message_added`（OQ-10）→
    `/audit` 落库（含 `command_guard/risk_tokens/parsed` 与 `approval_asked/decided`）→
    `event_ack` 全 ok → `/verify` ok；
 5. `finally` 调 `DELETE /tasks/{id}`（admin token）并删临时目录。
 
-**当前结果（2026-12-10，隔离 DB + 本机 Hub，B05/B17c/服务端默认词表已就绪）**：连续两次运行均 **退出码 0**、
-全部断言通过（最新 run=`mxhgqdefo27b`、`mxhgqmrce220`；更早的 `mxgb081cvno9`、`mxgaybe9jq3h` 等亦为 0）。
+**当前结果（2026-12-11，隔离 DB + 本机 Hub，安全加固上报侧 T15/T16/T21/T22 落地后）**：
+`node test/e2e_hub.mjs` **连续两次退出码 0、全部断言通过**（run=`mximy5g0g35m` 及其前一次）；
+`node test/security_hardening.mjs` 全绿（离线）；`approval_flow.mjs`、`consistency_matrix.mjs` 全绿。
 审批结论由脚本**以管理员身份**调用 `POST /approvals/{id}/decide`（`scope=once`）产生，插件只轮询；
 因一次性授权在插件重放时即被消费，**不再用"再重放一次 permit"做二次验证**，改为断言审批单
 `state=Approved & scope=once`。服务端日志可见 `permit ... decision=deny reason=L4Behavior:
 插件标记为高危命令（destructive=true）`，以及 `GET /approvals/{id} 200`（停等轮询）。
 脚本的 180s 超时是**安全网**（B05 审批场景有停等与轮询，总耗时长于旧版），不是性能指标。
+
+> 2026-12-11 对齐说明（非功能改动，记 `COLLAB_LOG`）：服务端已对**带 `runtime_id` 绑定的会话**
+> 做 `E_SESSION_RUNTIME` 门控，因此脚本里 (a) 绕过 `index.js` 直接装配拦截/直接调
+> `hub.requestPermit` 的地方必须带同一个 `runtime_id`（`apply()` 现返回值里给出 `runtimeId`）；
+> (b) "终端答问 / 宿主审批 seam"这两条**兼容路径**改在旧式会话（绑定里无 `runtime_id`）上验证
+> ——带 runtime 的会话在有 Hub 审批单时以 Hub 为准（`hubRequired`），宿主 seam 不参与。
+> 另外脚本原先断言"名单外工具不发许可"，与现行实现（所有工具都经 Hub 许可、名单外**不按命令纳管**）
+> 不符，已按边界语义改写。
 
 > 该脚本**不能**替代"装进 DSH 后真跑"：`apply()` 是否被 Loader 正确激活、
 > `ctx.on('tools/pre-execute')` 在真实宿主里的分发顺序、宿主 `approval` seam 的真实弹窗，
@@ -399,8 +509,19 @@ Windows 只读 cmdlet 写进 `policy.py` 的**默认词表**（本次是 e2e 以
 - Demo 观感提示：Hub 只能看到**工具名 + 摘要（或危险 token 特征）**，看不到命令原文；
   这是 §4 隐私约束的结果，答辩时按 §5 第 1、7 条如实说明。
 - **`message_added` 默认关闭**（`reportMessages=false`）：开启后会向 Hub 上报消息正文，
-  由服务端 `/verify` 重放 Merkle 树。**是否上报正文属隐私/答辩口径决策**，需负责人或
-  codearts 确认后再开；未开启时 `/verify` 的 `recomputed_root` 为空、校验恒 `ok`（空转）。
+  由服务端 `/verify` 重放 Merkle 树、并由 T23 语义判定取片段。**是否上报正文属隐私/答辩口径决策**
+  （本仓库 demo 配置已开）。**T16 起关闭不再等于"空转"**：插件会把 `report_body=off` 声明给服务端；
+  契约要求服务端据此判 `verifiability_level=none` / `degraded=true`（诚实降级）而不是把空数据当通过
+  ——**该服务端行为属 `SX-16`（codex），未交付前 `/verify` 仍可能对空数据判 ok**，联调时按实际响应核对。
+- **T22 跨机回滚待服务端联调（2026-12-11）**：插件侧已完成"写前快照上传 + 接收下发恢复内容并写回"
+  （`src/hooks/write_snapshot.js` / `src/hooks/rollback.js`，离线自测覆盖写回哈希=操作前、零自动改动）；
+  **服务端的回滚编排/候选端点（SX-22）尚未交付**，因此跨机链路（网页点回滚 → 服务端下发 →
+  插件写回 → 服务端校验哈希）**未做过真机闭环**，不得宣称已闭环。下发帧形态见 §4.3。
+- **宿主审批 seam 在带 `runtime_id` 的会话上不参与**（既有 `hubRequired` 设计，2026-12-11 复核）：
+  `ask` 时若 Hub 已回 `approval_id` 且插件带 `runtimeId`，则"以 Hub 审批单为准"，宿主
+  `approval.request()` / 终端 answerer 都被跳过；也就是说**生产配置（配了 `taskId`）下这两条
+  兼容路径实际不可达**，人工在宿主界面点了批准也会被忽略、直到 Hub 结论或超时。
+  本轮的处置是**只改测试不改行为**（e2e 用旧式会话覆盖兼容路径），此处记为待裁决项（B07 归属人）。
 - **C 档如实缺项**（D-5）：`pause/resume` 未实现真实挂起；`instruction` 只回
   `ok:false`。答辩口径："指令可下发、状态可查、失败可追溯；真实无损暂停未实现"。
 

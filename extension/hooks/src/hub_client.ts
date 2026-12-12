@@ -21,7 +21,8 @@ export type EventType =
   | 'message_added' | 'file_edited' | 'tool_called'
   | 'session_start' | 'session_end' | 'context_snapshot'
   | 'tool_pre_execute' | 'tool_result' | 'fs_write_intent'
-  | 'approval_asked' | 'approval_decided' | 'agent_status';
+  | 'approval_asked' | 'approval_decided' | 'agent_status'
+  | 'rollback_result';
 
 export type AgentSource = 'codearts' | 'dsh' | 'codex' | 'unknown';
 
@@ -51,6 +52,9 @@ export interface HubClientOptions {
   context?: { client_os: 'windows' | 'posix'; workspace_root: string; host: string };
   onInstruction?: (ins: Instruction) => void;  // C 档：收到控制指令时回调
   reconnect?: boolean;                          // 默认启用重连
+  // T16：数据源策略声明（正文是否上报），随 hello 一并声明给服务端。
+  reportBody?: 'on' | 'off';
+  reportBodySource?: string;
 }
 
 export class HubClient {
@@ -60,6 +64,7 @@ export class HubClient {
   private closedByUser = false;
   private retry = 0;
   private ready = false;
+  private bodyAllowed = false;
   private readonly connection = new EventEmitter().setMaxListeners(0);
   private bufferedEvents: HubEvent[] = [];
 
@@ -76,15 +81,22 @@ export class HubClient {
         agent: this.opts.agent,
         plugin_version: this.opts.pluginVersion ?? '0.1.0',
         ...this.opts.context,
-        // M4：CodeArts 侧当前只接收日志、不真正暂停/恢复，必须如实声明；
-        // 回滚时不得把这里改回 true 制造“已执行”的假象。
-        capabilities: { observability: true, intercept: true, control: false },
+        // M4：CodeArts 侧不真正暂停/恢复，control 必须如实声明 false；
+        // T22：本轮已实现"回滚写回 / 写前快照"，如实声明 rollback 与 write_snapshot 能力，
+        // 服务端据此决定是否下发回滚指令（未实现时不得声明 true）。
+        capabilities: { observability: true, intercept: true, control: false, rollback: true, write_snapshot: true },
+        // T16：数据源策略声明（正文是否上报），随 hello 一并给服务端判双端一致性。
+        ...(this.opts.reportBody ? {
+          report_body: this.opts.reportBody,
+          data_source: { report_body: this.opts.reportBody, source: this.opts.reportBodySource ?? 'config' },
+        } : {}),
         leases_supported: true,
       });
     });
     this.ws.on('message', (data) => this.onMessage(data.toString()));
     this.ws.on('close', () => {
       this.ready = false;
+      this.bodyAllowed = false;
       this.connection.emit('offline');
       for (const resolve of this.pending.values()) {
         resolve({ decision: 'deny', reason: 'Hub 连接已关闭', offline: true });
@@ -114,6 +126,7 @@ export class HubClient {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hello_ack' && msg.ok === true) {
       this.ready = true;
+      this.bodyAllowed = msg.report_body_allowed !== false;
       this.retry = 0;
       const events = this.bufferedEvents;
       this.bufferedEvents = [];
@@ -146,6 +159,15 @@ export class HubClient {
     }
   }
 
+  /**
+   * T22：回传控制指令的处理结果（instruction_ack）。
+   * 回滚写回后用它把成功/失败/冲突等逐项结果告知服务端；成功回执会带上写回后的内容摘要。
+   */
+  instructionAck(instructionId: string, payload: Record<string, unknown>): void {
+    if (!instructionId) return;
+    this.send({ type: 'instruction_ack', instruction_id: instructionId, ...payload });
+  }
+
   private waitForHandshake(timeoutMs: number): Promise<boolean> {
     if (this.ready) return Promise.resolve(true);
     if (this.closedByUser) return Promise.resolve(false);
@@ -169,7 +191,8 @@ export class HubClient {
    * @param timeoutMs 0 表示无限期（插件侧负责在动作边界挂起）。
    */
   async permit(req: {
-    tool: string; path?: string; argsDigest?: string; callId?: string; sessionId?: string; runtimeId?: string; timeoutMs?: number;
+    tool: string; path?: string; argsDigest?: string; callId?: string; operationId?: string;
+    sessionId?: string; runtimeId?: string; timeoutMs?: number;
     destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
     commandGuard?: boolean; inGuardList?: boolean; riskTokensVersion?: string; parsed?: boolean;
     softRiskTokens?: string[];
@@ -192,6 +215,7 @@ export class HubClient {
       session_id: req.sessionId ?? this.opts.sessionId, runtime_id: req.runtimeId,
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
       ...(req.callId ? { call_id: req.callId } : {}),
+      ...(req.operationId ? { operation_id: req.operationId } : {}),
       destructive: req.destructive, risk_tokens: req.riskTokens,
       ...(req.commandGuard !== undefined ? { command_guard: req.commandGuard ? 'on' : 'off' } : {}),
       ...(req.inGuardList !== undefined ? { in_guard_list: req.inGuardList } : {}),
@@ -237,6 +261,10 @@ export class HubClient {
    */
   onReady(cb: () => void): void {
     this.connection.on('ready', cb);
+  }
+
+  permitsMessageBody(): boolean {
+    return this.ready && this.bodyAllowed;
   }
 
   /** 主动关闭（不再自动重连）。 */

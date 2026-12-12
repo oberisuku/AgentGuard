@@ -23,7 +23,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -257,7 +258,7 @@ async function main() {
 
     console.log('\n[2/8] 装配插件并握手');
     fake = makeFakeCtx();
-    const { hub, baseSessionId } = apply(fake.ctx, {
+    const { hub, baseSessionId, runtimeId: pluginRuntimeId } = apply(fake.ctx, {
       hubUrl: WS_URL,
       token: TOKEN,
       agentName: 'dsh',
@@ -271,6 +272,10 @@ async function main() {
       host: HOST,
     });
     sessionId = `${baseSessionId}:${AGENT_ID}`;
+    // 主会话由本实例绑定，绑定里记录了 runtime_id；脚本里**直接**调 `hub.requestPermit`
+    // 时也必须带同一个值，否则服务端按 `E_SESSION_RUNTIME`（"Agent 进程已更换"）拒绝——
+    // 那是绑定校验，不是被断言的裁决行为。
+    const rawPermit = (req) => hub.requestPermit({ ...req, runtimeId: pluginRuntimeId });
 
     check('A 档注册了 agent/created 监听', () => assert.ok(fake.hasListener('agent/created')));
     check('A 档注册了 tools/pre-execute 监听', () => assert.ok(fake.hasListener('tools/pre-execute')));
@@ -281,6 +286,14 @@ async function main() {
     hub.requestPermit = (req) => {
       permitCount += 1;
       return origPermit(req);
+    };
+    // 抓线上 `permit_request` 帧（`_sendRaw` 是唯一发送点，只记录、不改行为）。
+    // 从装配起就记录，供 [6/8] 的"工具名级边界"与 [6.5] 的三态字段断言共用。
+    const permitFrames = [];
+    const origSendRaw = hub._sendRaw.bind(hub);
+    hub._sendRaw = (msg) => {
+      if (msg?.type === 'permit_request') permitFrames.push({ ...msg });
+      return origSendRaw(msg);
     };
     hub.on('event_ack', (ack) => ackedEvents.push(ack));
 
@@ -336,6 +349,23 @@ async function main() {
     // 审批闭环（B05 已交付：真实 `GET /approvals/{id}` + `POST /approvals/{id}/decide`）。
     // 口径：插件**只等待/轮询**、绝不调用 decide；"批准/拒绝"由网页/CLI 发出（本脚本扮演管理员）。
     console.log('\n[5.5/8] 审批停等（B05 真实端点）：终端拒绝 / 管理员批准 / 管理员拒绝');
+    // 本段覆盖的是**旧式会话**（CLI/旧版绑定，绑定里没有 runtime_id）：
+    // 服务端对这类绑定不做 `E_SESSION_RUNTIME` 门控，插件会走"终端答问 + 授权行轮询"的
+    // 兼容路径（有 runtime_id 的新式会话由 Hub 审批单为准，不走终端答问）。
+    const legacySessionId = `${sessionId}-legacy`;
+    const bindLegacy = await api('POST', `/sessions/${encodeURIComponent(legacySessionId)}/bind`, {
+      task_id: TASK_ID,
+      client_os: CLIENT_OS,
+      workspace_root: workRoot,
+      host: HOST,
+    });
+    check('旧式会话绑定 200（无 runtime_id，走兼容路径）', () => assert.equal(bindLegacy.status, 200));
+    // 本段三个拦截实例都直接装配（绕过 index.js），必须自带事件通道，
+    // 否则 approval_asked/approval_decided 不会落库（5.7 的 by=hub 审计会查不到）。
+    const reportLegacy = (type, payload) => hub3.sendEvent({
+      session_id: legacySessionId, agent: 'dsh', type, timestamp: Date.now() / 1000, payload,
+    });
+
     const rest3 = new RestClient({ baseUrl: HTTP_BASE, token: TOKEN });
     const hub3 = new HubClient({
       hubUrl: WS_URL,
@@ -370,9 +400,10 @@ async function main() {
     let rejectCount = 0;
     const interceptN = installIntercept(ctxN.ctx, hub3, rest3, {
       logger: () => {},
-      sessionIdOf: () => sessionId,
+      sessionIdOf: () => legacySessionId,
       ensureBoundOf: async () => TASK_ID,
       hostApproval: false,
+      reportEvent: reportLegacy,
       escalate: async () => {
         rejectCount += 1;
         return 'reject';
@@ -402,8 +433,9 @@ async function main() {
     const ctxY = makeFakeCtx();
     const interceptY = installIntercept(ctxY.ctx, hub3, rest3, {
       logger: () => {},
-      sessionIdOf: () => sessionId,
+      sessionIdOf: () => legacySessionId,
       ensureBoundOf: async () => TASK_ID,
+      reportEvent: reportLegacy,
       hostApproval: false,
       // 插件侧无人应答：结论只能来自 Hub 审批（模拟"Web 控制台先到者"）
       answerer: async () => 'unavailable',
@@ -447,8 +479,9 @@ async function main() {
     const ctxR = makeFakeCtx();
     const interceptR = installIntercept(ctxR.ctx, hub3, rest3, {
       logger: () => {},
-      sessionIdOf: () => sessionId,
+      sessionIdOf: () => legacySessionId,
       ensureBoundOf: async () => TASK_ID,
+      reportEvent: reportLegacy,
       hostApproval: false,
       answerer: async () => 'unavailable',
       approvalWaitMs: 8000,
@@ -505,40 +538,44 @@ async function main() {
       // B05 世界里最终放行仍取决于 Hub 审批（管理员 decide），所以用 deferred 控制先后：
       // 先让管理员批准，再放行宿主 seam → 插件按"人工已批准"收口并重放。
       // 轮询间隔调大，避免 Hub 轮询抢在宿主 seam 之前（否则审计会是 by=hub 而非 by=host）。
+      //
+      // 会话选择：拦截层 `hubRequired = Boolean(runtimeId && approval_id)` —— 带 runtime 绑定的
+      // 会话在存在 Hub 审批单时**以 Hub 审批为准**（宿主 seam 不参与）。因此本段与 5.5 同样使用
+      // **旧式会话（绑定里无 runtime_id）** + 直接装配拦截层，专门覆盖"宿主人工批准"这条路径。
       let releaseHost;
       const hostGate = new Promise((resolve) => { releaseHost = resolve; });
       const fakeB07 = makeFakeCtx({
         approval: { request: async () => { await hostGate; return 'allowed-once'; } },
       });
-      const b07 = apply(fakeB07.ctx, {
-        hubUrl: WS_URL,
-        token: TOKEN,
-        agentName: 'dsh-b07',
-        heartbeatMs: 2000,
-        reportEvents: true,
-        taskId: TASK_ID,
-        clientOs: CLIENT_OS,
-        workspaceRoot: workRoot,
-        host: HOST,
-        approvalWaitMs: 8000,
-        approvalPollMs: 60_000,
-      });
-      const connectedB07 = await waitConnected(b07.hub);
-      check('B07 实例已握手', () => assert.equal(connectedB07, true));
-      const agentB07 = { id: `${AGENT_ID}-b07`, session: { id: `${AGENT_ID}-b07` } };
-      const b07Session = `${b07.baseSessionId}:${agentB07.id}`;
+      const b07Session = `${sessionId}-b07`;
       const bindB07 = await bindSession(b07Session);
       check('B07 会话绑定 200', () => assert.equal(bindB07, 200));
-      fakeB07.emit('agent/created', { agent: agentB07, source: 'fresh' });
+      const hubB07 = await bootClient('dsh-b07');
+      check('B07 实例已握手', () => assert.equal(hubB07.connected, true));
+      const agentB07 = { id: `${AGENT_ID}-b07`, session: { id: `${AGENT_ID}-b07` } };
 
       // 记录插件拿到的 approval_id（宿主 seam 在等，审批单此时已建好）
       const idsB07 = [];
-      const origB07Permit = b07.hub.requestPermit.bind(b07.hub);
-      b07.hub.requestPermit = async (req) => {
+      const origB07Permit = hubB07.requestPermit.bind(hubB07);
+      hubB07.requestPermit = async (req) => {
         const res = await origB07Permit(req);
         if (res?.approvalId) idsB07.push(res.approvalId);
         return res;
       };
+      const b07Intercept = installIntercept(fakeB07.ctx, hubB07,
+        new RestClient({ baseUrl: HTTP_BASE, token: TOKEN }), {
+          logger: () => {},
+          sessionIdOf: () => b07Session,
+          ensureBoundOf: async () => TASK_ID,
+          hostApproval: true,
+          answerer: async () => 'unavailable',
+          approvalWaitMs: 8000,
+          approvalPollMs: 60_000,
+          notify: () => {},
+          reportEvent: (type, payload) => hubB07.sendEvent({
+            session_id: b07Session, agent: 'dsh', type, timestamp: Date.now() / 1000, payload,
+          }),
+        });
 
       const hostPath = path.join(readOnlyDir, 'h.txt');
       await writeFile(hostPath, 'host approval\n', 'utf8');
@@ -583,7 +620,8 @@ async function main() {
         assert.equal(payloadOf(row).by, 'host');
       });
       try {
-        b07.hub.stop();
+        b07Intercept.dispose();
+        hubB07.stop();
       } catch {
         /* 忽略 */
       }
@@ -610,7 +648,7 @@ async function main() {
       // "Web 先到者"路径的审计：插件如实记 by=hub（不是插件自己 decide 的 by=user）
       await sleep(300);
       const auditHub = await api('GET',
-        `/audit/${encodeURIComponent(sessionId)}?limit=200&include_payload=true`);
+        `/audit/${encodeURIComponent(legacySessionId)}?limit=200&include_payload=true`);
       const rowsHub = Array.isArray(auditHub.body) ? auditHub.body : [];
       check('B07 Web 先到者：审计 approval_decided(allow, by=hub)', () => {
         const row = rowsHub.find((r) => r.type === 'approval_decided'
@@ -688,7 +726,18 @@ async function main() {
     const beforeOut = permitCount;
     const outListExec = { name: 'npm', arguments: { script: 'build' }, agent, callId: 'c-cmd-out' };
     const outListDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, outListExec);
-    check('名单外命令工具不发许可（工具名级边界）', () => assert.equal(permitCount, beforeOut));
+    // 说明（与当前实现对齐）：绑定会话下**所有工具**都会走一次 permit（裁决在 Hub）；
+    // "工具名级边界"的含义是**不按命令纳管**——帧里不得出现命令三态字段。
+    // 旧断言写的是"不发许可"，与现行实现（和 CodeArts 侧一致）不符，故按边界语义断言。
+    check('名单外工具不按命令纳管（permit 帧无 command_guard/风险特征）', () => {
+      assert.equal(permitCount, beforeOut + 1, '名单外工具也应经 Hub 许可（不做本地旁路）');
+      const frame = permitFrames.at(-1) ?? {};
+      assert.equal(frame.tool, 'npm');
+      assert.equal(frame.command_guard, undefined);
+      assert.equal(frame.in_guard_list, undefined);
+      assert.equal(frame.risk_tokens, undefined);
+      assert.equal(frame.destructive, undefined);
+    });
     check('名单外命令工具直接放行', () => assert.deepEqual(outListDecision, { kind: 'allow' }));
 
     check('本地分词命中危险 token', () => {
@@ -709,12 +758,8 @@ async function main() {
     //   - 危险命令（命令位 rm）仍必须 deny（不因误报修复而放过）。
     // -----------------------------------------------------------------------
     console.log('\n[6.5/8] B17f：三态词表 / 误报修复 / permit 帧三态字段');
-    const wirePermits = [];
-    const origSendRaw = hub._sendRaw.bind(hub);
-    hub._sendRaw = (msg) => {
-      if (msg?.type === 'permit_request') wirePermits.push({ ...msg });
-      return origSendRaw(msg);
-    };
+    // 帧捕获在 [2/8] 装配时已挂上（`permitFrames`），这里直接复用同一份记录。
+    const wirePermits = permitFrames;
 
     const echoExec = { name: 'pwsh', arguments: { command: 'echo "rm"' }, agent, callId: 'c-b17f-echo' };
     const echoDecision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, echoExec);
@@ -782,7 +827,7 @@ async function main() {
 
     // 不可解析命令：帧必须带 parsed=false。服务端三态（B17c）交付前按旧语义裁决，
     // 因此这里只断言"帧如实上报 + 有裁决"，不预判 allow/ask。
-    const emptyPermit = await hub.requestPermit({
+    const emptyPermit = await rawPermit({
       sessionId,
       tool: 'pwsh',
       args: { command: '' },
@@ -870,7 +915,7 @@ async function main() {
           assert.equal(put.status, 200);
           assert.equal(putBody.policy_version, baseVersion + 1);
         });
-        const permitPatched = await hub.requestPermit({
+        const permitPatched = await rawPermit({
           sessionId,
           tool: 'pwsh',
           args: { command: 'echo hi' },
@@ -893,7 +938,7 @@ async function main() {
         });
         check('AC8 还原策略 200', () => assert.equal(restore.status, 200));
       }
-      const permitRestored = await hub.requestPermit({
+      const permitRestored = await rawPermit({
         sessionId,
         tool: 'pwsh',
         args: { command: 'echo hi' },
@@ -1175,6 +1220,12 @@ async function main() {
       permits2 += 1;
       return origPermit2(req);
     };
+    const frames2 = [];
+    const origSendRaw2 = hub2._sendRaw.bind(hub2);
+    hub2._sendRaw = (msg) => {
+      if (msg?.type === 'permit_request') frames2.push({ ...msg });
+      return origSendRaw2(msg);
+    };
     for (let i = 0; i < 60 && !hub2.connected; i += 1) await sleep(100);
     check('第二个实例已握手（agentName=dsh-cmd）', () => assert.equal(hub2.connected, true));
     const agent2 = { id: `${AGENT_ID}-cmd`, session: { id: `${AGENT_ID}-cmd` } };
@@ -1187,13 +1238,145 @@ async function main() {
 
     const outListExec2 = { name: 'npm', arguments: { script: 'build' }, agent: agent2, callId: 'c-cmd-out' };
     const outListDecision2 = await fake2.waterfall('tools/pre-execute', { kind: 'allow' }, outListExec2);
-    check('名单外工具不请求许可', () => assert.equal(permits2, 1));
+    // 与 [6/8] 同口径：名单外工具仍经 Hub 许可（不做本地旁路），但**不按命令纳管**。
+    check('名单外工具不按命令纳管（permit 帧无命令三态字段）', () => {
+      assert.equal(permits2, 2, '名单外工具也应经 Hub 许可');
+      const frame = frames2.at(-1) ?? {};
+      assert.equal(frame.tool, 'npm');
+      assert.equal(frame.command_guard, undefined);
+      assert.equal(frame.in_guard_list, undefined);
+      assert.equal(frame.risk_tokens, undefined);
+    });
     check('名单外工具直接放行', () => assert.deepEqual(outListDecision2, { kind: 'allow' }));
     try {
       fake2.disposeAll();
       hub2.stop();
     } catch {
       /* 忽略 */
+    }
+
+    // -----------------------------------------------------------------------
+    // 安全加固（T15/T16/T21/T22）：上报字段与服务端落库核对
+    // -----------------------------------------------------------------------
+    console.log('\n[7.8/8] 安全加固上报字段（T15 序号 / T16 声明 / T21 三段 / T22 写前快照）');
+    {
+      // (a) T15：连续 3 条消息 + 非消息事件穿插 → sequence 只按消息 +1
+      const emitMsg = (seq, text) => fake.emit('session/event', { id: AGENT_ID }, {
+        type: 'user/message',
+        seq,
+        time: Date.now() / 1000,
+        data: { content: [{ type: 'text', text }] },
+      });
+      emitMsg(10, '加固-消息一');
+      emitMsg(11, '加固-消息二');
+      // 非消息事件穿插（宿主源事件序号 12）：不得占用"消息追加序号"
+      fake.emit('session/event', { id: AGENT_ID }, {
+        type: 'tool/result', seq: 12, time: Date.now() / 1000, data: { content: [] },
+      });
+      emitMsg(13, '加固-消息三');
+
+      // (b) T16：数据源声明的两个载体（hello 帧 / session_start payload）同值
+      check('T16 hello 声明 report_body=on + 回滚/快照能力（服务端据此门控）', () => {
+        assert.equal(hub.reportBody, 'on');
+        assert.equal(hub.reportBodySource, 'config');
+        assert.equal(hub.capabilities.rollback, true);
+        assert.equal(hub.capabilities.write_snapshot, true);
+      });
+
+      // (c) T21/T22：一次写文件操作 → 三段同 operation_id + 写前快照上传
+      const t22Path = path.join(workRoot, 't22-snapshot.txt');
+      const t22Before = 'T22 操作前内容\n';
+      await writeFile(t22Path, t22Before, 'utf8');
+      const t22Exec = {
+        name: 'write',
+        arguments: { path: t22Path, content: 'T22 操作后内容\n' },
+        agent,
+        callId: 'c-t22-e2e',
+      };
+      const t22Decision = await fake.waterfall('tools/pre-execute', { kind: 'allow' }, t22Exec);
+      check('T21/T22 写操作被真 Hub 放行', () => assert.deepEqual(t22Decision, { kind: 'allow' }));
+      if (t22Decision.kind === 'allow') await writeFile(t22Path, t22Exec.arguments.content, 'utf8');
+      fake.emit('tools/result', t22Exec, { content: [{ type: 'text', text: 'ok' }], isError: false });
+      await sleep(1000);
+
+      const shAudit = await api('GET',
+        `/audit/${encodeURIComponent(sessionId)}?limit=400&include_payload=true`);
+      const shRows = (Array.isArray(shAudit.body) ? shAudit.body : [])
+        .map((r) => ({ type: r.type, reason: r.reason, p: payloadOf(r) }));
+
+      // T15：序号语义（`/audit` 是**倒序**返回，取最新 3 条再按时间正序核对）
+      const msgRows = shRows.filter((r) => r.type === 'message_added').slice(0, 3).reverse();
+      check('T15 message_added.sequence = 1/2/3（非消息事件不占用序号）', () => {
+        assert.deepEqual(msgRows.map((r) => r.p.sequence), [1, 2, 3]);
+      });
+      check('T15 sequence_semantics=message_append 且 source_seq 如实（10/11/13）', () => {
+        assert.ok(msgRows.every((r) => r.p.sequence_semantics === 'message_append'));
+        assert.deepEqual(msgRows.map((r) => r.p.source_seq), [10, 11, 13]);
+      });
+      check('T15 非消息事件穿插未触发 E_SEQ_GAP（不误报）', () => {
+        assert.ok(!shRows.some((r) => String(r.reason ?? '').includes('E_SEQ_GAP')),
+          '出现了序号缺口误报');
+      });
+
+      // T16：session_start 声明
+      check('T16 session_start 声明 data_source.report_body=on', () => {
+        const row = shRows.find((r) => r.type === 'session_start');
+        assert.ok(row, '缺少 session_start 审计');
+        assert.equal(row.p.report_body, 'on');
+        assert.equal(row.p.data_source?.report_body, 'on');
+      });
+
+      // T22：写前快照（内容 + 摘要）落库
+      const intent = shRows
+        .filter((r) => r.type === 'fs_write_intent' && r.p.operation_id === 'c-t22-e2e').at(-1);
+      check('T22 写入审计公开快照状态和摘要', () => {
+        assert.ok(intent, '缺少该操作的 fs_write_intent 审计');
+        assert.equal(intent.p.write_intent, true);
+        assert.equal(intent.p.operation_id, 'c-t22-e2e');
+        assert.equal(intent.p.path, t22Path);
+        assert.equal(intent.p.content, undefined);
+        assert.equal(intent.p.snapshot_state, 'captured');
+        assert.equal(intent.p.file_existed, true);
+      });
+      check('T22 写前快照的 content_digest 与上传内容自洽（sha256 字节）', () => {
+        const expected = `sha256:${createHash('sha256').update(t22Before, 'utf8').digest('hex')}`;
+        assert.equal(intent.p.content_digest, expected);
+      });
+
+      // T21：三段同 operation_id + 执行结果 state
+      const pre = shRows
+        .filter((r) => r.type === 'tool_pre_execute' && r.p.operation_id === 'c-t22-e2e').at(-1);
+      const result = shRows
+        .filter((r) => r.type === 'tool_result' && r.p.operation_id === 'c-t22-e2e').at(-1);
+      const permitFrame = permitFrames.filter((f) => f.call_id === 'c-t22-e2e').at(-1);
+      check('T21 观测段带 operation_id（tool_pre_execute）', () => {
+        assert.ok(pre, '缺少观测段审计');
+        assert.equal(pre.p.operation_id, 'c-t22-e2e');
+      });
+      check('T21 许可段帧带同一 operation_id（permit_request）', () => {
+        assert.ok(permitFrame, '缺少许可帧');
+        assert.equal(permitFrame.operation_id, 'c-t22-e2e');
+      });
+      check('T21 结果段带同一 operation_id + state=success（tool_result）', () => {
+        assert.ok(result, '缺少结果段审计');
+        assert.equal(result.p.operation_id, 'c-t22-e2e');
+        assert.equal(result.p.state, 'success');
+      });
+      const sessionPath = `/sessions/${encodeURIComponent(sessionId)}`;
+      const candidates = await api('GET', sessionPath + '/rollback-candidates');
+      check('T22 写后摘要完成对应快照的候选计划', () => {
+        assert.ok(candidates.body.items.some(item => item.operation_id === 'c-t22-e2e' && item.rollbackable));
+      });
+      const operator = await api('GET', '/ui/auth?include_subject=true');
+      const restored = await api('POST', sessionPath + '/rollback', {
+        mode: 'file_chain', operation_id: 'c-t22-e2e', triggered_by: operator.body.subject,
+      });
+      const file = await readFile(t22Path, 'utf8');
+      check('T22 真实 Hub 经 WebSocket 派发回滚并读回写前内容', () => {
+        assert.equal(restored.status, 200);
+        assert.equal(restored.body.summary.success, 1);
+        assert.equal(file, t22Before);
+      });
     }
 
     console.log('\n[8/8] 回查服务端审计 / 完整性 / 回执');

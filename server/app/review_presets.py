@@ -129,7 +129,7 @@ def build_review_presets_router(get_store, authenticate, get_default_blacklist, 
     @router.put('/review-presets/sessions/{session_id}')
     async def select(session_id: str, req: Selection, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token)
-        async with coordinator.lock(session_id, lock_timeout):
+        async with coordinator().lock(session_id, lock_timeout):
             async with transaction(get_store(), write=True) as db:
                 if not await one(db, 'SELECT 1 FROM session_bindings WHERE session_id=?', (session_id,)):
                     raise HTTPException(404, 'E_UNBOUND_SESSION')

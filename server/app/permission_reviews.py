@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     scope TEXT, decided_by TEXT, decided_at REAL, decision_reason TEXT, auth_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_approval_pending ON approvals(state,expires_at,id);
+CREATE INDEX IF NOT EXISTS idx_approval_authorization ON approvals(auth_id) WHERE auth_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS denied_resolutions (
     denied_id INTEGER PRIMARY KEY,
     status TEXT NOT NULL CHECK(status IN ('released','ignored')),
@@ -153,7 +154,14 @@ async def command_replay(store, event, task_id, command):
                           digest, call_id, call_id, call_id))
 
 
-async def request_approval(store, event, task_id, command=None):
+async def _approval_response(db, approval_id, expires_at, event_id):
+    if event_id is not None:
+        await db.execute("UPDATE operation_evidence SET approval_id=? WHERE event_id=?",
+                         (approval_id, event_id))
+    return {"approval_id": str(approval_id), "expires_at": expires_at}
+
+
+async def request_approval(store, event, task_id, command=None, *, event_id=None):
     async with transaction(store, write=True) as db:
         now = time.time()
         binding = await binding_for(db, event.session_id)
@@ -169,7 +177,7 @@ async def request_approval(store, event, task_id, command=None):
                                  'AND agent=? AND tool=? AND request_digest=? AND call_id IS ? '
                                  "AND target_type='tool' AND state='Waiting'", key)
             if existing:
-                return {'approval_id': str(existing['id']), 'expires_at': existing['expires_at']}
+                return await _approval_response(db, existing["id"], existing["expires_at"], event_id)
             expires = now + APPROVAL_TTL_SECONDS
             target = 'tool:' + command.tool
             cursor = await db.execute(
@@ -178,7 +186,7 @@ async def request_approval(store, event, task_id, command=None):
                 "VALUES(?,?,?,?,?,?,?,?,?,'execute','any','tool',?,?,?,?)",
                 (*key, binding['principal'], target, target, command.basis, int(has_digest), now, expires),
             )
-            return {'approval_id': str(cursor.lastrowid), 'expires_at': expires}
+            return await _approval_response(db, cursor.lastrowid, expires, event_id)
         try:
             path, context = await file_target(db, binding, event.payload.get('path'),
                                               event.client_os, event.workspace_root)
@@ -188,7 +196,7 @@ async def request_approval(store, event, task_id, command=None):
         existing = await one(db, 'SELECT id,expires_at FROM approvals WHERE session_id=? '
                              "AND task_id=? AND agent=? AND operation=? AND path_canonical=? AND state='Waiting'", key)
         if existing:
-            return {'approval_id': str(existing['id']), 'expires_at': existing['expires_at']}
+            return await _approval_response(db, existing["id"], existing["expires_at"], event_id)
         expires = now + APPROVAL_TTL_SECONDS
         cursor = await db.execute(
             'INSERT INTO approvals(session_id,task_id,agent,operation,path_canonical,path,principal,tool,'
@@ -196,7 +204,7 @@ async def request_approval(store, event, task_id, command=None):
             (*key, path.path, binding['principal'], event.payload.get('tool', ''), context.os_family,
              context.workspace_root, now, expires),
         )
-        return {'approval_id': str(cursor.lastrowid), 'expires_at': expires}
+        return await _approval_response(db, cursor.lastrowid, expires, event_id)
 
 
 def public_approval(row):

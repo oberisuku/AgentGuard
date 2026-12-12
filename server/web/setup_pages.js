@@ -56,6 +56,7 @@ export function onboardingPage(onError) {
   const status = id('onboard-status');
   const configStatus = id('onboard-config-result');
   let canBind = false;
+  let canConfigure = false;
 
   async function check() {
     const query = {};
@@ -108,15 +109,20 @@ export function onboardingPage(onError) {
     const file = event.target.files[0];
     if (!file) return;
     const problems = [];
+    let config;
     try {
-      const config = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+      config = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
       if (!config || typeof config !== 'object' || Array.isArray(config)) throw new TypeError();
       if (typeof config.taskId !== 'string' || !config.taskId.trim()) problems.push('taskId 缺失或为空');
-      else if (task.value.trim() && task.value.trim() !== config.taskId.trim()) problems.push('taskId 与正在检查的任务不一致');
+      if (config.workspaceRoot != null &&
+          (typeof config.workspaceRoot !== 'string' || !/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(config.workspaceRoot.trim()))) {
+        problems.push('workspaceRoot 必须是 IDE 工作区的绝对路径');
+      }
       if (config.hubUrl != null) {
         try {
           const url = new URL(config.hubUrl);
-          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new TypeError();
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new TypeError();
+          if (url.origin !== location.origin) problems.push('hubUrl 指向另一个 Hub，请确认你打开了正确的控制台');
         } catch { problems.push('hubUrl 必须是无内嵌凭证的 HTTP(S) 地址'); }
       }
       if (config.sessionId != null && (typeof config.sessionId !== 'string' || !config.sessionId.trim())) {
@@ -125,14 +131,35 @@ export function onboardingPage(onError) {
     } catch {
       problems.push('需要有效的 JSON 对象');
     }
-    if (event.target.files[0] === file) {
-      configStatus.textContent = problems.length ? `${file.name} · ${problems.join('、')}` : `${file.name} · 格式通过`;
+    if (event.target.files[0] !== file) return;
+    if (problems.length) {
+      configStatus.textContent = `${file.name} · ${problems.join('、')}`;
+      return;
     }
+    if (!canConfigure) {
+      configStatus.textContent = `${file.name} · 格式通过。请用管理员凭证创建任务和规则。`;
+      return;
+    }
+    if (task.value.trim() !== config.taskId.trim()) {
+      session.value = '';
+      id('onboard-pattern').value = '';
+      id('onboard-level').value = 'read';
+    }
+    task.value = config.taskId.trim();
+    path.value = config.workspaceRoot?.trim() ?? '';
+    if (path.value) os.value = path.value.startsWith('/') && !path.value.startsWith('//') ? 'posix' : 'windows';
+    id('onboard-goal').value = `配置 ${task.value} 的宿主权限`;
+    configStatus.textContent = path.value ? '任务字段已填写。请核对后点击「创建任务」。'
+      : '任务 ID 已填写。请补填 IDE 工作区绝对路径后再创建任务。';
+    call.reset();
+    onError('');
+    await check();
   });
 
   return {
     reset: call.reset,
     open(admin) {
+      canConfigure = admin;
       id('onboard-create').hidden = id('onboard-rule').hidden = !admin;
       id('onboard-bind').hidden = true;
       return check();

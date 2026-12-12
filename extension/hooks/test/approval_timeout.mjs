@@ -23,6 +23,8 @@ HubClient.prototype.permit = async () => ++permits === 1
 RestClient.prototype.bindSession = async () => {};
 RestClient.prototype.getApproval = async () => ({ state: 'Approved' });
 process.env.AGENTGUARD_TASK = 'fixture-task';
+delete process.env.AGENTGUARD_CODEARTS_PROFILE;
+process.env.AGENTGUARD_EXEC_TOKEN = 'fixture-token';
 
 const hook = await AgentGuardPlugin();
 await hook['tool.execute.before']({ tool: 'edit', sessionID: 'fixture', callID: 'fractional-expiry' },

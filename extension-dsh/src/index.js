@@ -26,15 +26,25 @@ const runtimeId = randomUUID();
 import { HubClient } from './hub_client.js';
 import { installObservability } from './hooks/observability.js';
 import { installIntercept } from './hooks/intercept.js';
+import { installRollback } from './hooks/rollback.js';
+import { DEFAULT_SNAPSHOT_MAX_BYTES } from './hooks/write_snapshot.js';
 import { RestClient, normalizeRestBase, restBaseUrlFromWs } from './rest_client.js';
-import { DEFAULT_COMMAND_TOOLS, detectClientOs, normalizeClientOs } from './protocol.js';
+import {
+  DATA_SOURCE_SOURCE,
+  DEFAULT_COMMAND_TOOLS,
+  REPORT_BODY,
+  detectClientOs,
+  normalizeClientOs,
+} from './protocol.js';
 import { CommandPolicyStore } from './command_policy.js';
 import { RISK_TOKENS_VERSION } from './command_risk.js';
 
 /** 插件在 hello 里声明的版本，同时用于日志排查。
  *  0.3.0：B17f（命令三态词表对齐 + permit 帧三态字段 + 引号/参数位误报修复）。
- *  0.3.1：AC11 离线兜底 + AC2/AC10 命令级审批重放 + TC-C2/C5 审批事实注入（agent.inject）。 */
-const PLUGIN_VERSION = '0.3.1';
+ *  0.3.1：AC11 离线兜底 + AC2/AC10 命令级审批重放 + TC-C2/C5 审批事实注入（agent.inject）。
+ *  0.4.0：安全加固上报侧——T15 消息追加序号、T16 数据源声明、T21 三段 operation_id +
+ *         执行结果 state、T22 写前快照上传 + 回滚内容写回、T23 消息流保障。 */
+const PLUGIN_VERSION = '0.4.0';
 
 /**
  * 可选服务：`tools` 服务提供 `tools/pre-execute` / `tools/result` 事件。
@@ -56,6 +66,17 @@ export const inject = ['tools'];
  *   - `approvalPollMs`：审批结论轮询间隔（默认 1500）
  *   - `hostApproval`：是否用宿主审批 seam（`ctx.get('approval')`，默认 true）
  *   - `confirmedBy`：人工批准回写授权行时的确认主体名（single 模式审计用，默认 `op`）
+ *
+ * 本轮安全加固新增（T16/T22）：
+ *   - `reportMessages`：**显式开关**（默认 false）。开启才上报 `message_added` 正文；
+ *     关闭时如实向服务端声明 `report_body=off`（T16 诚实降级，不假通过）。
+ *   - `reportSnapshots`：写类工具执行前是否采集文件内容快照并上传（T22，默认 **true**；
+ *     关闭则服务端无法回滚，插件会如实标 `snapshot_state=disabled`）。
+ *   - `snapshotMaxBytes`：单文件快照/写回上限（默认 1 MiB；超限如实标 `too_large`，不截断）。
+ *   - `rollbackRestore`：是否接受服务端下发的回滚写回指令（默认 true；false → 回
+ *     能力不支持，**不改动任何文件**）。
+ *   - `rollbackRequireTrigger`：回滚下发是否必须带用户触发主体 `triggered_by`
+ *     （默认 **true**；契约 `POST /rollback` 本就有该字段，缺它一律拒绝执行）。
  *
  * @param {Record<string, unknown> | undefined} raw
  */
@@ -101,9 +122,21 @@ export function normalizeConfig(raw) {
     reconnectMaxMs: num(cfg.reconnectMaxMs, 30_000),
     maxBuffer: num(cfg.maxBuffer, 500),
     reportEvents: cfg.reportEvents !== false,
-    // OQ-10：是否上报 message_added（**会上报消息正文**，默认关闭，需显式开启）
+    // OQ-10 / T16：是否上报 message_added（**会上报消息正文**）。
+    // 默认关闭（隐私优先）；开启/关闭都必须**显式声明**给服务端 `report_body=on/off`。
     reportMessages: cfg.reportMessages === true,
+    // T16：声明来源（配置里显式给了 reportMessages 就是 config，否则缺省值 default）
+    reportBodySource: Object.prototype.hasOwnProperty.call(cfg, 'reportMessages')
+      ? DATA_SOURCE_SOURCE.CONFIG
+      : DATA_SOURCE_SOURCE.DEFAULT,
+    // T22：写前快照（默认开；关掉则回滚不可用，插件如实标 disabled）
+    reportSnapshots: cfg.reportSnapshots !== false,
+    snapshotMaxBytes: num(cfg.snapshotMaxBytes, DEFAULT_SNAPSHOT_MAX_BYTES),
+    // T22：回滚写回（默认开；只响应服务端 rollback* 指令）
+    rollbackRestore: cfg.rollbackRestore !== false,
+    rollbackRequireTrigger: cfg.rollbackRequireTrigger !== false,
     taskId: String(process.env.AGENTGUARD_DSH_TASK?.trim() || (cfg.taskId ?? '')),
+    workspaceRegistration: process.env.AGENTGUARD_DSH_MODE === 'spaces' || cfg.workspaceRegistration === true,
     // D-01：路径上下文身份（真实宿主/配置，不许写死）
     clientOs: normalizeClientOs(cfg.clientOs),
     workspaceRoot: String(cfg.workspaceRoot ?? process.env.AGENTGUARD_WORKSPACE ?? process.cwd()),
@@ -206,6 +239,10 @@ export function apply(ctx, config) {
 
   // 会话前缀沿用 §4 的 `dsh-<pid>-<startTs>`；每个 agent 再追加自己的 id
   const baseSessionId = `dsh-${process.pid}-${startedAt}`;
+  // T16：数据源声明值只算一次，hello 与 session_start 用同一个值，保证两端判定一致
+  const reportBody = cfg.reportMessages ? REPORT_BODY.ON : REPORT_BODY.OFF;
+  /** T22：下行指令处理器（install 里装配 rollback 后接管；未装配时不认领） */
+  let instructionHandler = null;
 
   const hub = new HubClient({
     hubUrl: cfg.hubUrl,
@@ -222,10 +259,15 @@ export function apply(ctx, config) {
     host: cfg.host,
     // D-05：许可缺省超时（0 = 无限期）
     permitTimeoutMs: cfg.permitTimeoutMs,
+    // T16：数据源策略声明（随 hello 上报）
+    reportBody,
+    reportBodySource: cfg.reportBodySource,
     logger: log,
-    // C 档占位：阶段 3 在这里接 pause/resume 的无损暂停实现。
-    // 现在返回 false，HubClient 会如实 ack ok:false + error_code（不假装执行成功）。
-    onInstruction: () => false,
+    // 下行指令：
+    //   - T22 回滚写回由 hooks/rollback.js 认领（只响应 rollback* 指令）；
+    //   - C 档 pause/resume 仍未实现 → 返回 undefined/false，HubClient 如实 ack ok:false
+    //     + error_code（绝不假装执行成功）。
+    onInstruction: (instr) => (instructionHandler ? instructionHandler(instr) : undefined),
   });
 
   /**
@@ -256,17 +298,40 @@ export function apply(ctx, config) {
     const guardCommandsOf = () => commandPolicy.effectiveGuardCommands();
     const commandGuardListOf = () => commandPolicy.effectiveCommandGuardList();
 
+    const registeredSessions = new Set();
+    const configuredTask = cfg.workspaceRegistration ? '' : cfg.taskId;
     const observability = installObservability(ctx, hub, {
       baseSessionId,
       runtimeId,
       reportEvents: cfg.reportEvents,
       reportMessages: cfg.reportMessages,
+      permitsMessageBody: () => hub.connected && hub.messageBodyAllowed,
+      canReportSession: (sessionId) => !cfg.workspaceRegistration || registeredSessions.has(sessionId),
+      // T16：声明值与实际行为同源（`reportMessages` 决定 on/off）
+      reportBody,
+      dataSourceSource: cfg.reportBodySource,
+      // T22：写前快照采集（只读；失败不阻断写入）
+      reportSnapshots: cfg.reportSnapshots,
+      snapshotMaxBytes: cfg.snapshotMaxBytes,
+      workspaceRoot: cfg.workspaceRoot,
       // B15/B17f：命令纳管状态、名单与三态词表必须进审计，且与拦截层同一口径
       guardCommands: guardCommandsOf,
       commandGuardList: commandGuardListOf,
       commandPolicy: commandPolicyOf,
       logger: log,
     });
+    // T22：回滚写回（Hub → 插件）。**只在收到服务端 rollback* 指令时**动文件：
+    // 本模块不订阅宿主事件、不做定时任务，因此"无用户触发 = 零改动"。
+    const rollback = installRollback(ctx, hub, {
+      enabled: cfg.rollbackRestore,
+      requireTrigger: cfg.rollbackRequireTrigger,
+      workspaceRoot: cfg.workspaceRoot,
+      maxBytes: cfg.snapshotMaxBytes,
+      logger: log,
+      reportEvent: observability.report,
+      reportToSession: observability.reportToSession,
+    });
+    instructionHandler = rollback.handle;
     // 会话 -> 绑定 Promise 缓存（resolve 为 taskId；**失败不缓存**，等下次重试）
     const sessionBind = new Map();
     /** 见过的 agent（sessionId → agent）：Hub 重连后据此补绑定（§5.6） */
@@ -276,26 +341,33 @@ export function apply(ctx, config) {
     /** 会话绑定（幂等；成功结果缓存，失败/异常**删除缓存**以便重试）。 */
     const startBinding = (agent) => {
       const sessionId = sessionIdOf(agent);
-      if (!sessionId || !cfg.taskId) return Promise.resolve('');
+      if (!sessionId || (!configuredTask && !cfg.workspaceRegistration)) return Promise.resolve('');
       knownAgents.set(sessionId, agent);
       if (sessionBind.has(sessionId)) return sessionBind.get(sessionId);
       const title = agent?.session?.title;
-      const pending = rest
-        .bindSession(sessionId, cfg.taskId, {
+      const fields = {
           clientOs: cfg.clientOs,
           workspaceRoot: cfg.workspaceRoot,
           host: cfg.host,
           runtimeId,
           ...(typeof title === 'string' && title.trim() ? { conversationTitle: title.trim().slice(0, 160) } : {}),
-        })
+      };
+      const pending = (configuredTask
+        ? rest.bindSession(sessionId, configuredTask, fields)
+        : rest.registerWorkspace(sessionId, fields))
         .then((res) => {
           if (res.ok) {
-            log('info', `[agentguard] 会话绑定成功 ${sessionId} -> ${cfg.taskId}`);
-            return cfg.taskId;
+            const taskId = configuredTask || res.taskId;
+            const firstRegistration = !registeredSessions.has(sessionId);
+            registeredSessions.add(sessionId);
+            if (cfg.workspaceRegistration && firstRegistration) observability.announceSession(agent, 'workspace');
+            log('info', `[agentguard] 会话绑定成功 ${sessionId} -> ${taskId}`);
+            return taskId;
           }
           // 失败不缓存：Hub 后启动/网络抖动恢复后可以重试
           sessionBind.delete(sessionId);
-          log('warn', `[agentguard] 会话绑定失败 ${sessionId}（保持未绑定，连接恢复后重试）`);
+          log('warn', configuredTask ? `[agentguard] 会话绑定失败 ${sessionId}` :
+            '[agentguard] 工作区等待确认。请检查控制台「待处理」，确认后重试操作。');
           return '';
         })
         .catch((err) => {
@@ -320,25 +392,24 @@ export function apply(ctx, config) {
 
     /** Hub 连上（含重连）后补绑定：覆盖"插件先启动、Hub 后启动"的场景。 */
     const rebindAll = () => {
-      if (!cfg.taskId) return;
       for (const a of liveAgents()) void startBinding(a);
       for (const agent of knownAgents.values()) void startBinding(agent);
     };
 
     // 等待会话绑定完成；未配置任务返回 ''（按未绑定处理，权威判定在 Hub）
     const ensureBound = async (sessionId) => {
-      if (!cfg.taskId) return '';
       const pending = sessionBind.get(sessionId);
-      if (pending === undefined) return '';
+      if (pending === undefined) {
+        const agent = knownAgents.get(sessionId) ?? liveAgents().find(item => sessionIdOf(item) === sessionId);
+        return agent ? await startBinding(agent) : '';
+      }
       return await pending;
     };
 
     // 新会话建立时绑定
-    const disposeBind = cfg.taskId
-      ? ctx.on('agent/created', ({ agent }) => {
-          void startBinding(agent);
-        })
-      : () => {};
+    const disposeBind = ctx.on('agent/created', ({ agent }) => {
+      void startBinding(agent);
+    });
 
     // Hub 每次握手成功（首次 / 重连）都补一次绑定，避免"Hub 后启动 → 永远未绑定"
     const offReady = hub.on('ready', rebindAll);
@@ -350,26 +421,23 @@ export function apply(ctx, config) {
     commandPolicy.start();
 
     // 插件可能在**会话中途**启用，`agent/created` 不会重放；这里给既有 agent 补绑定
-    if (cfg.taskId) {
-      const live = liveAgents();
-      for (const a of live) void startBinding(a);
-      if (live.length > 0) log('info', `[agentguard] 已为 ${live.length} 个既有会话补发起绑定`);
-    } else {
-      log('warn', '[agentguard] 未配置 taskId：不做会话绑定，文件裁决交由 Hub（会 deny 未绑定会话）');
-    }
+    const live = liveAgents();
+    for (const a of live) void startBinding(a);
+    if (live.length > 0) log('info', `[agentguard] 已为 ${live.length} 个既有会话补发起绑定`);
 
     const intercept = installIntercept(ctx, hub, rest, {
       logger: log,
       sessionIdOf,
       ensureBoundOf: ensureBound,
-      runtimeId: cfg.taskId ? runtimeId : undefined,
+      runtimeId: configuredTask || cfg.workspaceRegistration ? runtimeId : undefined,
+      requireWorkspaceApproval: cfg.workspaceRegistration,
       // B15：命令类**默认纳管**（工具名级）；B07：ask 走停等
       guardCommands: guardCommandsOf,
       commandGuardList: commandGuardListOf,
       // B17f：三态词表（服务端优先/本地兜底）——与观测层同一份快照
       commandPolicy: commandPolicyOf,
       // AC11：Hub 不可达时命令类按本地策略兜底
-      offlineFallback: cfg.offlineFallback,
+      offlineFallback: !cfg.workspaceRegistration && cfg.offlineFallback,
       requireBinding: cfg.requireBinding,
       timeoutMs: cfg.permitTimeoutMs,
       // B07：审批停等（宿主 approval seam > answerer > Hub 轮询，超时收口）
@@ -392,9 +460,20 @@ export function apply(ctx, config) {
       + `commandPolicy=${commandPolicy.current().source}/${commandPolicy.current().version} `
       + `approvalWait=${Math.round(cfg.approvalWaitMs / 1000)}s hostApproval=${cfg.hostApproval}`,
     );
+    // T16/T22 声明与能力：启动即可见"本端数据源策略 / 快照 / 回滚写回"是否开启，
+    // 便于真机与联调直接核对，避免"声明一套、跑另一套"。
+    log(
+      'info',
+      `[agentguard] 安全加固声明：report_body=${reportBody}（来源 ${cfg.reportBodySource}）`
+      + ` snapshot=${cfg.reportSnapshots ? `on（≤${cfg.snapshotMaxBytes}B）` : 'off'}`
+      + ` rollbackRestore=${cfg.rollbackRestore ? 'on' : 'off'}`
+      + `（requireTrigger=${cfg.rollbackRequireTrigger ? 'on' : 'off'}）`,
+    );
     return () => {
       log('info', '[agentguard] 插件卸载中');
+      instructionHandler = null;
       intercept.dispose();
+      rollback.dispose();
       commandPolicy.stop();
       if (typeof disposeBind === 'function') disposeBind();
       if (typeof offReady === 'function') offReady();
@@ -411,8 +490,11 @@ export function apply(ctx, config) {
     install();
   }
 
-  // 便于测试/排障：不参与契约，只是把实例挂到上下文上
-  return { hub, baseSessionId };
+  // 便于测试/排障：不参与契约，只是把实例挂到上下文上。
+  // `runtimeId` 一并暴露：绑定/许可帧都带它，服务端据此判定"Agent 进程是否已更换"；
+  // 测试里若绕过本文件直接装配 intercept，必须传同一个值，否则许可会被服务端按
+  // `E_SESSION_RUNTIME` 拒掉（这不是被测行为）。
+  return { hub, baseSessionId, runtimeId };
 }
 
 export default apply;

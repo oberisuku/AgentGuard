@@ -10,13 +10,15 @@
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .auth import Principal
+from .auth import Principal, allow_message_body
 from .lease import LeasePathError, LeaseStore, canonical_lease_key
 from .pathutil import PathError, resolve_path_context
 from .models import AgentSource, Event, EventType
@@ -52,6 +54,9 @@ class HubManager:
         # F-011 / M4：hello 声明的能力；服务端发指令前据此判断能否真正执行。
         self.conn_caps: dict[str, dict] = {}
         self.conn_diagnostics: dict[str, dict] = {}
+        self.connection_ids: dict[WebSocket, str] = {}
+        self.rollback_waiters: dict[str, tuple[WebSocket, asyncio.Future]] = {}
+        self.rollback_reports: OrderedDict[str, tuple[str, str, str, str]] = OrderedDict()
 
     async def handle(self, websocket: WebSocket) -> None:
         """WebSocket 端点。先校验 query token，再等 hello 握手。"""
@@ -75,6 +80,7 @@ class HubManager:
             return
 
         agent = first.get("agent", "unknown")
+        self.connection_ids[websocket] = uuid.uuid4().hex
         self.conns[agent] = websocket
         self.conn_principal[agent] = principal
         # 记录 hello 声明的路径上下文；缺 client_os 时在 hello_ack 里提示升级。
@@ -93,19 +99,21 @@ class HubManager:
         try:
             await websocket.send_json({
                 "type": "hello_ack", "ok": True, "hub_version": "0.1.0", "policy": "fail-closed",
+                "report_body_allowed": allow_message_body.get(),
                 "required_fields": [] if first.get("client_os") else ["client_os"],
             })
             while True:
                 msg = await websocket.receive_json()
                 await self._dispatch(agent, websocket, msg, principal=principal,
                                      connection_path=connection_path)
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, OSError):
             pass
         finally:
             self._unregister(agent, websocket)
 
     def _unregister(self, agent: str, websocket: WebSocket) -> None:
         """断开清理：仅当当前登记连接即本实例时才清理（旧连接不删新连接，修复③）。"""
+        self.connection_ids.pop(websocket, None)
         if self.conns.get(agent) is websocket:
             self.conns.pop(agent, None)
             self.conn_principal.pop(agent, None)
@@ -141,9 +149,27 @@ class HubManager:
             # F-015：非法帧只回 event_ack 失败，不关闭连接；合法帧处理完必回执。
             try:
                 ev = Event(**msg["event"])
+                if ev.agent == _to_agent(agent):
+                    ev._connection_id = self.connection_ids.get(ws)
                 ev._principal = principal if connection_path is not None else self.conn_principal.get(agent)
+                if ev.type == EventType.FILE_EDITED and ev.payload.get("rollback") is True:
+                    instruction_id = ev.payload.get("instruction_id")
+                    report = self.rollback_reports.get(instruction_id) if isinstance(instruction_id, str) else None
+                    if report and report[:3] == (ev._connection_id, ev.session_id, ev.payload.get("operation_id")):
+                        self.rollback_reports.pop(instruction_id)
+                        ev.type = EventType.ROLLBACK_RESULT
+                        ev.payload["path"] = report[3]
                 self._note_session(agent, ws, ev.session_id)
                 result = await self.event_handler(ev)
+            except Exception as e:  # noqa: BLE001
+                await ws.send_json({
+                    "type": "event_ack",
+                    "event_id": msg.get("event_id"),
+                    "ok": False,
+                    "error_code": "E_EVENT_INVALID",
+                    "reason": str(e)[:200],
+                })
+            else:
                 # 命中熔断：主动下发 pause 指令（插件据此在动作边界暂停）
                 if result.get("action") == "freeze":
                     await self._send_instruction(
@@ -154,14 +180,6 @@ class HubManager:
                     "ok": True,
                     "verdict": result.get("verdict"),
                     "reason": result.get("reason", ""),
-                })
-            except Exception as e:  # noqa: BLE001
-                await ws.send_json({
-                    "type": "event_ack",
-                    "event_id": msg.get("event_id"),
-                    "ok": False,
-                    "error_code": "E_EVENT_INVALID",
-                    "reason": str(e)[:200],
                 })
 
         elif t == "permit_request":
@@ -209,6 +227,9 @@ class HubManager:
                 call_id = msg.get("call_id")
                 if isinstance(call_id, str) and 0 < len(call_id) <= 256:
                     payload["call_id"] = call_id
+                operation_id = msg.get("operation_id")
+                if isinstance(operation_id, str) and 0 < len(operation_id) <= 256:
+                    payload["operation_id"] = operation_id
                 if "operation" in msg:
                     payload["operation"] = msg["operation"]
                 ev = Event(
@@ -308,10 +329,16 @@ class HubManager:
             self.lease.renew_owner(msg.get("session_id", agent), int(msg.get("ttl_ms", 0)))
 
         elif t == "instruction_ack":
+            instruction_id = str(msg.get("instruction_id") or "")
+            waiter = self.rollback_waiters.get(instruction_id)
+            if waiter is not None:
+                expected_socket, future = waiter
+                if expected_socket is ws and not future.done():
+                    future.set_result(msg)
+                return
             # F-011：回执必须更新状态；未知 id 只记 orphan 审计，不关闭连接。
             if self.instruction_store is None:
                 return
-            instruction_id = str(msg.get("instruction_id") or "")
             state = "executed" if bool(msg.get("ok")) else "failed"
             outcome = await self.instruction_store.finalize_instruction(
                 instruction_id, state,
@@ -330,6 +357,40 @@ class HubManager:
             "action": action, "scope": scope, "args": args,
         })
         return True
+
+    async def restore_snapshot(self, agent, connection_id, args):
+        ws = self.conns.get(agent)
+        if (ws is None or self.connection_ids.get(ws) != connection_id
+                or self.capabilities(agent).get("rollback") is not True):
+            return {"result": "failed", "reason": "原宿主连接不可用，或宿主未声明安全写回能力。"}
+        instruction_id = uuid.uuid4().hex
+        self.rollback_reports[instruction_id] = (
+            connection_id, args["session_id"], args["operation_id"], args["path"],
+        )
+        if len(self.rollback_reports) > 256:
+            self.rollback_reports.popitem(last=False)
+        future = asyncio.get_running_loop().create_future()
+        self.rollback_waiters[instruction_id] = (ws, future)
+        try:
+            async def exchange():
+                await self._send_instruction(ws, "rollback_restore", "operation", args, instruction_id)
+                return await future
+
+            reply = await asyncio.wait_for(exchange(), timeout=10)
+        except (TimeoutError, asyncio.TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+            return {"result": "unconfirmed", "reason": "未收到已验证的宿主回执，请核对文件实际状态。"}
+        finally:
+            self.rollback_waiters.pop(instruction_id, None)
+        if reply.get("operation_id") != args["operation_id"]:
+            return {"result": "unconfirmed", "reason": "宿主回执的操作标识不匹配。"}
+        if reply.get("result") == "conflict":
+            return {"result": "conflict", "reason": "宿主当前文件与预期摘要不一致。",
+                    "error_code": "E_ROLLBACK_CONFLICT"}
+        if reply.get("ok") is True:
+            if reply.get("result") == "success" and reply.get("content_digest") == args["content_digest"]:
+                return {"result": "success", "noop": reply.get("noop") is True}
+            return {"result": "unconfirmed", "reason": "宿主回报的写回摘要与快照不一致。"}
+        return {"result": "failed", "reason": "宿主报告写回失败。"}
 
     def capabilities(self, agent: str) -> dict:
         """返回 hello 声明的能力；没有声明返回空字典（按不支持处理）。"""

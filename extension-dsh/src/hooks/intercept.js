@@ -22,9 +22,16 @@
  *       批准→回写授权+重放 permit 继续；拒绝→终止；超时→`E_APPROVAL_TIMEOUT` 不放行。
  *   - **绑定校验改为显式开关**（`requireBinding`，默认 false）：任务绑定的权威判定在
  *     Hub（未绑定 → deny + 原因），插件不自行发明拒绝（2026-12-08 实测事故）。
+ *   - **T21 操作账本（本轮）**：许可段 `permit_request` 与观测段/结果段共用同一
+ *     `operation_id`（`call_id` 或稳定标识）；工具**被拦下时如实上报**
+ *     `tool_result{state:"not_executed"}`——宿主不会为被拦的工具派发 `tools/result`，
+ *     不上报就只能算"结果未知"，绝不能让它看起来像成功。
+ *   - **T22 写前快照**：快照采集在 A 档观测层（`fs_write_intent`）完成，本层**不改写行为**；
+ *     回滚写回由 `rollback.js` 在收到服务端下发时执行。
  */
 
 import { DEFAULT_COMMAND_TOOLS, EVENT_TYPE, isCommandTool } from '../protocol.js';
+import { EXEC_STATE, markResultReported, operationIdOf } from '../operation.js';
 import { randomUUID } from 'node:crypto';
 
 import { extractPath, resolveOperation } from './observability.js';
@@ -172,11 +179,12 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    *
    * B17f：命令类额外透传三态特征（`command_guard/in_guard_list/risk_tokens_version/parsed`）
    * 与 `callId`——否则服务端只看到 `destructive/risk_tokens`，无法做三态归类（`design.md` 6.6.2）。
+   * T21：许可段携带 `operation_id`（与观测段/执行结果段同值），服务端据此归并三段账本。
    *
    * @returns {Promise<{decision: string, reason: string, errorCode: string|null, approvalId?: string|null}>}
    */
   const askPermit = async ({
-    sessionId, agent, tool, path, operation, args, signal, callId,
+    sessionId, agent, tool, path, operation, args, signal, callId, operationId,
     destructive, riskTokens, softRiskTokens, commandGuard, inGuardList, riskTokensVersion, parsed,
   }) => {
     try {
@@ -190,6 +198,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         timeoutMs,
         signal,
         ...(callId ? { callId } : {}),
+        ...(operationId ? { operationId } : {}),
         ...(destructive !== undefined ? { destructive } : {}),
         ...(Array.isArray(riskTokens) ? { riskTokens } : {}),
         ...(Array.isArray(softRiskTokens) ? { softRiskTokens } : {}),
@@ -208,6 +217,38 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     }
   };
 
+  /**
+   * T21：如实上报"**未执行**"的执行结果段。
+   *
+   * 为什么必须有：工具被 deny/拒绝/超时/取消/本地 fail-closed 拦下时，宿主**不会**派发
+   * `tools/result`；若我们什么都不报，服务端账本只能落"结果未知"，看起来像"可能生效了"。
+   * 这里补一条 `tool_result{state:'not_executed'}`，并附上原因/错误码/触发分支。
+   *
+   * 只报一次：同一 `exec` 后续即便偶发派发 `tools/result`，也不会被改写成 success
+   * （`markResultReported` 是两侧共用的账）。
+   *
+   * @param {object} c      拦截上下文（需带 `exec`/`operationId`/`tool`/`path`/`agent`）
+   * @param {object} [extra] 附加字段（by/reason/error_code/decision/tool_level…）
+   */
+  const reportNotExecuted = (c, extra = {}) => {
+    try {
+      if (!c || !markResultReported(c.exec)) return;
+      const operationId = c.operationId ?? operationIdOf(c.exec);
+      reportEvent(EVENT_TYPE.TOOL_RESULT, {
+        tool: c.tool ?? 'unknown',
+        ok: false,
+        state: EXEC_STATE.NOT_EXECUTED,
+        ...(operationId ? { operation_id: operationId } : {}),
+        ...(c.callId ? { call_id: String(c.callId) } : {}),
+        ...(c.path ? { target: c.path } : {}),
+        ...extra,
+      }, c.agent);
+    } catch (err) {
+      // 上报失败绝不能改变拦截结论（该拦的还是要拦）
+      log('warn', `[intercept] 未执行结果上报失败（不影响拦截结论）：${String(err)}`);
+    }
+  };
+
   const listener = async (exec, next) => {
     const tool = exec?.name ?? 'unknown';
     const agent = exec?.agent;
@@ -215,7 +256,14 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     const args = exec?.arguments;
     const signal = exec?.signal;
     const callId = exec?.callId;
-    if (opts.runtimeId) await ensureBoundOf(sessionId);
+    // T21：三段共用同一 operation_id（观测段已在 A 档用同一 exec 取过，值相同）
+    const operationId = operationIdOf(exec);
+    if (opts.runtimeId) {
+      const taskId = await ensureBoundOf(sessionId);
+      if (opts.requireWorkspaceApproval && !taskId) {
+        throw new Error('AgentGuard 工作区等待确认，请在网页控制台处理后重试。');
+      }
+    }
 
     // ---- 命令类：B15——只按**工具名**判定，名单可配置，默认开 --------------
     if (isCommandTool(tool, commandGuardListOf())) {
@@ -238,6 +286,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
           args,
           signal,
           callId,
+          operationId,
           destructive: risk.destructive,
           riskTokens: risk.risk_tokens,
           softRiskTokens: risk.soft_risk_tokens,
@@ -250,18 +299,38 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         if (offlineFallback && isOfflineError(err)) {
           // AC11：Hub 不可达 → 按本地策略兜底（deny / allow / 本地人工审批），并标注 offline_fallback
           return await handleOfflineCommand(err, {
-            agent, sessionId, tool, args, signal, callId, next, risk,
+            agent, sessionId, tool, args, signal, callId, next, risk, exec, operationId,
           });
         }
         notify(commandReminderText({
           tool, risk, guardOn: true, decision: 'deny（Hub 不可达，fail-closed）',
         }));
+        reportNotExecuted({
+          agent, tool, path: '', callId, exec, operationId,
+        }, {
+          by: 'hub_unreachable',
+          error_code: err?.code ?? 'ERROR',
+          reason: String(err?.message ?? err),
+          tool_level: true,
+        });
         throw err;
       }
       let decided;
       try {
         decided = await applyDecision(perm, {
-          agent, sessionId, tool, path: '', operation: null, args, signal, callId, next, isCommand: true, risk,
+          agent,
+          sessionId,
+          tool,
+          path: '',
+          operation: null,
+          args,
+          signal,
+          callId,
+          operationId,
+          exec,
+          next,
+          isCommand: true,
+          risk,
         });
       } catch (err) {
         // 被拦（deny/拒绝/超时）：提醒同样要给，否则用户不知道为什么没执行
@@ -278,9 +347,9 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     const operation = resolveOperation(tool);
     if (!operation) {
       if (!opts.runtimeId) return next();
-      const perm = await askPermit({ sessionId, agent, tool, args, signal, callId });
+      const perm = await askPermit({ sessionId, agent, tool, args, signal, callId, operationId });
       return (await applyDecision(perm, {
-        agent, sessionId, tool, path: '', args, signal, callId, next, isCommand: true,
+        agent, sessionId, tool, path: '', args, signal, callId, operationId, exec, next, isCommand: true,
       })).value;
     }
 
@@ -288,6 +357,11 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     if (!path && !opts.runtimeId) {
       // F-018：不发空 path permit；本地拒绝（事件侧已由 observability 报 path_missing）
       log('warn', `[intercept] ${tool} 缺少路径参数，按 fail-closed 本地拒绝`);
+      reportNotExecuted({
+        agent, tool, path: '', callId, exec, operationId,
+      }, {
+        by: 'local_fail_closed', error_code: 'E_PATH_MISSING', reason: 'path 缺失，本地 fail-closed',
+      });
       throw new Error('AgentGuard 拒绝：无法确定操作路径（path 缺失，fail-closed）');
     }
 
@@ -295,15 +369,33 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     if (requireBinding) {
       const taskId = await ensureBoundOf(sessionId);
       if (!taskId) {
+        reportNotExecuted({
+          agent, tool, path, callId, exec, operationId,
+        }, {
+          by: 'local_fail_closed',
+          error_code: 'E_UNBOUND_SESSION',
+          reason: '会话未绑定任务（requireBinding=true）',
+        });
         throw new Error('AgentGuard 会话未绑定任务（requireBinding=true，fail-closed），拒绝文件操作');
       }
     }
 
     const perm = await askPermit({
-      sessionId, agent, tool, path, operation, args, signal, callId,
+      sessionId, agent, tool, path, operation, args, signal, callId, operationId,
     });
     return (await applyDecision(perm, {
-      agent, sessionId, tool, path, operation, args, signal, callId, next, isCommand: false,
+      agent,
+      sessionId,
+      tool,
+      path,
+      operation,
+      args,
+      signal,
+      callId,
+      operationId,
+      exec,
+      next,
+      isCommand: false,
     })).value;
   };
 
@@ -314,20 +406,38 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    * 返回值：`{decision: 'allow'|'deny', value}`；被拦时抛错（waterfall 语义要求）。
    */
   const applyDecision = async (perm, c) => {
-    const { sessionId, tool, path, agent } = c;
+    const { sessionId, tool, path, agent, operationId } = c;
     if (perm.decision === 'allow') {
       reportEvent(EVENT_TYPE.APPROVAL_DECIDED, {
-        decision: 'allow', tool, by: 'hub', ...(path ? { path } : {}),
+        decision: 'allow',
+        tool,
+        by: 'hub',
+        ...(path ? { path } : {}),
+        ...(operationId ? { operation_id: operationId } : {}),
       }, agent);
       const value = await c.next();
       return { decision: 'allow', value };
     }
 
     if (perm.decision === 'deny' || perm.decision === 'cancel') {
+      // T21：被 Hub 熔断 → 工具未执行，结果段必须如实（不能留"结果未知"给服务端猜）
+      reportNotExecuted(c, {
+        by: 'hub',
+        decision: perm.decision,
+        reason: perm.reason ?? '',
+        ...(perm.errorCode ? { error_code: perm.errorCode } : {}),
+        ...(c.isCommand ? { tool_level: true } : {}),
+      });
       throw new Error(`AgentGuard 熔断：${perm.reason}`);
     }
 
     if (perm.decision !== 'ask') {
+      reportNotExecuted(c, {
+        by: 'hub',
+        decision: String(perm.decision),
+        reason: `未知许可决策：${String(perm.decision)}`,
+        error_code: 'E_PERMIT_UNKNOWN_DECISION',
+      });
       throw new Error(`AgentGuard 未知许可决策：${String(perm.decision)}`);
     }
     return await handleAsk(perm, c);
@@ -347,7 +457,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    */
   const handleOfflineCommand = async (err, c) => {
     const {
-      agent, sessionId, tool, args, signal, callId, next, risk,
+      agent, sessionId, tool, args, signal, callId, next, risk, exec, operationId,
     } = c;
     const local = analyzeCommand(args, commandPolicyOf());
     const errorCode = err?.code ?? 'ERROR';
@@ -360,11 +470,23 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       error_code: errorCode,
       risk_tokens: risk?.risk_tokens ?? [],
       risk_tokens_version: risk?.risk_tokens_version,
+      ...(operationId ? { operation_id: operationId } : {}),
       ...payload,
     }, agent);
 
     if (local.localDecision === 'deny') {
       emit({ decision: 'deny', by: 'offline_fallback', reason: note });
+      // T21：离线兜底拒绝同样"未执行"，结果段如实上报（by 标 offline_fallback）
+      reportNotExecuted({
+        agent, tool, path: '', callId, exec, operationId,
+      }, {
+        by: 'offline_fallback',
+        decision: 'deny',
+        error_code: errorCode,
+        reason: note,
+        tool_level: true,
+        offline_fallback: true,
+      });
       notify(`[AgentGuard] 离线兜底：拒绝 ${tool}（${local.basis}；Hub 不可达，高危命令不放行）`);
       throw new Error(`AgentGuard 熔断（离线兜底，Hub 不可达）：${note}`);
     }
@@ -377,8 +499,19 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     return (await handleAsk({
       decision: 'ask', reason: note, approvalId: null,
     }, {
-      agent, sessionId, tool, path: '', operation: null, args, signal, callId, next,
-      isCommand: true, offline: true,
+      agent,
+      sessionId,
+      tool,
+      path: '',
+      operation: null,
+      args,
+      signal,
+      callId,
+      operationId,
+      exec,
+      next,
+      isCommand: true,
+      offline: true,
     })).value;
   };
 
@@ -433,7 +566,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    */
   const handleAsk = async (perm, c) => {
     const {
-      agent, sessionId, tool, path, operation, args, signal, callId, next, isCommand,
+      agent, sessionId, tool, path, operation, args, signal, callId, next, isCommand, operationId,
     } = c;
     const approvalId = perm.approvalId ?? null;
     // AC11：离线兜底的本地审批（没有 Hub 参与），审计里要能区分
@@ -446,6 +579,8 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       ...(path ? { path } : {}),
       ...(operation ? { operation } : {}),
       ...(approvalId ? { approval_id: approvalId } : {}),
+      // T21：审批段与观测/结果段同一条 operation_id
+      ...(operationId ? { operation_id: operationId } : {}),
       // B07：如实标注"停等中"，便于审计区分旧版"立即拒绝"
       waiting: true,
       wait_timeout_ms: approvalWaitMs,
@@ -461,6 +596,11 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       taskId = await ensureBoundOf(sessionId);
       if (!approvalId) {
         if (!taskId) {
+          reportNotExecuted(c, {
+            by: 'unbound',
+            error_code: 'E_UNBOUND_SESSION',
+            reason: '需要人工授权但会话未绑定任务，无法申请追加授权',
+          });
           throw new Error(`AgentGuard 需要人工授权，但会话未绑定任务，无法申请追加授权：${perm.reason}`);
         }
         try {
@@ -472,6 +612,11 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
             reason: perm.reason,
           });
         } catch (err) {
+          reportNotExecuted(c, {
+            by: 'authorization_failed',
+            error_code: 'E_AUTHORIZATION_FAILED',
+            reason: String(err?.message ?? err),
+          });
           throw new Error(`AgentGuard 追加授权失败：${String(err)}`);
         }
       }
@@ -526,7 +671,13 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
             error_code: confirmed.error_code,
             reason: confirmed.reason,
             ...(path ? { path } : {}),
+            ...(operationId ? { operation_id: operationId } : {}),
           }, agent);
+          reportNotExecuted(c, {
+            by: 'confirm_failed',
+            error_code: confirmed.error_code,
+            reason: confirmed.reason,
+          });
           const err = new Error(
             `AgentGuard 授权确认失败（${confirmed.error_code}，工具未执行）：${confirmed.reason}`,
           );
@@ -548,6 +699,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
             args,
             signal,
             callId,
+            operationId,
             destructive: c.risk?.destructive,
             riskTokens: c.risk?.risk_tokens,
             softRiskTokens: c.risk?.soft_risk_tokens,
@@ -557,6 +709,13 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
             parsed: c.risk?.parsed,
           });
           if (replay.decision !== 'allow') {
+            reportNotExecuted(c, {
+              by: 'replay_denied',
+              decision: replay.decision,
+              reason: `审批已通过但命令重放未放行：${replay.reason}`,
+              error_code: 'E_REPLAY_NOT_ALLOWED',
+              tool_level: true,
+            });
             throw new Error(`AgentGuard 审批已通过，但命令重放未放行：${replay.reason}`);
           }
           contextInjected = injectApprovalNotice(agent, {
@@ -573,6 +732,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
           tool_level: true,
           ...(approvalId ? { approval_id: approvalId } : {}),
           ...(approvalId ? { context_injected: contextInjected } : {}),
+          ...(operationId ? { operation_id: operationId } : {}),
           ...offlineTag,
         }, agent);
         const value = await next();
@@ -580,25 +740,36 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       }
       if (!path) {
         reportEvent(EVENT_TYPE.APPROVAL_DECIDED, {
-          decision: 'allow', tool, by: decision.by ?? 'user', tool_level: true, ...offlineTag,
+          decision: 'allow',
+          tool,
+          by: decision.by ?? 'user',
+          tool_level: true,
+          ...(operationId ? { operation_id: operationId } : {}),
+          ...offlineTag,
         }, agent);
         const value = await next();
         return { decision: 'allow', value };
       }
       // 文件类：重放裁决，确认授权真的生效（不把"批准"当"放行"）
       let replay = await askPermit({
-        sessionId, agent, tool, path, operation, args, signal, callId,
+        sessionId, agent, tool, path, operation, args, signal, callId, operationId,
       });
       if (replay.decision !== 'allow' && replay.decision === 'ask' && authId !== null && decision.by === 'hub') {
         // 远程已批准但授权还没回写（B05 未交付时的兼容补救）：补一次 confirm 再重放
         const confirmed = await rest.confirmAuthorization(taskId, authId, 'confirm', confirmedBy);
         if (confirmed.ok) {
           replay = await askPermit({
-            sessionId, agent, tool, path, operation, args, signal, callId,
+            sessionId, agent, tool, path, operation, args, signal, callId, operationId,
           });
         }
       }
       if (replay.decision !== 'allow') {
+        reportNotExecuted(c, {
+          by: 'replay_denied',
+          decision: replay.decision,
+          reason: `审批已通过但重放裁决未放行：${replay.reason}`,
+          error_code: 'E_REPLAY_NOT_ALLOWED',
+        });
         throw new Error(`AgentGuard 审批已通过，但重放裁决未放行：${replay.reason}`);
       }
       // TC-C2/C5：审批单（Hub）批准的文件操作同样注入"已审批 + 编号"，避免回复误称无需审批
@@ -611,6 +782,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         by: decision.by ?? 'user',
         ...(path ? { path } : {}),
         ...(approvalId ? { approval_id: approvalId, context_injected: fileInjected } : {}),
+        ...(operationId ? { operation_id: operationId } : {}),
       }, agent);
       const value = await next();
       return { decision: 'allow', value };
@@ -626,15 +798,26 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
           by: rejected.ok ? (decision.by ?? 'user') : 'confirm_failed',
           ...(rejected.ok ? {} : { error_code: rejected.error_code, reason: rejected.reason }),
           ...(path ? { path } : {}),
+          ...(operationId ? { operation_id: operationId } : {}),
           ...(decision.reason ? { reject_reason: decision.reason } : {}),
         }, agent);
       } else {
         reportEvent(EVENT_TYPE.APPROVAL_DECIDED, {
-          decision: 'reject', tool, by: decision.by ?? 'user', ...(path ? { path } : {}),
+          decision: 'reject',
+          tool,
+          by: decision.by ?? 'user',
+          ...(path ? { path } : {}),
+          ...(operationId ? { operation_id: operationId } : {}),
           ...(decision.reason ? { reject_reason: decision.reason } : {}),
           ...offlineTag,
         }, agent);
       }
+      reportNotExecuted(c, {
+        by: decision.by ?? 'user',
+        decision: 'reject',
+        reason: decision.reason || perm.reason || '审批被拒绝',
+        ...offlineTag,
+      });
       throw new Error(`AgentGuard 审批被拒绝：${decision.reason || perm.reason}`);
     }
 
@@ -645,8 +828,14 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         by: 'cancelled',
         error_code: E_APPROVAL_CANCELLED,
         ...(path ? { path } : {}),
+        ...(operationId ? { operation_id: operationId } : {}),
         ...offlineTag,
       }, agent);
+      reportNotExecuted(c, {
+        by: 'cancelled',
+        error_code: E_APPROVAL_CANCELLED,
+        reason: decision.reason ?? '审批已取消',
+      });
       const err = new Error(`AgentGuard 审批已取消（工具未执行）：${decision.reason ?? ''}`.trim());
       err.code = E_APPROVAL_CANCELLED;
       throw err;
@@ -660,8 +849,14 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       error_code: E_APPROVAL_TIMEOUT,
       ...(approvalId ? { approval_id: approvalId } : {}),
       ...(path ? { path } : {}),
+      ...(operationId ? { operation_id: operationId } : {}),
       ...offlineTag,
     }, agent);
+    reportNotExecuted(c, {
+      by: 'timeout',
+      error_code: E_APPROVAL_TIMEOUT,
+      reason: decision.reason ?? '审批超时未获批准',
+    });
     notify(`[AgentGuard] 审批超时（${E_APPROVAL_TIMEOUT}，工具未执行）：${decision.reason ?? ''}`.trim());
     const err = new Error(
       `AgentGuard 审批超时（${E_APPROVAL_TIMEOUT}，默认不放行，工具未执行）：${decision.reason ?? ''}`.trim(),

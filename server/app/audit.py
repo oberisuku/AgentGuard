@@ -321,8 +321,14 @@ class AuditStore:
 
             from .review_presets import SCHEMA as review_presets_schema
 
+            from .integrity import REPORTING_SCHEMA
+            from .operations import SCHEMA as operation_schema
+            from .semantic_alerts import SCHEMA as semantic_schema
+            from .file_rollbacks import SCHEMA as rollback_schema
+
             await db.executescript(_SCHEMA + review_schema + policy_schema + preference_schema
-                                   + suggestion_schema + review_presets_schema)
+                                   + suggestion_schema + review_presets_schema + REPORTING_SCHEMA
+                                   + operation_schema + semantic_schema + rollback_schema)
             await db.execute('BEGIN IMMEDIATE')
             if 'audit_id' in await _column_names(db, 'denied_resolutions'):
                 await db.execute('ALTER TABLE denied_resolutions RENAME TO denied_resolutions_legacy')
@@ -470,10 +476,12 @@ class AuditStore:
 
     async def apply_event(self, ev, verdict, admitted: bool, audit_rec,
                           tree_json: str | None = None, *,
+                          authorization_id: int | None = None,
                           one_time_authorization_id: int | None = None,
                           command_approval: tuple[int, int] | None = None,
                           once_preference_id: int | None = None,
-                          managed_suggestion_id: int | None = None) -> tuple[int, bool]:
+                          managed_suggestion_id: int | None = None,
+                          alignment: dict | None = None) -> tuple[int, bool]:
         """单事务写入：events + admitted + head + audit + snapshot（F-010）。
 
         返回 ``(event_id, deduped)``：
@@ -555,11 +563,14 @@ class AuditStore:
                         await db.rollback()
                         raise MessageIdConflict(message_id, int(dup[0]))
 
+                from .file_rollbacks import record_evidence, without_snapshot_content
+
+                stored_payload = without_snapshot_content(ev)
                 cur = await db.execute(
                     "INSERT INTO events(session_id,agent,type,timestamp,payload,admitted,"
                     "client_os,workspace_root,message_id,event_id) VALUES(?,?,?,?,?,0,?,?,?,?)",
                     (ev.session_id, ev.agent.value, ev.type.value, ev.timestamp,
-                     json.dumps(ev.payload, ensure_ascii=False),
+                     json.dumps(stored_payload, ensure_ascii=False),
                      getattr(ev, "client_os", None),
                      getattr(ev, "workspace_root", None),
                      message_id or None, observation_key),
@@ -567,11 +578,17 @@ class AuditStore:
                 event_id = cur.lastrowid
 
                 # M7：缺 message_id 时服务端派生；串带落库行号，同秒同内容不碰撞。
+                derived = None
                 if not message_id and event_kind == "message_added":
                     derived = _derive_message_id(ev, event_id)
                     await db.execute(
                         "UPDATE events SET message_id=?, identity_source='server_derived' "
                         "WHERE id=?", (derived, event_id))
+
+                if verdict.value != "block" and (alignment is not None or event_kind == "session_start"):
+                    from .integrity import write_reporting
+
+                    await write_reporting(db, ev, event_id, message_id or derived, alignment)
 
                 if admitted:
                     await db.execute(
@@ -616,7 +633,7 @@ class AuditStore:
                     audit_rec.head_version = version
                     audit_rec.message_seq = seq
 
-                await db.execute(
+                audit_cursor = await db.execute(
                     "INSERT INTO audit_log(session_id,agent,type,timestamp,verdict,reason,"
                     "payload,merkle_root,task_id,permission_basis,authorization_source,"
                     "head_stage,head_version,root_version,message_seq,"
@@ -625,7 +642,7 @@ class AuditStore:
                     (audit_rec.session_id, audit_rec.agent.value,
                      audit_rec.type.value, audit_rec.timestamp,
                      audit_rec.verdict.value, audit_rec.reason,
-                     json.dumps(audit_rec.payload, ensure_ascii=False),
+                     json.dumps(without_snapshot_content(ev, audit_rec.payload), ensure_ascii=False),
                      audit_rec.merkle_root, audit_rec.task_id,
                      audit_rec.permission_basis,
                      audit_rec.authorization_source,
@@ -634,6 +651,19 @@ class AuditStore:
                      audit_rec.error_code, audit_rec.principal,
                      audit_rec.request_id, audit_rec.redacted, audit_rec.default_hit),
                 )
+                from .operations import write_evidence
+
+                await write_evidence(
+                    db, ev, event_id, audit_cursor.lastrowid, audit_rec,
+                    approval_id=command_approval[0] if command_approval else None,
+                    authorization_id=authorization_id,
+                )
+                await record_evidence(db, ev, event_id)
+                if admitted and settings.semantic_alerts_enabled:
+                    await db.execute(
+                        "INSERT INTO semantic_alerts(alert_id,session_id,related_message_id,at) VALUES(?,?,?,?)",
+                        (event_id, ev.session_id, message_id or derived, ev.timestamp),
+                    )
 
                 if admitted and tree_json is not None:
                     await db.execute(

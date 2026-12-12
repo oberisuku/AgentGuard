@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import type { SpaceProfile } from './space_profile.js';
 
 export function loadBuildVersion(): string {
   try {
@@ -11,7 +12,7 @@ export function loadBuildVersion(): string {
   }
 }
 
-export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string } = {}) {
+export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string } = {}, profile?: SpaceProfile | null) {
   const workspace = resolve(ctx.worktree || ctx.directory || process.cwd());
   const configPath = process.env.AGENTGUARD_CONFIG || join(workspace, '.agentguard.json');
   let file: Record<string, unknown> = {};
@@ -35,17 +36,28 @@ export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string }
   const key = createHash('sha256').update(JSON.stringify([host,
     clientOs === 'windows' ? workspaceRoot.toLowerCase() : workspaceRoot])).digest('hex').slice(0, 20);
   const sessionId = process.env.AGENTGUARD_SESSION?.trim() || value('sessionId') || `codearts-${key}`;
-  const taskId = process.env.AGENTGUARD_TASK?.trim() || value('taskId');
-  const token = process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN || 'dev-token-change-me';
-  const base = new URL(process.env.AGENTGUARD_URL || value('hubUrl') || 'http://127.0.0.1:8080');
+  const taskId = profile ? '' : process.env.AGENTGUARD_TASK?.trim() || value('taskId');
+  const token = profile?.token ?? (process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN || 'dev-token-change-me');
+  const base = new URL(profile?.origin ?? (process.env.AGENTGUARD_URL || value('hubUrl') || 'http://127.0.0.1:8080'));
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error('AgentGuard hubUrl 必须是无凭证的 HTTP(S) URL');
   }
   const baseUrl = base.href.replace(/\/$/, '');
-  const ws = new URL(process.env.AGENTGUARD_WS || `${baseUrl}/ws/agent`);
-  if (!process.env.AGENTGUARD_WS) ws.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  const explicitWs = profile ? undefined : process.env.AGENTGUARD_WS;
+  const ws = new URL(explicitWs || `${baseUrl}/ws/agent`);
+  if (!explicitWs) ws.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   if (!['ws:', 'wss:'].includes(ws.protocol)) throw new Error('AgentGuard WS URL 必须使用 ws 或 wss');
   ws.searchParams.set('token', token);
   const conversationTitle = (process.env.AGENTGUARD_CONVERSATION_TITLE?.trim() || value('conversationTitle')).slice(0, 160);
-  return { sessionId, taskId, conversationTitle, workspaceRoot, host, clientOs, token, baseUrl, wsUrl: ws.href };
+  // T16：正文上报开关（显式声明给服务端）。默认 true（保持 CodeArts 一直上报正文的现状）；
+  // 关闭后 message_added 只上报摘要，服务端据此把完整性等级降为"仅摘要不可完整重放"。
+  const asFlag = (v: unknown): boolean => v === true || v === 'true' || v === '1' || v === 'on' || v === 'yes';
+  const envBody = process.env.AGENTGUARD_REPORT_BODY?.trim().toLowerCase();
+  const fileBody = typeof file.reportBody === 'boolean'
+    ? file.reportBody
+    : (typeof file.reportBody === 'string' ? asFlag(file.reportBody) : undefined);
+  const reportBody = envBody !== undefined
+    ? !['0', 'false', 'off', 'no'].includes(envBody)
+    : (fileBody ?? true);
+  return { sessionId, taskId, conversationTitle, workspaceRoot, host, clientOs, token, baseUrl, wsUrl: ws.href, reportBody };
 }

@@ -9,6 +9,8 @@ HubClient.prototype.event = () => {};
 const bindings = [];
 RestClient.prototype.bindSession = async (id, task, fields) => bindings.push({ id, task, ...fields });
 process.env.AGENTGUARD_TASK = 'title-fixture';
+delete process.env.AGENTGUARD_CODEARTS_PROFILE;
+process.env.AGENTGUARD_EXEC_TOKEN = 'fixture-token';
 process.env.AGENTGUARD_CONVERSATION_TITLE = '旧工作区名';
 
 let finishLookup;

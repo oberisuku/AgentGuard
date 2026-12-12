@@ -24,7 +24,7 @@ class Socket:
         self.response = data
 
 
-async def permit(session_id, path, operation='write'):
+async def permit(session_id, path, operation='write', *, operation_id=None):
     ws = Socket()
     hub = HubManager('test-exec', main.process_event, LeaseStore())
     hub.conn_principal['codearts'] = auth.resolve_principal('test-exec')
@@ -32,6 +32,7 @@ async def permit(session_id, path, operation='write'):
         'type': 'permit_request', 'request_id': 'request-1', 'session_id': session_id,
         'tool': 'edit_file', 'path': path, 'operation': operation, 'client_os': 'windows',
         'workspace_root': 'C:/work',
+        'operation_id': operation_id,
     })
     return ws.response
 
@@ -75,7 +76,7 @@ def test_session_binding_and_approval_lifecycle(tmp_path, monkeypatch):
             assert missing.json()['detail']['missing'] == ['task_id']
             assert (await permit('unbound', 'note.txt'))['error_code'] == 'E_UNBOUND_SESSION'
 
-            response = await permit('chat-1', 'note.txt')
+            response = await permit('chat-1', 'note.txt', operation_id='write-note')
             assert response['decision'] == 'ask'
             assert response['request_id'] == 'request-1'
             approval_id = response['approval_id']
@@ -94,7 +95,11 @@ def test_session_binding_and_approval_lifecycle(tmp_path, monkeypatch):
             ])
             assert sorted(result.status_code for result in results) == [200, 409]
             assert (await api.get(path, headers=EXEC)).json()['state'] == 'Approved'
-            assert (await permit('chat-1', 'note.txt'))['decision'] == 'allow'
+            assert (await permit('chat-1', 'note.txt', operation_id='write-note'))['decision'] == 'allow'
+            ledger = (await api.get('/operations/write-note', headers=EXEC)).json()
+            assert ledger['permission']['approval_id'] == approval_id
+            assert ledger['permission']['approval_state'] == 'Approved'
+            assert ledger['retry_count'] == 1
             assert (await permit('chat-1', 'note.txt'))['decision'] == 'ask'
             assert len(await store.list_authorizations('t')) == 1
 

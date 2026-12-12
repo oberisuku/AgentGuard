@@ -52,6 +52,7 @@ class Decision:
     managed_suggestion_id: int | None = None
     once_preference_id: int | None = None
     default_hit: bool = False
+    authorization_id: int | None = None
 
 
 def _is_pure_relative(raw: str) -> bool:
@@ -148,6 +149,7 @@ class PermissionService:
                 return Decision(
                     "allow", basis=f"授权放行：{a['path']}",
                     authorization_source=a["source"], task_id=task_id,
+                    authorization_id=a.get("id"),
                     one_time_authorization_id=a["id"] if one_time else None,
                     managed_suggestion_id=a["id"] if (a.get("source") == "agent_suggestion"
                                                       and a.get("grant_scope") == "session") else None,

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
+from contextvars import ContextVar
 
 from .config import settings
 
@@ -29,6 +30,11 @@ class Principal:
     roles: frozenset[str]
     auth_mode: str
     allowed_sessions: frozenset[str] = frozenset()
+
+
+request_principal: ContextVar[tuple[str, Principal] | None] = ContextVar(
+    "request_principal", default=None)
+allow_message_body: ContextVar[bool] = ContextVar("allow_message_body", default=True)
 
 
 def _same_token(left: str, right: str) -> bool:
@@ -52,6 +58,11 @@ def resolve_principal(
     """
     if not token:
         return None
+
+    scoped = request_principal.get()
+    if scoped is not None:
+        expected, principal = scoped
+        return principal if _same_token(token, expected) else None
 
     mode = (auth_mode or settings.auth_mode or "single").strip().lower()
     if mode == "single":

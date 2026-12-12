@@ -52,6 +52,7 @@ class EventType(str, Enum):
     APPROVAL_ASKED = "approval_asked"
     APPROVAL_DECIDED = "approval_decided"
     AGENT_STATUS = "agent_status"
+    ROLLBACK_RESULT = "rollback_result"
 
 
 class AgentSource(str, Enum):
@@ -91,6 +92,7 @@ class Event(BaseModel):
     workspace_root: str | None = None
     _permit_request: bool = PrivateAttr(default=False)
     _principal: Principal | None = PrivateAttr(default=None)
+    _connection_id: str | None = PrivateAttr(default=None)
 
     @property
     def is_reminder(self) -> bool:

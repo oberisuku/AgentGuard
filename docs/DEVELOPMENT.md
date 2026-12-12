@@ -275,3 +275,56 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 - 真机隔离环境中确认原生审批后一次性授权被消费并成功写入样本。后续在 CodeArts 中切换两条历史聊天，左侧标题和严格度随之变化。一次执行凭证不匹配造成的绑定 401 已通过同步测试执行凭证并重载实例恢复。
 - 「最松」继续执行任务级规则。隔离样本的工作区为只读，所以文件写入仍需审批；验证被拒后放行时，使用有显式拒绝规则的目标。
 - 发布和验收使用同一版 Hub、执行 Hook 与 IDE 侧边栏。侧边栏包版本为 0.2.2，本地构建产物不入库。Web 测试令牌取自当轮本机连接文件，生产使用部署配置注入的管理令牌，详见 [Web 控制台访问令牌](../README.md#4-web-控制台访问令牌)。
+
+## [2026-12-11] DSH 插件安全加固上报侧（T15/T16/T21/T22/T23）
+
+- 提交时间：2026-12-11（本地，未提交；本轮只改 `extension-dsh/`）。
+- 人员：dsh（插件上报侧）；依赖 codex（`SX-15/SX-16/SX-21/SX-22`）与 codearts（`CA-*`）按同一契约联调。
+- 修改文件列表：
+  - 新增 `extension-dsh/src/operation.js`：三段共用的 `operation_id`（`call_id` 或按 `exec` 生成的稳定 id）+ 执行结果段"只报一次"的记账（`WeakSet`）。
+  - 新增 `extension-dsh/src/hooks/write_snapshot.js`：写前文件快照采集（只读、超限/二进制/目录/不可读如实标状态）与回滚写回（摘要自洽校验、冲突校验、读回复验、原子替换、幂等 noop、显式 remove）。
+  - 新增 `extension-dsh/src/hooks/rollback.js`：接收服务端 `rollback*` 指令并写回的唯一入口（要求 `triggered_by`；无指令零改动），回执带逐项结果，另发 `file_edited{rollback:true}` 审计事件。
+  - 修改 `src/hooks/observability.js`：`message_added` 改为上报**消息追加序号**（`sequence`，仅消息 +1）+ `source_seq` + `sequence_semantics`；`report_body` 声明进 `session_start`；观测段补 `operation_id/target/write_intent`；`fs_write_intent` 携带写前内容与 `content_digest`；`tool_result` 补 `operation_id/state/target`；新增 `reportToSession`。
+  - 修改 `src/hooks/intercept.js`：许可段/审批事件带同一 `operation_id`；所有"工具未执行"分支（Hub deny、拒绝、超时、取消、重放未放行、确认失败、离线兜底拒绝、未绑定、path 缺失）**如实补报** `tool_result{state:'not_executed'}`，且不伪造成功。
+  - 修改 `src/hub_client.js`：`hello` 增 `report_body` + `data_source{report_body,source}` 与 `capabilities.rollback/write_snapshot`；`permit_request` 增 `operation_id`；`instruction_ack` 支持逐项结果明细（`result/operation_id/path/content_digest/noop/removed`），未认领指令如实回能力不支持。
+  - 修改 `src/index.js`：新增配置 `reportSnapshots/snapshotMaxBytes/rollbackRestore/rollbackRequireTrigger` 与 `reportBodySource`；装配 `installRollback`（下行指令委派）；启动日志打印数据源/快照/回滚声明；`apply()` 返回值增 `runtimeId`（排障/测试用，非契约）；版本 `0.4.0`。
+  - 修改 `src/protocol.js`：新增 `REPORT_BODY` / `SEQUENCE_SEMANTICS` / `DATA_SOURCE_SOURCE` 常量。
+  - 新增 `extension-dsh/test/security_hardening.mjs`：离线自测（假 Hub + 假 WebSocket + 真文件）覆盖 T15/T16/T21/T22 全部字段与"零自动改动"红线。
+  - 修改 `extension-dsh/test/e2e_hub.mjs`：新增 `[7.8/8]` 安全加固字段断言；按服务端现行 `E_SESSION_RUNTIME` 门控与"所有工具都经许可、名单外不按命令纳管"对齐存量断言；兼容审批路径改用旧式会话验证。
+  - 修改 `extension-dsh/{README.md,cordis.patch.yml,package.json}`：字段口径/配置/测试命令/已知限制与版本号同步。
+  - 追加 `docs/handoff/COLLAB_LOG.md`（给 codex 的下发帧与落库口径、给 codearts 的字段对齐、回归证据与待办）。
+- 修改/增加的功能（本次采用的架构与成果）：
+  1. **序号语义（T15）**：把 `message_added.sequence` 从"宿主源事件序号"改为**消息追加序号**（每会话从 1 单调 +1，非消息事件不计数、重复消息不重复计数），源事件序号降级为 `source_seq`（仅追溯）。成果：e2e 在"3 条消息 + 工具/状态事件穿插"下 `sequence=1/2/3`、**未触发服务端 `E_SEQ_GAP`**。
+  2. **数据源策略（T16）**：`reportMessages` 开关与声明**同源**——`report_body=on/off` 同时出现在 `hello` 与 `session_start`，`message_added` 上再带一次；关态不发正文（不假装有数据），由服务端判"无数据不可验证"。
+  3. **操作账本（T21）**：以"同一次工具调用 = 同一 `operation_id`"为唯一线索，三段（观测/许可/结果）由插件侧统一；执行结果用 `state∈{success,fail,not_executed}`，**被拦也要如实报"未执行"**（宿主不会为被拦工具派发结果事件），并用 `WeakSet` 保证结果段只报一次、不被后续 `tools/result` 改写成成功。
+  4. **回滚（T22，跨机）**：写前在观测层**只读**采集目标文件内容并随 `fs_write_intent` 上传（服务端为快照主来源）；回滚写回抽成独立模块，**只认服务端 `rollback*` 下发**（无指令零改动），校验链为"内容↔摘要自洽 → 冲突前置摘要 → 写回 → 读回复验"，超限/二进制/冲突/缺触发主体一律不写；幂等 noop；新建文件只在显式 `remove:true` 时删除。
+  5. **语义判定输入（T23）**：消息流即判定输入，正文由 T16 开关决定；插件不新增判定逻辑。
+  6. **测试可复现**：新增离线自测（无 Hub 依赖）+ e2e 新增字段断言段；`node test/e2e_hub.mjs` 连续两次退出 0（隔离 DB + 本机 Hub），`approval_flow` / `consistency_matrix` 全绿。
+- 未验证 / 不宣称：
+  - **跨机回滚闭环未联调**（服务端 `SX-22` 候选/编排/下发未交付）：插件侧只验证了"上传快照 + 收到下发后写回并校验哈希"，不得宣称回滚链路已闭环。
+  - `report_body=off` 时服务端"降级不假通过"属 `SX-16`；插件只负责如实声明。
+  - 真机未复验（需重启 DSH 安装 0.4.0 后按批次 C 复跑）。
+  - 发现一个既有设计问题（**未改行为，记 COLLAB_LOG 待裁决**）：带 `runtime_id` 的会话在存在 Hub 审批单时 `hubRequired` 会跳过宿主审批 seam/终端 answerer，生产配置下人工在宿主点"批准"会被忽略直到 Hub 结论或超时。
+
+## [2026-12-11] Codex · Hub 与网页安全加固（T15、T16、T21、T22、T23）
+
+- **完整性**：Hub 在事件事务内保存消息序号对账和数据源声明。带 `sequence_semantics=message_append` 的报告按每个会话的上报端区分乱序与缺失，旧客户端标注序号语义降级。`/verify` 延续原有 Merkle 重放和鉴权，空根与仅摘要数据均返回降级且未通过。控制台展示等级、原因和双端策略不一致提示。
+- **操作账本**：观测、许可和执行结果分别入账，并引用原审计记录。许可关联现有审批单。查询依据这三段证据推导四态，缺少执行结果时保留未知，明确拒绝或取消时可判未执行。控制台支持展开证据与分页。
+- **文件回滚**：Hub 接收插件快照并按摘要校验，正文单独存储。回滚下发针对原上报 WebSocket，要求宿主声明写回能力并提供与同一文件关联的写后 SHA-256。控制台提供整串、勾选和管理员折叠的整会话双确认。回执须验证操作标识和恢复摘要，超时或重启记为未确认。勾选项和后续改动冲突时保留文件原样。通用 `/control` 拒绝回滚动作。
+- **回滚联调边界**：DSH 的样本工具结果仍需补报目标文件写后摘要。CodeArts 已有 HTTP 上传入口，安全写回仍需绑定到原宿主连接并对齐 `rollback_restore`、前置摘要校验和写后回执。原本不存在的文件需宿主提供带前置校验的删除能力。CodeArts Checkpoint 补充来源待宿主对接。真实 ECS 到宿主的回滚联调待上述证据齐备后验收。
+- **语义告警**：新入账消息由后台队列判定。网页支持查看来源、降级、筛选、已阅、忽略及关联操作。告警存储固定脱敏摘要，处置留存主体和历史。华为云适配器调用 MaaS 的 OpenAI 兼容接口，默认最长 2 秒，失败进入内置规则。可将 `AGENTGUARD_SEMANTIC_ALERTS=0` 注入 Hub 进程以停用新增判定。
+- **华为云接入**：在 MaaS 控制台开通模型并获取该模型的 OpenAI 兼容完整调用 URL、模型 ID 和 API Key。在 ECS 上向 Hub 服务注入 `AGENTGUARD_MAAS_ENDPOINT`、`AGENTGUARD_MAAS_MODEL` 和 `AGENTGUARD_MAAS_API_KEY` 并重启。启用后会向所配置的服务发送有限长度、经过敏感模式过滤的上下文片段。模型列表和区域以部署控制台为准。可用无敏感数据的样本验证告警来源为华为云 AI。当前仅有本地降级链路与模拟判定器验证，实际 MaaS 验收需要部署凭证。[华为云 MaaS OpenAI 兼容接口](https://support.huaweicloud.com/model-call-maas/model-call-021.html)
+
+### 同日补充 · CodeArts 构建 cc3c22e927d4 联调
+
+- CodeArts 已改用同一 WebSocket 上报快照与写后摘要，并实现 `rollback_restore` 和回执。Hub 接受会话开始事件中的嵌套数据源声明。未带路径的写后摘要仅在同一连接、会话和操作的快照可唯一定位文件时关联。匹配原指令的宿主补充回滚事件按 `rollback_result` 入账。
+- 构建 Hook 后运行 `node server/tests/codearts_security_e2e.mjs`，测试用真实 loopback Hub、独立 SQLite 和临时样本文件验证三段对账、冲突保留原样、写回原 SHA-256、空会话降级和内置规则告警。`0.1.0+cc3c22e927d4` 通过。实际 CodeArts IDE 至 ECS、在线 MaaS、删除与 Checkpoint 仍待验收。
+
+## [2026-12-12] Codex · 空间模式上线与安全加固验收
+
+- 提交时间为 2026-12-12（北京时间），提交人 Codex。涉及 `server/app/`、`server/web/`、`server/tests/`、`server/pyproject.toml`、`extension/hooks/`、`extension/ide/`、`extension-dsh/`、`README.md`、`docs/DEVELOPMENT.md` 及新增的 `docs/RELEASE_HANDOFF_2026-12-12.md`。
+- 服务端增加空间模式入口、成员凭证与工作区登记。成员数据与连接分别隔离，组织管理员可按组内成员审查、签发与停用凭证。网页登录后进入待处理清单，按工作区确认、审批和告警组织。
+- Hub、CodeArts 和 DSH 接入消息序号、正文策略、操作三段账本与写回回执。账本的许可关联实际使用的审批，回滚候选与执行共用版本检查。DSH 写成功时采集实际写后摘要，CodeArts 等待许可期间暂存已关联的失败终态。
+- ECS 完成新空间切换和私人空间首次登记。A–F 验收已收口，含华为云在线与降级对照、C3 实际 IDE 至 ECS 失败回执、D8 隔离 WSS 异常摘要拒写。D8 测试入口已移除，正式服务健康检查通过。
+- 提交前服务端全量 161 项通过，并单独复验账本目标不一致用例。CodeArts Hook 11 项回归、IDE 侧栏和 C3 本机隔离 Hub 联调通过。DSH 审批、安全加固、启动配置和 12 个双端命令一致性样本通过。
+- [公开交接文档](RELEASE_HANDOFF_2026-12-12.md) 记录三端对接、升级与回滚、证据范围和后续覆盖项。

@@ -58,6 +58,33 @@ export const EVENT_TYPE = Object.freeze({
   AGENT_STATUS: 'agent_status',
 });
 
+/**
+ * 数据源策略声明值（T16）。
+ *
+ * `report_body`：本端是否上报消息正文（`message_added.message.content`）。
+ * 必须**显式声明**给 Hub，否则服务端无法区分"没有消息"与"客户端选择不上报"，
+ * 会把空数据误判成"完整可验证"（本轮 T16 要修的假通过）。
+ */
+export const REPORT_BODY = Object.freeze({
+  ON: 'on',
+  OFF: 'off',
+});
+
+/** `message_added.sequence` 的语义标记（T15）：消息追加序号（非消息事件不计数）。 */
+export const SEQUENCE_SEMANTICS = Object.freeze({
+  MESSAGE_APPEND: 'message_append',
+});
+
+/**
+ * hello 里 `data_source` 的声明来源（便于服务端/审计区分"配置显式声明"与"缺省值"）。
+ * @type {Readonly<{CONFIG: string, DEFAULT: string, ENV: string}>}
+ */
+export const DATA_SOURCE_SOURCE = Object.freeze({
+  CONFIG: 'config',
+  DEFAULT: 'default',
+  ENV: 'env',
+});
+
 /** Hub 许可决策 → DSH 侧语义（§5.3）。`ask` 表示"交人工/下一级 answerer"。 */
 export const PERMIT_DECISION = Object.freeze({
   ALLOW: 'allow',

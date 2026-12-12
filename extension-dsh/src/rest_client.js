@@ -111,6 +111,19 @@ export class RestClient {
     }
   }
 
+  async registerWorkspace(sessionId, extra) {
+    const response = await fetch(`${this.baseUrl}/space/workspaces/register`, {
+      method: 'POST', headers: this._headers(), signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        session_id: sessionId, runtime_id: extra.runtimeId, client_os: extra.clientOs,
+        workspace_root: extra.workspaceRoot, host: extra.host, conversation_title: extra.conversationTitle,
+      }),
+    });
+    if (!response.ok) return { ok: false, status: response.status };
+    const data = await response.json();
+    return { ok: data.state === 'ready', taskId: data.task_id };
+  }
+
   /**
    * 追加授权，返回服务端生成的 auth_id。
    * `source` 固定 `agent_suggestion`（入库 confirmed=0，未确认不生效）。

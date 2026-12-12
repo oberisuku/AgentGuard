@@ -48,6 +48,10 @@ class Settings:
         os.getenv("AGENTGUARD_CONTROL_ACK_TIMEOUT_MS", "30000"))
     # 指令状态机开关（回滚用；不影响真实发送）。
     control_state: bool = os.getenv("AGENTGUARD_CONTROL_STATE", "1") != "0"
+    maas_endpoint: str = os.getenv("AGENTGUARD_MAAS_ENDPOINT", "")
+    maas_model: str = os.getenv("AGENTGUARD_MAAS_MODEL", "")
+    maas_api_key: str = os.getenv("AGENTGUARD_MAAS_API_KEY", "")
+    semantic_alerts_enabled: bool = os.getenv("AGENTGUARD_SEMANTIC_ALERTS", "1") != "0"
 
 
 settings = Settings()

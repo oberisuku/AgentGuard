@@ -30,10 +30,23 @@
         maxBuffer: 500
         # 是否上报 A 档事件（关掉只剩连接与心跳，便于排障对照）
         reportEvents: true
-        # OQ-10 / D-12：是否上报 message_added（**会上报消息正文**，/verify 重放 Merkle 需要它）
-        # 负责人已决：**demo 开启 true**；生产默认保持 false（隐私口径）。
+        # OQ-10 / D-12 / T16：是否上报 message_added（**会上报消息正文**，/verify 重放 Merkle
+        # 树与 T23 语义判定都要它）。这个值同时决定上报给服务端的 `report_body=on/off` 声明。
+        # 负责人已决：**demo 开启 true**；生产默认保持 false（隐私口径，关闭时声明 off、诚实降级）。
         # 生效需重启 DSH（link 安装）。
         reportMessages: true
+        # ---- T22 写前快照与回滚写回（跨机：Hub 在 ECS、宿主在本机）----
+        # 写类工具执行**前**采集目标文件内容并随 fs_write_intent 上传（跨机回滚的快照来源）。
+        # false = 不采集：服务端只能判"不可回滚"，插件如实标 snapshot_state=disabled。
+        reportSnapshots: true
+        # 单文件快照/写回上限（字节，默认 1 MiB）。超过如实标 too_large，**绝不截断**。
+        # snapshotMaxBytes: 1048576
+        # 是否接受服务端下发的 rollback* 指令并写回目标文件（只在收到下发时执行，无下发零改动）。
+        # false = 一律回 E_CAPABILITY_UNSUPPORTED，不碰任何文件。
+        rollbackRestore: true
+        # 回滚下发必须带用户触发主体 `triggered_by`（契约 POST /rollback 本就有该字段）；
+        # 缺它一律拒绝（E_ROLLBACK_NO_TRIGGER），保证"不得自动改文件"。
+        rollbackRequireTrigger: true
         # 会话要绑定的任务标识；为空则不绑定（权威裁决在 Hub：未绑定会被 deny）
         taskId: ""
         # ---- D-01 路径上下文身份（必须如实；缺省按真实宿主推断）----

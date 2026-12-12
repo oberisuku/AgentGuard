@@ -4,6 +4,8 @@ import { RestClient } from '../dist/rest_client.js';
 
 // Each import represents a registration of the real plugin in one host process.
 process.env.AGENTGUARD_TASK = 'fixture-task';
+delete process.env.AGENTGUARD_CODEARTS_PROFILE;
+process.env.AGENTGUARD_EXEC_TOKEN = 'fixture-token';
 process.env.AGENTGUARD_SESSION = 'fixture-session';
 const { AgentGuardPlugin: loadFirst } = await import('../dist/index.js?copy=first');
 const { AgentGuardPlugin: loadSecond } = await import('../dist/index.js?copy=second');

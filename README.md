@@ -1,7 +1,6 @@
 # AgentGuard
 
-> 新对话/新成员接手前，先读 `docs/DEVELOPMENT.md` → `docs/handoff/HANDOFF.md` → `docs/handoff/ROADMAP.md`。
-> 个人简报已废止；内部交接文档不随仓库分发。
+> 新成员先读 [统一开发文档](docs/DEVELOPMENT.md) 和 [空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。内部过程记录保存在本地。
 
 监控 AI Agent 运行的安全监护系统——华为 ICT 创新赛参赛项目。
 
@@ -14,6 +13,7 @@ CodeArts / DSH 走插件**深度接入（L1）**，其他 Agent 走**进程旁�
 server/      agentguard Hub 服务端（Python + FastAPI + WebSocket + MCP）
   app/
     main.py        FastAPI：事件接收、规则评估、审计、/verify、回滚；集成 Hub
+    spaces.py      生产入口：私人空间、组织成员与凭证隔离
     hub.py         WebSocket /ws/agent：插件出站连接（事件/许可/租约/指令）
     lease.py       文件租约：跨 Agent 读写互斥（TTL + 续约）
     control.py     POST /control：向指定 Agent 下发控制指令
@@ -90,9 +90,9 @@ asyncio.run(main())
 | ---- | -------------- | ------ |
 | 本地隔离真机测试 | 启动时生成随机管理令牌，在本机该轮测试目录的 `demo-connection.txt` 读取。手动启动 split Hub 时，使用启动前自行设置的 `AGENTGUARD_ADMIN_TOKEN`。 | CodeArts Hook 和 DSH 使用同一测试 Hub 的 `AGENTGUARD_EXEC_TOKEN`。 |
 | 仅限本机的 single 冒烟测试 | 使用启动服务时设置的 `AGENTGUARD_TOKEN`。未设置时使用内置开发值 `dev-token-change-me`。 | 同一个令牌兼有管理和执行角色。 |
-| 生产部署计划 | 由部署负责人通过批准的密钥渠道向操作者交付该实例的 `AGENTGUARD_ADMIN_TOKEN`。 | 执行端只使用该实例的 `AGENTGUARD_EXEC_TOKEN`。 |
+| 空间模式部署 | 私人空间或组织成员的网页令牌 `tokens.web`。组织管理员可签发与停用成员凭证。 | CodeArts Hook 和 DSH 使用同一成员的执行令牌 `tokens.exec`。 |
 
-生产部署采用 `AGENTGUARD_AUTH_MODE=split`。部署负责人独立生成两枚高熵随机令牌，通过部署环境或密钥管理服务注入 Hub，并通过 HTTPS 提供控制台访问。当前 Web 控制台校验 Hub 预先配置的令牌。账号登录、自助发放以及自动轮换尚未实现。更换令牌时，更新对应的部署配置并重启 Hub，再更新使用该令牌的客户端。
+空间模式运行 `app.spaces:app`，设置独立的 `AGENTGUARD_SPACES_DIR` 并通过 HTTPS/WSS 访问。登录后打开「待处理」，IDE 的首次工作区登记在这里确认。初始化、客户端连接、部署及验收范围见 [空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。`app.main:app` 的 single/split 入口继续用于兼容联调和本地测试。
 
 登录出现 401 时，核对当前 Hub 地址与令牌是否来自同一环境，以及 Hub 与 Hook 是否载入同一枚执行令牌。能打开 Web 页面但审批或改档返回 403 时，核对登录凭证是否具有管理角色。个人令牌、测试连接文件和数据库留在各自环境中。
 

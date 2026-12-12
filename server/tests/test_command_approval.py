@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from dataclasses import replace
 
 from fastapi.testclient import TestClient
@@ -44,6 +45,7 @@ def test_command_policy_and_approval_over_real_routes(tmp_path, monkeypatch):
                 ws.send_json({'type': 'permit_request', 'session_id': 'b17-session', 'tool': 'pwsh',
                               'risk_tokens': tokens, 'request_id': 'r', 'parsed': True,
                               'command_guard': 'on', 'in_guard_list': True, 'call_id': call_id,
+                              'operation_id': call_id,
                               'risk_tokens_version': 'dsh-risk-2026-12', **fields})
                 return ws.receive_json()
 
@@ -75,11 +77,27 @@ def test_command_policy_and_approval_over_real_routes(tmp_path, monkeypatch):
             assert permit(['ls', 'mv', 'rm'], 'call-one')['decision'] == 'deny'
             assert permit(['ls', 'mv'], 'call-two')['decision'] == 'ask'
             assert permit(['ls', 'mv'], 'call-one')['decision'] == 'allow'
+            ws.send_json({'type': 'event', 'event': {
+                'type': 'tool_result', 'session_id': 'b17-session', 'agent': 'codearts',
+                'timestamp': time.time(), 'payload': {
+                    'operation_id': 'call-one', 'tool': 'pwsh', 'state': 'success',
+                },
+            }})
+            assert ws.receive_json()['type'] == 'event_ack'
+            ledger = api.get('/operations/call-one', headers=EXEC).json()
+            assert ledger['reconciliation']['conclusion'] == 'applied'
+            assert ledger['permission']['decision'] == 'allow'
+            assert ledger['permission']['approver_source'] == 'user'
+            assert ledger['permission']['approval_state'] == 'Approved'
+            assert ledger['permission']['approval_id'] == challenge['approval_id']
             assert permit(['ls', 'mv'], 'call-one')['decision'] == 'ask'
 
             rejected = api.post(f"/approvals/{other['approval_id']}/decide", headers=ADMIN,
                                 json={'action': 'reject_with_reason', 'reason': 'fixture'})
             assert rejected.json()['state'] == 'Rejected'
+            ledger = api.get('/operations/call-two', headers=EXEC).json()
+            assert ledger['reconciliation']['conclusion'] == 'not_executed'
+            assert ledger['permission']['approval_state'] == 'Rejected'
             assert permit(['ls', 'mv'], 'call-two')['decision'] == 'ask'
 
             digest = 'a' * 64
