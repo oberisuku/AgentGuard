@@ -328,3 +328,10 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 - ECS 完成新空间切换和私人空间首次登记。A–F 验收已收口，含华为云在线与降级对照、C3 实际 IDE 至 ECS 失败回执、D8 隔离 WSS 异常摘要拒写。D8 测试入口已移除，正式服务健康检查通过。
 - 提交前服务端全量 161 项通过，并单独复验账本目标不一致用例。CodeArts Hook 11 项回归、IDE 侧栏和 C3 本机隔离 Hub 联调通过。DSH 审批、安全加固、启动配置和 12 个双端命令一致性样本通过。
 - [公开交接文档](RELEASE_HANDOFF_2026-12-12.md) 记录三端对接、升级与回滚、证据范围和后续覆盖项。
+
+## [2026-12-12] Codex · 补登队伍任务卡与认领范围
+
+- 提交时间为 2026-12-12（北京时间），提交人 Codex。新增 `docs/TASK_CARDS.md`，更新 `README.md`、`docs/DEVELOPMENT.md`、`docs/RELEASE_HANDOFF_2026-12-12.md`、`.codeartsdoer/specs/permission_ux/CONTRIBUTION_GUIDE.md` 和 `.codeartsdoer/specs/permission_ux/tasks-backlog.md`。
+- 对应代码提交 `04e6df0`。已验收存量卡 T15、T16 和安全加固新增卡 T21、T23，INT-00 按 A–F 范围收口。T22 已验证已存在的 UTF-8 文件跨机恢复，整卡为部分完成。各分端卡和证据在[队伍任务卡交接](TASK_CARDS.md)登记。
+- 补登已交付的空间模式新卡 T24（空间与凭证隔离）、T25（工作区登记与待处理首页）、T26（CodeArts 切换空间与会话识别）。新增待办子卡 T22-1（新建文件的跨机回滚）、T22-2（CodeArts Checkpoint 补充快照）、T24-1（生产组织空间跨成员演练）。
+- 仓库入口串联任务卡交接、贡献指南和基线任务索引。开工前核对认领记录，部分完成的功能按待办子卡接续。本次提交更新协作文档，验收证据沿用已发布交付记录。

@@ -1,6 +1,6 @@
 # AgentGuard
 
-> 新成员先读 [统一开发文档](docs/DEVELOPMENT.md) 和 [空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。内部过程记录保存在本地。
+> 新成员先读[队伍任务卡交接](docs/TASK_CARDS.md)、[统一开发文档](docs/DEVELOPMENT.md)和[空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。内部过程记录保存在本地。
 
 监控 AI Agent 运行的安全监护系统——华为 ICT 创新赛参赛项目。
 
@@ -141,12 +141,12 @@ asyncio.run(main())
 
 ### 2. 阅读与冲突处理
 
-- 接手任务前，先读 `docs/DEVELOPMENT.md` 的“基准 + 最新更新日志”，再读 `docs/handoff/` 契约/交接文档。
+- 接手前同步最新 `main`，从[队伍任务卡交接](docs/TASK_CARDS.md)和现有看板或协作日志确认卡号、完成范围及认领人，再读统一开发文档的基准和最新日志。部分完成的卡按剩余子卡认领。若本机有 `docs/handoff/`，可查详细过程。
 - 若当前指令与基准或最新日志冲突 → 先显式报告；仅当冲突涉及接口契约或验收标准时暂停并等待负责人裁决。
 
 ### 3. 提交约定
 
-- 提交前，先把本次“时间 / 人员 / 文件列表 / 功能”追加到 `docs/DEVELOPMENT.md` 的更新日志。
+- 提交前，先把本次“时间 / 人员 / 文件列表 / 功能”追加到 `docs/DEVELOPMENT.md` 的更新日志。涉及队伍任务时注明卡号和验收证据，并更新任务卡状态。
 - commit message 说明本次改动，并与开发文档日志一致。
 - 个人简报机制已废止；新成员直接读 `docs/DEVELOPMENT.md`。
 
