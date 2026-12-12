@@ -61,9 +61,14 @@ def test_space_registration_authorization_and_revocation(tmp_path):
         with api.websocket_connect("/ws/agent?token=" + member["tokens"]["exec"]) as ws:
             ws.send_json({"type": "hello", "agent": "codearts", "client_os": "posix"})
             assert ws.receive_json()["type"] == "hello_ack"
+            ws.send_json({'type': 'lease_request', 'request_id': 'lease', 'session_id': 'chat',
+                          'path': '/workspace/a', 'mode': 'write', 'per_call': True,
+                          'resource': {'device_key': 'a' * 64, 'resolved_path': '/workspace/a', 'mount': None}})
+            lease = ws.receive_json()
             ws.send_json({
                 "type": "permit_request", "request_id": "write", "session_id": "chat",
                 "tool": "write", "operation": "write", "operation_id": "write",
+                'lease_id': lease['lease_id'],
                 "runtime_id": "fixture-runtime", "path": "/workspace/a",
             })
             request = ws.receive_json()
@@ -77,6 +82,7 @@ def test_space_registration_authorization_and_revocation(tmp_path):
                            json={"manager_approval": True, "manager_rollback": True, "report_body": False}).status_code == 200
             assert api.post(approval + "/decide", headers=web, json={"action": "approve"}).status_code == 403
             assert api.post("/sessions/chat/rollback", headers=web, json={}).status_code == 403
+            assert api.post('/sessions/chat/rollback', headers=agent, json={}).status_code == 403
             assert api.post(approval + "/decide", headers=delegated, json={"action": "approve"}).status_code == 200
             assert api.get("/audit/chat", headers=delegated).status_code == 403
             secret_body = "private fixture body"

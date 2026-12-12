@@ -7,6 +7,7 @@ import { onboardingPage, preferencesPage, suggestionsPage } from './setup_pages.
 import { reviewPresetsPage } from './review_presets_page.js';
 import { securityPage } from './security_pages.js';
 import { renderGroup, renderWork } from './work_queue.js';
+import { planningPage } from './planning_page.js';
 
 const login = document.querySelector('#login');
 const overview = document.querySelector('#overview');
@@ -32,6 +33,7 @@ const page = approvalPage({
   onError: showNotice,
 });
 const setupPages = {
+  '#/planning': { panel: planningPage(showNotice), name: 'planning' },
   '#/review-presets': { panel: reviewPresetsPage(showNotice), name: 'review-presets' },
   '#/onboarding': { panel: onboardingPage(showNotice), name: 'onboarding' },
   '#/suggestions': { panel: suggestionsPage(showNotice), name: 'suggestions' },
@@ -111,7 +113,8 @@ async function render() {
     const canReadAlerts = result.data.roles.some(role => role === 'admin' || role === 'reader');
     for (const entry of Object.values(setupPages)) {
       entry.link.hidden = entry.name === 'alerts' && !canReadAlerts;
-      if (identity && !canConfigure && ['onboarding', 'preferences', 'suggestions', 'review-presets'].includes(entry.name)) {
+      if (entry.name === 'planning' && !canConfigure) entry.link.hidden = true;
+      if (identity && !canConfigure && ['onboarding', 'preferences', 'suggestions', 'review-presets', 'planning'].includes(entry.name)) {
         entry.link.hidden = true;
       }
     }

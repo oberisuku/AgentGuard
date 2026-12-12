@@ -23,6 +23,8 @@ from .config import settings
 from .main import HubRuntime, app as hub_app, current_runtime
 from .semantic_alerts import worker
 from .workspaces import router as workspace_router
+from . import shared_resources
+from .lease import LeaseStore, LeasePathError
 
 
 REGISTRY = """
@@ -71,6 +73,7 @@ class SpaceRegistry:
         self.runtime_lock = asyncio.Lock()
         self.classifiers = {}
         self.connections = {}
+        self.resource_leases = {}
 
     @asynccontextmanager
     async def connect(self):
@@ -83,6 +86,7 @@ class SpaceRegistry:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         async with self.connect() as db:
             await db.executescript(REGISTRY)
+            await db.executescript(shared_resources.SCHEMA)
 
     async def close(self):
         for task in self.classifiers.values():
@@ -142,11 +146,25 @@ class SpaceRegistry:
             tokens[kind] = token
         return {"member_id": member_id, "name": name, "tokens": tokens}
 
-    async def runtime(self, member_id):
+    async def runtime(self, member_id, space_id):
         async with self.runtime_lock:
             if member_id not in self.runtimes:
                 # This identifier comes from the registry's generated member IDs.
                 runtime = HubRuntime(str(self.directory / f"member-{member_id}.sqlite"))
+                runtime.hub.lease = self.resource_leases.setdefault(space_id, LeaseStore())
+                async def resolve_resource(evidence, path, ctx, message):
+                    if message["type"] == "lease_request":
+                        session_id = message.get("session_id", "")
+                        binding = await runtime.store.get_binding(session_id)
+                        if not binding or binding.get("principal") != member_id:
+                            raise LeasePathError("E_SESSION_SCOPE")
+                        decision = await runtime.permission_service.check(
+                            message.get("mode", "write"), path, session_id, request_ctx=ctx,
+                            strict=True, legacy_fallback=False, unbound_policy="deny", permit_request=True)
+                        if decision.decision == "deny":
+                            raise LeasePathError(decision.error_code or "E_RESOURCE_PERMISSION")
+                    return await shared_resources.resolve(self, space_id, member_id, evidence, path, ctx)
+                runtime.hub.resource_resolver = resolve_resource
                 await runtime.initialize()
                 self.runtimes[member_id] = runtime
                 if settings.semantic_alerts_enabled:
@@ -219,6 +237,10 @@ class SpaceIngress:
             await self.reject(web, scope, receive, send, 403, "E_AUTH_FORBIDDEN")
             return
         mutation = web and scope["method"] not in ("GET", "HEAD", "OPTIONS")
+        if (mutation and not management and path.startswith('/sessions/')
+                and path.endswith(('/rollback', '/rollback-confirmation'))):
+            await self.reject(web, scope, receive, send, 403, 'E_AUTH_FORBIDDEN')
+            return
         if mutation and (path.endswith("/bind") or management and path == "/events"):
             await self.reject(web, scope, receive, send, 403, "E_AUTH_FORBIDDEN")
             return
@@ -237,7 +259,7 @@ class SpaceIngress:
         body_context = allow_message_body.set(identity["kind"] == "private" or bool(identity["report_body"]))
         runtime_context = None
         try:
-            runtime_context = current_runtime.set(await self.registry.runtime(member_id))
+            runtime_context = current_runtime.set(await self.registry.runtime(member_id, identity["id"]))
             if web:
                 await self.app(scope, receive, send)
             else:
@@ -399,6 +421,7 @@ def create_app(directory: Path, bootstrap_token: str):
         return body
 
     app.include_router(workspace_router)
+    app.include_router(shared_resources.router(registry))
     app.mount("/", hub_app)
     return app
 

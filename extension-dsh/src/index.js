@@ -312,6 +312,7 @@ export function apply(ctx, config) {
       dataSourceSource: cfg.reportBodySource,
       // T22：写前快照采集（只读；失败不阻断写入）
       reportSnapshots: cfg.reportSnapshots,
+      snapshotAfterPermit: true,
       snapshotMaxBytes: cfg.snapshotMaxBytes,
       workspaceRoot: cfg.workspaceRoot,
       // B15/B17f：命令纳管状态、名单与三态词表必须进审计，且与拦截层同一口径
@@ -329,6 +330,7 @@ export function apply(ctx, config) {
       maxBytes: cfg.snapshotMaxBytes,
       logger: log,
       reportEvent: observability.report,
+      recordWriteSnapshot: observability.recordWriteSnapshot,
       reportToSession: observability.reportToSession,
     });
     instructionHandler = rollback.handle;

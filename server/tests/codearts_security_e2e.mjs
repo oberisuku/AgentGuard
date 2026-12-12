@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,6 +69,7 @@ async function waitFor(getValue, description) {
 }
 
 const digest = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+let dsh;
 
 try {
   await waitFor(async () => {
@@ -93,6 +94,119 @@ try {
   const before = Buffer.from('original sample\n');
   const changed = Buffer.from('updated sample\n');
   await writeFile(file, before);
+  // Exercise both actual interception entry points against this isolated Hub.
+  const { HubClient: DshClient } = await import('../../extension-dsh/src/hub_client.js');
+  const { installIntercept } = await import('../../extension-dsh/src/hooks/intercept.js');
+  const { RestClient: DshRestClient } = await import('../../extension-dsh/src/rest_client.js');
+  dsh = new DshClient({ hubUrl: `ws://127.0.0.1:${port}/ws/agent`, token: execToken,
+    clientOs, workspaceRoot: root, agentName: 'dsh' });
+  dsh.start();
+  await waitFor(() => dsh.connected, 'DSH handshake');
+  const dshSession = 'dsh-lease-test';
+  const runtimeId = 'dsh-lease-runtime';
+  await api(`/sessions/${dshSession}/bind`, { token: execToken, body: { task_id: 'codearts-e2e',
+    client_os: clientOs, workspace_root: root, runtime_id: runtimeId } });
+  const listeners = new Map();
+  const dshGuard = installIntercept({ on(name, callback) {
+    listeners.set(name, callback);
+    return () => listeners.delete(name);
+  } }, dsh, new DshRestClient({ baseUrl, token: execToken }), { sessionIdOf: () => dshSession, runtimeId });
+  const caHeld = { tool: 'read', callID: 'ca-held-read' };
+  await hooks['tool.execute.before'](caHeld, { args: { filePath: file } });
+  const exec = { name: 'write', arguments: { path: file }, callId: 'dsh-blocked' };
+  let executions = 0;
+  const pre = listeners.get('tools/pre-execute');
+  const run = async () => { executions++; return { kind: 'allow' }; };
+  await assert.rejects(pre(exec, run), /E_LEASE_CONFLICT/);
+  assert.equal(executions, 0);
+  await hooks['tool.execute.after'](caHeld, {});
+  const retry = { ...exec, callId: 'dsh-write' };
+  await pre(retry, run);
+  assert.equal(executions, 1);
+  await assert.rejects(hooks['tool.execute.before'](
+    { tool: 'write', callID: 'ca-blocked-write' }, { args: { filePath: file } }), /E_LEASE_CONFLICT/);
+  await listeners.get('tools/result')(retry, {});
+  const caRetry = { tool: 'write', callID: 'ca-retry-write' };
+  await hooks['tool.execute.before'](caRetry, { args: { filePath: file } });
+  await hooks['tool.execute.after'](caRetry, { error: 'synthetic failure' });
+  // A failed CodeArts tool releases, so a DSH read can proceed.
+  const read = { ...exec, name: 'read', callId: 'dsh-read-after-failure' };
+  await pre(read, run);
+  await listeners.get('tools/result')(read, {});
+  const failing = { ...exec, callId: 'dsh-seam-failure' };
+  await assert.rejects(pre(failing, async () => { throw new Error('seam failed'); }), /seam failed/);
+  const caLast = { tool: 'read', callID: 'ca-after-dsh-failure' };
+  await hooks['tool.execute.before'](caLast, { args: { filePath: file } });
+  await hooks['tool.execute.after'](caLast, {});
+  // Collect actual file evidence from both host implementations, then invalidate a stale human choice.
+  const taskPlan = '/tasks/codearts-e2e/planning';
+  const sourceHash = createHash('sha256').update(before).digest('hex');
+  const stateHash = createHash('sha256').update('evidence-fixture').digest('hex');
+  const evidenceContract = await api(taskPlan + '/contracts', { expected: 201, body: {
+    case_id: 'live-evidence', goal: 'Verify source versions and business basis', initial_state_sha256: stateHash,
+    inputs: [{ id: 'source', sha256: sourceHash }], artifacts: [{ id: 'report', format: 'json' }],
+    criteria: [{ id: 'total', description: 'Result', artifact_id: 'report', kind: 'json_number', pointer: '/total', expected: 12.5 }],
+    units: [{ id: 'source', description: file, weight_key: 'input', operations: ['read'] }],
+    scopes: [{ id: 'source', units: ['source'] }], max_horizon_seconds: 30,
+    verification: { impact: 'shared', requirements: [
+      { id: 'ca-version', source: 'file', question: 'Current CodeArts source', path: file, agent: 'codearts', input_id: 'source', max_age_seconds: 30 },
+      { id: 'dsh-version', source: 'file', question: 'Current DSH source', path: file, agent: 'dsh', session_id: dshSession, input_id: 'source', max_age_seconds: 30 },
+    ], max_supplements: 2, max_model_calls: 0, escalation_owners: ['admin'],
+    human_questions: [{ id: 'basis', kind: 'business', question: 'Choose report basis', owners: ['admin'], options: ['net', 'gross'] }] },
+  } });
+  const evidenceCandidate = await api(taskPlan + '/candidates', { expected: 201, token: execToken, body: {
+    contract_id: evidenceContract.id, title: 'Evidence check', input_versions: { source: sourceHash }, artifact_ids: ['report'],
+    criterion_plan: { total: 'Compute exact result' }, grants: [{ scope_id: 'source', operation: 'read', start: 0, end: 1 }],
+    execution_cost: 1, steps: 'Check the source and reporting basis',
+  } });
+  await api(taskPlan + '/reviews', { expected: 201, body: { candidate_id: evidenceCandidate.id, feasible: true, reason: 'Reviewed fixture' } });
+  const evidenceRun = await api(taskPlan + '/runs', { expected: 201, token: execToken, body: {
+    candidate_id: evidenceCandidate.id, initial_state_sha256: stateHash, verification_session_id: 'codearts-hook-e2e',
+    inputs: [{ id: 'source', content_base64: before.toString('base64') }],
+    artifacts: [{ id: 'report', content_base64: Buffer.from('{"total":12.5}').toString('base64') }],
+  } });
+  const evidencePath = '/tasks/codearts-e2e/verification/cases/' + evidenceRun.document.verification_id;
+  const collected = await api(evidencePath + '/collect', { token: execToken, body: {} });
+  assert.equal(collected.decision.action, 'human');
+  assert.equal(collected.state.facts['ca-version'].value.sha256, sourceHash);
+  assert.equal(collected.state.facts['dsh-version'].value.sha256, sourceHash);
+  await api(evidencePath + '/decide', { body: { question_id: 'basis', option: 'net', outcome: 'approve',
+    reason: 'Net basis is reflected in the current result', attest_current_artifact: true } });
+  await writeFile(file, 'changed during human review');
+  const review = { run_id: evidenceRun.id, scores: {}, attest_input_execution: true,
+    attest_initial_state: true, attest_evidence: true, reason: 'Final verification' };
+  const stale = await api(taskPlan + '/run-reviews', { body: review, expected: 409 });
+  assert.equal(stale.detail.code, 'E_VERIFY_REQUIRED');
+  await writeFile(file, before);
+  await api(taskPlan + '/run-reviews', { body: review, expected: 201 });
+  console.log('LIVE_EVIDENCE_VERIFICATION_PASS');
+  const source = join(root, 'a-move-source.txt'), destination = join(root, 'z-move-destination.txt');
+  await writeFile(source, 'move source'); await writeFile(destination, 'old destination');
+  for (const target of [source, destination]) await api('/tasks/codearts-e2e/permissions', {
+    body: { path: target, level: 'read', client_os: clientOs },
+  });
+  const heldDestination = { tool: 'read', callID: 'held-destination' };
+  await hooks['tool.execute.before'](heldDestination, { args: { filePath: destination } });
+  const move = { name: 'rename_file', arguments: { path: source, target: destination }, callId: 'dsh-move' };
+  await assert.rejects(pre({ ...move, callId: 'dsh-move-blocked' }, run), /E_LEASE_CONFLICT/);
+  const availableSource = { tool: 'read', callID: 'source-released-after-conflict' };
+  await hooks['tool.execute.before'](availableSource, { args: { filePath: source } });
+  await hooks['tool.execute.after'](availableSource, {});
+  await hooks['tool.execute.after'](heldDestination, {});
+  const moving = pre(move, async () => { await rename(source, destination); return { kind: 'allow' }; });
+  const sourceApproval = await waitFor(async () => (await api(`/approvals/pending?session_id=${dshSession}`)).items[0], 'source approval');
+  await api(`/approvals/${sourceApproval.approval_id}/decide`, { body: { action: 'approve', scope: 'once' } });
+  const destinationApproval = await waitFor(async () => (await api(`/approvals/pending?session_id=${dshSession}`)).items
+    .find(item => item.approval_id !== sourceApproval.approval_id), 'destination approval');
+  assert.equal(await readFile(source, 'utf8'), 'move source');
+  assert.equal(await readFile(destination, 'utf8'), 'old destination');
+  await api(`/approvals/${destinationApproval.approval_id}/decide`, { body: { action: 'approve', scope: 'once' } });
+  await moving;
+  await listeners.get('tools/result')(move, {});
+  assert.equal(await readFile(destination, 'utf8'), 'move source');
+  dshGuard.dispose();
+  dsh.stop();
+  console.log('CROSS_HOST_FILE_LEASE_PASS');
   const call = { tool: 'write', callID: 'write-example' };
   await hooks['tool.execute.before'](call, { args: { filePath: file } });
   const sid = 'codearts-hook-e2e';
@@ -126,6 +240,16 @@ try {
   assert.equal(conflict.code, 'E_ROLLBACK_CONFLICT');
   assert.equal(await readFile(file, 'utf8'), 'independent sample edit\n');
   await writeFile(file, changed);
+  dsh = new DshClient({ hubUrl: `ws://127.0.0.1:${port}/ws/agent`, token: execToken,
+    clientOs, workspaceRoot: root, agentName: 'dsh' });
+  dsh.start();
+  await waitFor(() => dsh.connected, 'DSH rollback lock check');
+  const readLock = await dsh.requestLease({ sessionId: dshSession, path: file, mode: 'read', perCall: true });
+  assert(readLock.granted);
+  const locked = await api(path, { body, expected: 409, key: 'restore-while-reading' });
+  assert.equal(locked.results[0].error_code, 'E_LEASE_CONFLICT');
+  await dsh.releaseFileLease(readLock.leaseId);
+  dsh.stop();
   const result = await api(path, { body, key: 'restore-check' });
   assert.equal(result.summary.success, 1);
   assert.equal(result.results[0].restore_digest, digest(before));
@@ -194,6 +318,7 @@ try {
   if (stderr) console.error(stderr);
   process.exitCode = 1;
 } finally {
+  dsh?.stop();
   hub.kill();
   await closed;
   await rm(root, { recursive: true, force: true });

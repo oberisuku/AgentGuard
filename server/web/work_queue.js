@@ -71,6 +71,7 @@ export async function renderWork(root, identity, onError, refresh) {
       [risks[item.risk_type] ?? item.risk_type, auditTime(item.at)].join(' · '),
       link('查看告警', '#/alerts?' + new URLSearchParams({ session_id: item.session_id, alert_id: item.alert_id }))));
   root.replaceChildren(workspaceSection, approvalSection, alertSection);
+  if (identity?.is_manager) await renderResources(root, onError, refresh);
 }
 
 export async function renderGroup(root, onError, refresh) {
@@ -154,4 +155,88 @@ export async function renderGroup(root, onError, refresh) {
     return card;
   });
   root.replaceChildren(issue, controls, memberSection);
+  await renderResources(root, onError, refresh);
+}
+
+async function renderResources(root, onError, refresh) {
+  const response = await apiClient.get('/space/resources');
+  if (!root.isConnected) return;
+  if (!response.ok) { onError(response.error.message); return; }
+  const panel = node('section');
+  panel.className = 'panel work-section';
+  panel.append(node('h2', '共享存储与挂载确认'),
+    node('p', '核对实际共享来源后，将各设备的挂载目录绑定到同一存储。'));
+  const form = node('form');
+  const name = node('input');
+  name.required = true;
+  name.maxLength = 100;
+  const nameLabel = node('label', '共享存储名称');
+  nameLabel.append(name);
+  const sensitive = node('input');
+  sensitive.type = 'checkbox';
+  sensitive.checked = true;
+  const sensitiveLabel = node('label', '文件路径区分大小写');
+  sensitiveLabel.prepend(sensitive);
+  form.append(nameLabel, sensitiveLabel, node('button', '登记共享存储'));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const result = await apiClient.post('/space/resources',
+      { name: name.value.trim(), case_sensitive: sensitive.checked });
+    if (result.ok) await refresh();
+    else onError(result.error.message);
+  });
+  panel.append(form);
+  for (const store of response.data.stores) {
+    panel.append(node('p', store.name + ' · ' + store.id +
+      (store.case_sensitive ? ' · 区分大小写' : ' · 忽略大小写')));
+  }
+  for (const mount of response.data.mounts) {
+    const card = node('article');
+    card.append(node('h3', mount.local_root), node('p', mount.source),
+      node('p', '设备 ' + mount.host + ' · ' + mount.device_id.slice(0, 12) + ' · 成员 ' + mount.member_id),
+      node('p', { pending: '待核验', approved: '已绑定', revoked: '已停用' }[mount.state]));
+    if (mount.state === 'pending' || mount.state === 'revoked') {
+      const mapping = node('form');
+      const stores = node('select');
+      stores.required = true;
+      stores.append(node('option', '请选择经核实的共享存储'));
+      stores.firstChild.value = '';
+      for (const store of response.data.stores.filter(item => !item.revoked)) {
+        const option = node('option', store.name);
+        option.value = store.id;
+        stores.append(option);
+      }
+      const label = node('label', '该挂载根在共享存储内的子目录，根目录留空');
+      const prefix = node('input');
+      if (mount.share_id) {
+        stores.value = mount.share_id;
+        stores.disabled = true;
+        prefix.value = mount.prefix;
+        prefix.readOnly = true;
+      }
+      label.append(prefix);
+      mapping.append(stores, label, node('button', mount.state === 'revoked' ? '恢复原绑定' : '确认来源并绑定'));
+      mapping.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (!window.confirm('确认已核对该设备的共享来源及子目录？')) return;
+        const result = await apiClient.post('/space/resources/mounts/' + mount.id + '/approve',
+          { share_id: stores.value, prefix: prefix.value.trim() });
+        if (result.ok) await refresh();
+        else onError(result.error.message);
+      });
+      card.append(mapping);
+    }
+    if (mount.state !== 'revoked') {
+      const revoke = node('button', '停用此挂载绑定');
+      revoke.addEventListener('click', async () => {
+        if (!window.confirm('停用后，该挂载的后续文件操作将被阻止。继续？')) return;
+        const result = await apiClient.delete('/space/resources/mounts/' + mount.id);
+        if (result.ok) await refresh();
+        else onError(result.error.message);
+      });
+      card.append(revoke);
+    }
+    panel.append(card);
+  }
+  root.append(panel);
 }

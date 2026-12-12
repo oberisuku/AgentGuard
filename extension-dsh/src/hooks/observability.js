@@ -96,6 +96,17 @@ export function extractPath(args) {
   return undefined;
 }
 
+/** Both endpoints of rename/move are write targets. Missing endpoints fail closed. */
+export function fileTargets(tool, args) {
+  if (!/(move|rename)/i.test(String(tool))) return [extractPath(args)].filter(Boolean);
+  const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim());
+  const source = first(['source', 'src', 'source_path', 'sourcePath', 'old_path', 'oldPath', 'from']) || extractPath(args);
+  const destination = first(['destination', 'dest', 'destination_path', 'destinationPath', 'target_path',
+    'targetPath', 'new_path', 'newPath', 'to', 'target']);
+  if (!source || !destination) throw new Error('E_FILE_TARGETS_REQUIRED：移动或重命名必须明确源与目标');
+  return [source, destination];
+}
+
 /**
  * 把工具结果压成摘要对象（再哈希）。只保留结构性信息，避免把大段内容传出去。
  * @param {{content?: unknown, isError?: boolean}} result
@@ -307,6 +318,39 @@ export function installObservability(ctx, hub, opts) {
 
   // ---- 工具调用 ------------------------------------------------------------
 
+  function recordWriteSnapshot(exec, path) {
+    const operationId = operationIdOf(exec);
+    const snapshot = captureFileSnapshot(path, {
+      workspaceRoot,
+      enabled: reportSnapshots,
+      maxBytes: snapshotMaxBytes,
+    });
+    report(EVENT_TYPE.FS_WRITE_INTENT, {
+      // T22 契约字段
+      write_intent: true,
+      ...(operationId ? { operation_id: operationId } : {}),
+      path: snapshot.path ?? path,
+      path_raw: path,
+      mode: 'write',
+      // 快照事实（如实：captured/missing/too_large/binary/directory/unreadable/disabled）
+      snapshot_state: snapshot.snapshot_state,
+      file_existed: snapshot.file_existed,
+      ...(snapshot.content !== undefined ? { content: snapshot.content } : {}),
+      ...(snapshot.content_digest ? { content_digest: snapshot.content_digest } : {}),
+      ...(snapshot.content_bytes !== undefined ? { content_bytes: snapshot.content_bytes } : {}),
+      ...(snapshot.error_code ? { snapshot_error_code: snapshot.error_code } : {}),
+      ...(exec?.callId ? { call_id: exec.callId } : {}),
+    }, exec?.agent);
+    if (snapshot.snapshot_state !== 'captured' && snapshot.snapshot_state !== 'missing') {
+      log(
+        'warn',
+        `[observability] 写前快照未采集到内容（${snapshot.snapshot_state}`
+        + `${snapshot.error_code ? `/${snapshot.error_code}` : ''}）：${path}`
+        + '（不影响写入，服务端会标不可回滚）',
+      );
+    }
+  }
+
   disposers.push(ctx.on('tools/pre-execute', async (exec, next) => {
     try {
       const tool = exec?.name ?? 'unknown';
@@ -352,40 +396,7 @@ export function installObservability(ctx, hub, opts) {
         } : {}),
       }, exec?.agent);
 
-      // 文件写意图：工具名像写操作 + 参数里有路径 → 额外报一条 fs_write_intent。
-      // T22：**写前**采集目标文件内容并上传（跨机回滚的唯一快照来源）。
-      // 采集只读、失败不阻断：读不到就如实标 snapshot_state，服务端据此判 rollbackable=false。
-      if (path && WRITE_TOOL_RE.test(String(tool))) {
-        const snapshot = captureFileSnapshot(path, {
-          workspaceRoot,
-          enabled: reportSnapshots,
-          maxBytes: snapshotMaxBytes,
-        });
-        report(EVENT_TYPE.FS_WRITE_INTENT, {
-          // T22 契约字段
-          write_intent: true,
-          ...(operationId ? { operation_id: operationId } : {}),
-          path: snapshot.path ?? path,
-          path_raw: path,
-          mode: 'write',
-          // 快照事实（如实：captured/missing/too_large/binary/directory/unreadable/disabled）
-          snapshot_state: snapshot.snapshot_state,
-          file_existed: snapshot.file_existed,
-          ...(snapshot.content !== undefined ? { content: snapshot.content } : {}),
-          ...(snapshot.content_digest ? { content_digest: snapshot.content_digest } : {}),
-          ...(snapshot.content_bytes !== undefined ? { content_bytes: snapshot.content_bytes } : {}),
-          ...(snapshot.error_code ? { snapshot_error_code: snapshot.error_code } : {}),
-          ...(exec?.callId ? { call_id: exec.callId } : {}),
-        }, exec?.agent);
-        if (snapshot.snapshot_state !== 'captured' && snapshot.snapshot_state !== 'missing') {
-          log(
-            'warn',
-            `[observability] 写前快照未采集到内容（${snapshot.snapshot_state}`
-            + `${snapshot.error_code ? `/${snapshot.error_code}` : ''}）：${path}`
-            + '（不影响写入，服务端会标不可回滚）',
-          );
-        }
-      }
+      if (!opts.snapshotAfterPermit && path && WRITE_TOOL_RE.test(String(tool))) recordWriteSnapshot(exec, path);
     } catch (err) {
       // 观测失败绝不能影响工具调用本身
       log('warn', `[observability] pre-execute 上报失败：${String(err)}`);
@@ -487,6 +498,7 @@ export function installObservability(ctx, hub, opts) {
       messageSeq.clear();
     },
     sessionIdOf,
+    recordWriteSnapshot,
     announceSession,
     /**
      * 通用上报入口（供 B 档复用同一条通道，保证事件与观测走同一个会话 id / 缓冲）。

@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import uuid
 from dataclasses import replace
 
 import httpx
@@ -29,10 +30,14 @@ async def permit(session_id, path, operation='write', *, operation_id=None):
     hub = HubManager('test-exec', main.process_event, LeaseStore())
     hub.conn_principal['codearts'] = auth.resolve_principal('test-exec')
     await hub._dispatch('codearts', ws, {
+        'type': 'lease_request', 'session_id': session_id, 'path': path, 'mode': operation,
+        'per_call': True, 'client_os': 'windows', 'workspace_root': 'C:/work'})
+    lease_id = ws.response['lease_id']
+    await hub._dispatch('codearts', ws, {
         'type': 'permit_request', 'request_id': 'request-1', 'session_id': session_id,
         'tool': 'edit_file', 'path': path, 'operation': operation, 'client_os': 'windows',
         'workspace_root': 'C:/work',
-        'operation_id': operation_id,
+        'operation_id': operation_id or uuid.uuid4().hex, 'lease_id': lease_id,
     })
     return ws.response
 
@@ -40,6 +45,7 @@ async def permit(session_id, path, operation='write', *, operation_id=None):
 def set_up(tmp_path, monkeypatch):
     store = AuditStore(str(tmp_path / 'reviews.sqlite'))
     monkeypatch.setattr(main, 'store', store)
+    monkeypatch.setattr(main.hub, 'instruction_store', store)
     monkeypatch.setattr(main, 'sessions', {})
     monkeypatch.setattr(main, 'engine', RuleEngine([
         L1Structure(), L2Hash(), L5TaskPermission(PermissionService(store)),
@@ -189,7 +195,10 @@ def test_websocket_permit_preserves_each_connection_principal(tmp_path, monkeypa
                 assert executor.receive_json()['type'] == 'hello_ack'
                 executor.send_json(request)
                 assert executor.receive_json()['error_code'] == 'E_SESSION_SCOPE'
-                admin.send_json(request)
+                admin.send_json({'type': 'lease_request', 'session_id': 'admin-session',
+                                 'path': 'note.txt', 'mode': 'write', 'per_call': True})
+                lease = admin.receive_json()
+                admin.send_json({**request, 'lease_id': lease['lease_id'], 'operation_id': 'admin-call'})
                 response = admin.receive_json()
                 assert response['decision'] == 'ask'
                 approval = api.get(f"/approvals/{response['approval_id']}", headers=ADMIN)

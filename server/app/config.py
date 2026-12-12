@@ -51,6 +51,9 @@ class Settings:
     maas_endpoint: str = os.getenv("AGENTGUARD_MAAS_ENDPOINT", "")
     maas_model: str = os.getenv("AGENTGUARD_MAAS_MODEL", "")
     maas_api_key: str = os.getenv("AGENTGUARD_MAAS_API_KEY", "")
+    verifier_endpoint: str = os.getenv('AGENTGUARD_VERIFIER_ENDPOINT', '')
+    verifier_model: str = os.getenv('AGENTGUARD_VERIFIER_MODEL', '')
+    verifier_api_key: str = os.getenv('AGENTGUARD_VERIFIER_API_KEY', '')
     semantic_alerts_enabled: bool = os.getenv("AGENTGUARD_SEMANTIC_ALERTS", "1") != "0"
 
 

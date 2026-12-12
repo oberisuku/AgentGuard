@@ -14,6 +14,23 @@ from app.lease import LeasePathError, LeaseStore
 from app.pathutil import E_PATH_CONTEXT_REQUIRED, PathContext
 
 
+def test_connection_heartbeat_and_expiry(monkeypatch):
+    import app.lease as lease_module
+    now = [100.0]
+    monkeypatch.setattr(lease_module.time, "time", lambda: now[0])
+    store = LeaseStore()
+    ctx = PathContext("posix", "/work")
+    _, _, lease_id = store.acquire_scoped(ctx, "a.txt", "call-one", "write", connection_id="one")
+    now[0] = 120.0
+    store.renew_ids("two", {lease_id})
+    assert next(iter(store.status().values()))["holders"][0]["expire_at"] == 130.0
+    store.renew_ids("one", {lease_id})
+    now[0] = 140.0
+    assert not store.acquire_scoped(ctx, "a.txt", "call-two", "write", connection_id="two")[0]
+    now[0] = 151.0
+    assert store.acquire_scoped(ctx, "a.txt", "call-two", "write", connection_id="two")[0]
+
+
 def test_windows_case_equivalent_mutual_exclusion():
     store = LeaseStore()
     ctx = PathContext("windows", "C:\\work")

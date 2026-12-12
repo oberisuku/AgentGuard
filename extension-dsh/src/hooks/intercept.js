@@ -26,7 +26,7 @@
  *     `operation_id`（`call_id` 或稳定标识）；工具**被拦下时如实上报**
  *     `tool_result{state:"not_executed"}`——宿主不会为被拦的工具派发 `tools/result`，
  *     不上报就只能算"结果未知"，绝不能让它看起来像成功。
- *   - **T22 写前快照**：快照采集在 A 档观测层（`fs_write_intent`）完成，本层**不改写行为**；
+ *   - **T08/T22**：文件租约覆盖实际执行；写前快照在租约和许可通过后采集。
  *     回滚写回由 `rollback.js` 在收到服务端下发时执行。
  */
 
@@ -34,7 +34,8 @@ import { DEFAULT_COMMAND_TOOLS, EVENT_TYPE, isCommandTool } from '../protocol.js
 import { EXEC_STATE, markResultReported, operationIdOf } from '../operation.js';
 import { randomUUID } from 'node:crypto';
 
-import { extractPath, resolveOperation } from './observability.js';
+import { extractPath, fileTargets, resolveOperation } from './observability.js';
+import { resolve } from 'node:path';
 import {
   RISK_TOKENS,
   RISK_TOKENS_VERSION,
@@ -136,6 +137,14 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
   const reportEvent = opts.reportEvent ?? (() => {});
   const notify = opts.notify ?? ((msg) => log('warn', msg));
   const timeoutMs = opts.timeoutMs ?? 8000;
+  const activeFiles = new Map();
+  const fileKey = (sessionId, operationId) => JSON.stringify([sessionId, operationId]);
+  async function releaseFile(key) {
+    const ids = activeFiles.get(key);
+    if (!ids) return;
+    activeFiles.delete(key);
+    await Promise.all(ids.map(id => hub.releaseFileLease(id)));
+  }
   // B15：默认开；只有显式 `false` 才关闭（"默认开 + 可关闭/可配名单"）。
   // 支持传函数：决定 2-C 下"服务端只能更严"，生效值由 CommandPolicyStore 单调合并后给出。
   const guardCommandsOf = typeof opts.guardCommands === 'function'
@@ -184,7 +193,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    * @returns {Promise<{decision: string, reason: string, errorCode: string|null, approvalId?: string|null}>}
    */
   const askPermit = async ({
-    sessionId, agent, tool, path, operation, args, signal, callId, operationId,
+    sessionId, agent, tool, path, operation, args, signal, callId, operationId, leaseId, targets,
     destructive, riskTokens, softRiskTokens, commandGuard, inGuardList, riskTokensVersion, parsed,
   }) => {
     try {
@@ -195,6 +204,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         path,
         operation,
         args,
+        leaseId, targets,
         timeoutMs,
         signal,
         ...(callId ? { callId } : {}),
@@ -353,7 +363,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       })).value;
     }
 
-    const path = extractPath(args) ?? '';
+    const path = /(move|rename)/i.test(String(tool)) ? fileTargets(tool, args)[0] : extractPath(args) ?? '';
     if (!path && !opts.runtimeId) {
       // F-018：不发空 path permit；本地拒绝（事件侧已由 observability 报 path_missing）
       log('warn', `[intercept] ${tool} 缺少路径参数，按 fail-closed 本地拒绝`);
@@ -380,23 +390,55 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       }
     }
 
-    const perm = await askPermit({
-      sessionId, agent, tool, path, operation, args, signal, callId, operationId,
-    });
-    return (await applyDecision(perm, {
-      agent,
-      sessionId,
-      tool,
-      path,
-      operation,
-      args,
-      signal,
-      callId,
-      operationId,
-      exec,
-      next,
-      isCommand: false,
-    })).value;
+    const key = fileKey(sessionId, operationId);
+    const call = { sessionId, agent, tool, path, operation, args, signal, callId, operationId, exec };
+    if (activeFiles.has(key)) throw new Error('E_LEASE_IN_FLIGHT：文件调用仍在进行');
+    let leases = [];
+    const targets = [...new Map(fileTargets(tool, args).map(path => {
+      const key = resolve(hub.workspaceRoot || process.cwd(), path);
+      return [process.platform === 'win32' ? key.toLowerCase() : key, path];
+    })).values()];
+    const releaseAll = async () => {
+      const current = leases; leases = [];
+      await Promise.all(current.map(item => hub.releaseFileLease(item.lease_id)));
+    };
+    const filePermit = async () => {
+      for (const target of [...targets].sort()) {
+        const lease = await hub.requestLease({ sessionId, path: target, mode: operation, signal, perCall: true,
+          timeoutMs: timeoutMs > 0 ? timeoutMs : 8000 });
+        if (!lease.granted || !lease.leaseId) {
+          const code = lease.errorCode || 'E_LEASE_PROTOCOL';
+          if (code === 'E_RESOURCE_MAPPING_PENDING')
+            throw new Error('共享目录待核验，请联系管理员在网页“共享存储与挂载确认”绑定来源');
+          throw Object.assign(new Error(code === 'E_LEASE_CONFLICT'
+            ? 'E_LEASE_CONFLICT：文件由其他操作占用，请稍后重试' : '文件租约申请失败：' + code), { code });
+        }
+        leases.push({ path: target, mode: operation, lease_id: lease.leaseId });
+      }
+      const ordered = targets.map(path => leases.find(item => item.path === path));
+      const perm = await askPermit({ ...call, leaseId: ordered[0].lease_id, targets: ordered });
+      if (perm.decision !== 'allow') {
+        await releaseAll();
+      }
+      return perm;
+    };
+    try {
+      const perm = await filePermit();
+      return (await applyDecision(perm, { ...call, filePermit, isCommand: false, next: async () => {
+        if (signal?.aborted || leases.some(item => !hub.holdsLease(item.lease_id))) throw new Error('文件租约已失效或请求已取消');
+        for (const item of leases) await hub.validateFileLease(item.lease_id, item.path);
+        activeFiles.set(key, leases.map(item => item.lease_id));
+        if (operation === 'write') opts.recordWriteSnapshot?.(exec, path);
+        const decision = await next();
+        if (decision?.kind === 'deny') await releaseFile(key);
+        return decision;
+      } })).value;
+    } catch (error) {
+      activeFiles.delete(key);
+      await releaseAll();
+      reportNotExecuted(call, { by: 'file_guard', error_code: error.code, reason: String(error.message) });
+      throw error;
+    }
   };
 
   /**
@@ -566,8 +608,9 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
    */
   const handleAsk = async (perm, c) => {
     const {
-      agent, sessionId, tool, path, operation, args, signal, callId, next, isCommand, operationId,
+      agent, sessionId, tool, operation, args, signal, callId, next, isCommand, operationId,
     } = c;
+    const path = perm.approvalPath || c.path;
     const approvalId = perm.approvalId ?? null;
     // AC11：离线兜底的本地审批（没有 Hub 参与），审计里要能区分
     const offline = c.offline === true;
@@ -751,16 +794,15 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         return { decision: 'allow', value };
       }
       // 文件类：重放裁决，确认授权真的生效（不把"批准"当"放行"）
-      let replay = await askPermit({
-        sessionId, agent, tool, path, operation, args, signal, callId, operationId,
-      });
+      let replay = await c.filePermit();
+      if (replay.decision === 'ask' && replay.approvalId && replay.approvalId !== approvalId) {
+        return handleAsk(replay, c);
+      }
       if (replay.decision !== 'allow' && replay.decision === 'ask' && authId !== null && decision.by === 'hub') {
         // 远程已批准但授权还没回写（B05 未交付时的兼容补救）：补一次 confirm 再重放
         const confirmed = await rest.confirmAuthorization(taskId, authId, 'confirm', confirmedBy);
         if (confirmed.ok) {
-          replay = await askPermit({
-            sessionId, agent, tool, path, operation, args, signal, callId, operationId,
-          });
+          replay = await c.filePermit();
         }
       }
       if (replay.decision !== 'allow') {
@@ -866,11 +908,21 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
   };
 
   const dispose = ctx.on('tools/pre-execute', listener);
+  const disposeResult = ctx.on('tools/result', (exec, result) => {
+    const key = fileKey(sessionIdOf(exec?.agent) || String(exec?.agent?.id ?? ''), operationIdOf(exec));
+    if (!result?.isError) for (const id of activeFiles.get(key) || []) hub.completeFileLease(id);
+    return releaseFile(key);
+  });
   log(
     'info',
     `[intercept] B 档已装配（文件工具拦截=on，命令工具纳管=${guardCommandsOf() ? 'on' : 'off'}`
     + `，命令名单=[${commandGuardListOf().join(',')}]，requireBinding=${requireBinding}`
     + `，审批停等=${Math.round(approvalWaitMs / 1000)}s/轮询 ${approvalPollMs}ms）`,
   );
-  return { dispose };
+  return { dispose() {
+    dispose?.();
+    disposeResult?.();
+    // The client stops heartbeats on disconnect; in-flight operations retain the TTL grace period.
+    activeFiles.clear();
+  } };
 }

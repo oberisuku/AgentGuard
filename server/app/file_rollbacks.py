@@ -266,7 +266,7 @@ def summarize(results):
 
 def execution_response(response):
     results = response["results"]
-    for code in ("E_ROLLBACK_CONFLICT", "E_NOT_ROLLBACKABLE"):
+    for code in ("E_ROLLBACK_CONFLICT", "E_NOT_ROLLBACKABLE", "E_LEASE_CONFLICT"):
         if results and all(row.get("error_code") == code for row in results):
             return JSONResponse({"code": code, **response}, status_code=409)
     return response
@@ -360,7 +360,8 @@ def build_router(get_store, authenticate, check_scope, get_hub, process_event):
     @router.post("/sessions/{sid}/rollback")
     async def rollback(sid: str, body: RollbackBody, x_agentguard_token: str | None = Header(None),
                        idempotency_key: str | None = Header(None, max_length=128)):
-        principal = await authorize(x_agentguard_token, sid, mutate=True)
+        principal = authenticate(x_agentguard_token, roles=('admin',))
+        await check_scope(principal, sid, allow_legacy_binding=False)
         if body.triggered_by != principal.subject:
             raise HTTPException(400, "E_ROLLBACK_NO_TRIGGER")
         dangerous = body.mode == "session_all"

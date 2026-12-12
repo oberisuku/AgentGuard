@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 
 const registryKey = Symbol.for('agentguard.codearts.file-permits.v1');
-type Entry = { digest: string; result: Promise<void> };
+export interface FileLease {
+  valid(): boolean;
+  release(): Promise<void>;
+  complete(): void;
+}
+type Entry = { digest: string; result: Promise<FileLease> };
 const processRegistry = globalThis as typeof globalThis & { [registryKey]?: Map<string, Entry> };
 const requests = processRegistry[registryKey] ??= new Map();
 const keepSettledMs = 30_000;
@@ -19,7 +24,7 @@ function keyOf(scope: string, input: ToolInput, tool: string): string | undefine
 
 /** Share one decision between copies of this hook for an identical host file-tool call. */
 export function authorizeFileCall(scope: string, input: ToolInput, tool: string,
-                                  args: unknown, authorize: () => Promise<void>): Promise<void> {
+                                  args: unknown, authorize: () => Promise<FileLease>): Promise<FileLease> {
   const key = keyOf(scope, input, tool);
   if (!key) return authorize();
   let digest: string;
@@ -39,7 +44,15 @@ export function authorizeFileCall(scope: string, input: ToolInput, tool: string,
   const scheduleCleanup = () => setTimeout(() => {
     if (requests.get(key) === entry) requests.delete(key);
   }, keepSettledMs).unref();
-  void entry.result.then(scheduleCleanup, scheduleCleanup);
+  void entry.result.then(lease => {
+    // Retain deduplication while the host operation owns the lease, even for a long-running tool.
+    const prune = () => {
+      if (requests.get(key) !== entry) return;
+      if (!lease.valid()) requests.delete(key);
+      else setTimeout(prune, keepSettledMs).unref();
+    };
+    setTimeout(prune, keepSettledMs).unref();
+  }, scheduleCleanup);
   return entry.result;
 }
 

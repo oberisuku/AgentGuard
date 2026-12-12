@@ -15,6 +15,10 @@ const { RestClient } = await import('../dist/rest_client.js');
 const { AgentGuardPlugin } = await import('../dist/index.js');
 
 HubClient.prototype.connect = () => {};
+HubClient.prototype.lease = async () => ({ granted: true, leaseId: 'fixture-lease' });
+HubClient.prototype.holdsLease = () => true;
+HubClient.prototype.validateFileLease = async () => {};
+HubClient.prototype.releaseLeaseById = () => {};
 HubClient.prototype.event = () => {};
 let permits = 0;
 HubClient.prototype.permit = async () => ++permits === 1

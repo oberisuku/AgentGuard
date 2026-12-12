@@ -51,6 +51,7 @@ class Lease:
     mode: str           # read | write
     expire_at: float
     lease_id: str = ""
+    connection_id: str | None = None
 
 
 class LeaseStore:
@@ -68,7 +69,7 @@ class LeaseStore:
                 del self._leases[path]
 
     def _acquire_key(self, key: str, owner: str, mode: str,
-                     ttl_ms: int) -> tuple[bool, float, str]:
+                     ttl_ms: int, connection_id: str | None = None) -> tuple[bool, float, str]:
         if mode not in ("read", "write"):
             return False, 0.0, ""
         self._expire()
@@ -77,11 +78,13 @@ class LeaseStore:
         holders = self._leases.get(key)
 
         if not holders:
-            lease = Lease(key, owner, mode, now + ttl, uuid.uuid4().hex)
+            lease = Lease(key, owner, mode, now + ttl, uuid.uuid4().hex, connection_id)
             self._leases[key] = {owner: lease}
             return True, lease.expire_at, lease.lease_id
 
         if owner in holders:  # 续约/升级：不新增记录
+            if holders[owner].connection_id != connection_id:
+                return False, 0.0, ""
             if mode == "read" or len(holders) == 1:
                 holders[owner].expire_at = now + ttl
                 holders[owner].mode = mode
@@ -93,7 +96,7 @@ class LeaseStore:
             return False, 0.0, ""
         if any(l.mode == "write" for l in holders.values()):
             return False, 0.0, ""
-        lease = Lease(key, owner, mode, now + ttl, uuid.uuid4().hex)
+        lease = Lease(key, owner, mode, now + ttl, uuid.uuid4().hex, connection_id)
         holders[owner] = lease
         return True, lease.expire_at, lease.lease_id
 
@@ -105,37 +108,37 @@ class LeaseStore:
         return granted, expires_at
 
     def acquire_scoped(self, ctx: PathContext, path: str, owner: str, mode: str,
-                       ttl_ms: int = 0) -> tuple[bool, float, str]:
+                       ttl_ms: int = 0, *, connection_id: str | None = None) -> tuple[bool, float, str]:
         """新接口：返回 (是否授予, 到期时间, lease_id)；无路径身份则拒绝。"""
         resolved = canonicalize(path, ctx)
         if resolved.error_code or resolved.unresolved:
             raise LeasePathError(resolved.error_code or "E_PATH_UNRESOLVED")
-        return self._acquire_key(resolved.identity, owner, mode, ttl_ms)
+        return self._acquire_key(resolved.identity, owner, mode, ttl_ms, connection_id)
 
-    def release(self, path: str, owner: str) -> bool:
+    def release(self, path: str, owner: str, connection_id: str | None = None) -> bool:
         key = normalize_path(path)
         holders = self._leases.get(key)
-        if holders and owner in holders:
+        if holders and owner in holders and holders[owner].connection_id == connection_id:
             del holders[owner]
             if not holders:
                 del self._leases[key]
             return True
         return False
 
-    def release_by_id(self, lease_id: str) -> bool:
+    def release_by_id(self, lease_id: str, connection_id: str | None = None) -> bool:
         """按租约编号释放；找不到返回 False（端点/回执据此报 not_found）。"""
         if not lease_id:
             return False
         for key, holders in list(self._leases.items()):
             for owner, lease in list(holders.items()):
-                if lease.lease_id == lease_id:
+                if lease.lease_id == lease_id and lease.connection_id == connection_id:
                     del holders[owner]
                     if not holders:
                         del self._leases[key]
                     return True
         return False
 
-    def renew_owner(self, owner: str, ttl_ms: int = 0) -> int:
+    def renew_owner(self, owner: str, ttl_ms: int = 0, connection_id: str | None = None) -> int:
         """heartbeat 续约某 owner 的所有租约，返回续约数量。"""
         self._expire()
         ttl = (ttl_ms / 1000.0) if ttl_ms else self.default_ttl_s
@@ -143,10 +146,24 @@ class LeaseStore:
         n = 0
         for holders in self._leases.values():
             lease = holders.get(owner)
-            if lease is not None:
+            if lease is not None and lease.connection_id == connection_id:
                 lease.expire_at = now + ttl
                 n += 1
         return n
+
+    def renew_ids(self, connection_id: str, ids: set[str]) -> None:
+        self._expire()
+        expiry = time.time() + self.default_ttl_s
+        for holders in self._leases.values():
+            for lease in holders.values():
+                if lease.connection_id == connection_id and lease.lease_id in ids:
+                    lease.expire_at = expiry
+
+    def owns(self, lease_id: str, key: str, connection_id: str, mode: str | None = None) -> bool:
+        self._expire()
+        return any(lease.lease_id == lease_id and lease.connection_id == connection_id
+                   and (mode is None or lease.mode == 'write' or lease.mode == mode)
+                   for lease in self._leases.get(key, {}).values())
 
     def status(self) -> dict[str, dict]:
         """状态只增字段：resource_identity 与 lease_id，不改变旧键语义。"""

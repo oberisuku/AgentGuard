@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -20,8 +22,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .auth import Principal, allow_message_body
 from .lease import LeasePathError, LeaseStore, canonical_lease_key
-from .pathutil import PathError, resolve_path_context
+from .pathutil import PathError, resolve_path_context, canonicalize
 from .models import AgentSource, Event, EventType
+from .command_decision import COMMAND_TOOLS
+from .permission import PermissionService
 
 # 事件处理回调：由 main.process_event 注入，避免 hub 反向依赖 main（循环导入）。
 EventHandler = Callable[[Event], Awaitable[dict]]
@@ -57,6 +61,9 @@ class HubManager:
         self.connection_ids: dict[WebSocket, str] = {}
         self.rollback_waiters: dict[str, tuple[WebSocket, asyncio.Future]] = {}
         self.rollback_reports: OrderedDict[str, tuple[str, str, str, str]] = OrderedDict()
+        self.resource_resolver = None
+        self.file_grants: dict[str, dict] = {}
+        self.file_resources: OrderedDict[tuple, dict] = OrderedDict()
 
     async def handle(self, websocket: WebSocket) -> None:
         """WebSocket 端点。先校验 query token，再等 hello 握手。"""
@@ -100,6 +107,7 @@ class HubManager:
             await websocket.send_json({
                 "type": "hello_ack", "ok": True, "hub_version": "0.1.0", "policy": "fail-closed",
                 "report_body_allowed": allow_message_body.get(),
+                "resource_identity_supported": self.resource_resolver is not None,
                 "required_fields": [] if first.get("client_os") else ["client_os"],
             })
             while True:
@@ -113,7 +121,11 @@ class HubManager:
 
     def _unregister(self, agent: str, websocket: WebSocket) -> None:
         """断开清理：仅当当前登记连接即本实例时才清理（旧连接不删新连接，修复③）。"""
-        self.connection_ids.pop(websocket, None)
+        connection_id = self.connection_ids.pop(websocket, None)
+        self.file_grants = {key: value for key, value in self.file_grants.items()
+                            if value['connection_id'] != connection_id}
+        self.file_resources = OrderedDict((key, value) for key, value in self.file_resources.items()
+                                          if key[0] != connection_id)
         if self.conns.get(agent) is websocket:
             self.conns.pop(agent, None)
             self.conn_principal.pop(agent, None)
@@ -140,6 +152,33 @@ class HubManager:
         recent[session_id] = None
         if len(recent) > 32:
             del recent[next(iter(recent))]
+
+    async def check_file_lease(self, ws, path, mode, session_id, *, lease_id,
+                               operation_id=None, context=None):
+        if not isinstance(path, str) or not path.strip() or mode not in ('read', 'write'):
+            raise LeasePathError('E_FILE_LEASE_REQUIRED')
+        proof = self.file_grants.get(lease_id) if isinstance(lease_id, str) else None
+        connection_id = self.connection_ids.get(ws)
+        if not proof or proof['connection_id'] != connection_id or proof['session_id'] != session_id:
+            raise LeasePathError('E_FILE_LEASE_REQUIRED')
+        ctx = context or proof['context']
+        target = canonicalize(path, ctx)
+        if (target.error_code or target.unresolved or target.identity != proof['local_identity']
+                or not self.lease.owns(lease_id, proof['key'], connection_id, mode)):
+            raise LeasePathError('E_FILE_LEASE_REQUIRED')
+        if operation_id is not None:
+            if (not proof['per_call'] or not isinstance(operation_id, str) or not operation_id
+                    or len(operation_id) > 256 or proof.get('operation_id') not in (None, operation_id)):
+                raise LeasePathError('E_FILE_LEASE_REQUIRED')
+            proof['operation_id'] = operation_id
+        if self.resource_resolver is not None:
+            key = await self.resource_resolver(proof['resource'], path, proof['context'], {
+                'type': 'lease_validate', 'session_id': session_id, 'mode': mode})
+            if key != proof['key']:
+                raise LeasePathError('E_RESOURCE_PATH_CHANGED')
+        if not self.lease.owns(lease_id, proof['key'], connection_id, mode):
+            raise LeasePathError('E_FILE_LEASE_REQUIRED')
+        return proof
 
     async def _dispatch(self, agent: str, ws: WebSocket, msg: dict[str, Any], *,
                         principal: Principal | None = None,
@@ -244,12 +283,85 @@ class HubManager:
                 ev._permit_request = True
                 ev._principal = principal if connection_path is not None else self.conn_principal.get(agent)
                 self._note_session(agent, ws, ev.session_id)
-                result = await self.event_handler(ev)
+                file_call = tool.lower() not in COMMAND_TOOLS and (
+                    bool(payload['path']) or payload.get('operation') in ('read', 'write') or tool.lower() in {
+                        'read', 'read_file', 'readfile', 'write', 'write_file', 'edit', 'edit_file',
+                        'delete', 'delete_file', 'move', 'move_file', 'rename', 'rename_file'})
+                # The application always has an audit store. Transport-only callbacks may omit it.
+                enforce = file_call and (self.instruction_store is not None or bool(client_os))
+                targets = []
+                path_ctx = resolve_path_context(payload, None, None)
+                if enforce:
+                    if isinstance(path_ctx, PathError):
+                        raise LeasePathError(path_ctx.error_code)
+                    if ev._principal and 'admin' not in ev._principal.roles and self.instruction_store:
+                        binding = await self.instruction_store.get_binding(ev.session_id)
+                        if not binding or binding.get('principal') != ev._principal.subject:
+                            raise LeasePathError('E_SESSION_SCOPE')
+                    targets = msg.get('file_targets') or [dict(path=payload['path'], mode=payload.get('operation'),
+                                                              lease_id=msg.get('lease_id'))]
+                    if (not isinstance(targets, list) or not 1 <= len(targets) <= 16
+                            or any(not isinstance(item, dict) for item in targets)
+                            or targets[0].get('path') != payload['path']
+                            or any(item.get('mode') != payload.get('operation') for item in targets)
+                            or payload.get('operation') not in ('read', 'write')
+                            or ('move' in tool.lower() or 'rename' in tool.lower()) and len(targets) < 2):
+                        raise LeasePathError('E_FILE_TARGETS_REQUIRED')
+                    for target in targets:
+                        await self.check_file_lease(ws, target.get('path'), target.get('mode'), ev.session_id,
+                            lease_id=target.get('lease_id'), operation_id=payload.get('operation_id') or payload.get('call_id') or '',
+                            context=path_ctx)
+
+                def target_event(index):
+                    if index == 0:
+                        return ev
+                    extra = dict(payload, path=targets[index]['path'], parent_operation_id=payload.get('operation_id'))
+                    for key in ('operation_id', 'call_id'):
+                        if key in extra:
+                            extra[key] += f':target:{index}'
+                    child = Event(session_id=ev.session_id, agent=ev.agent, type=ev.type,
+                                  timestamp=ev.timestamp, payload=extra, client_os=client_os, workspace_root=workspace_root)
+                    child._permit_request, child._principal = True, ev._principal
+                    return child
+
+                pending = None
+                if len(targets) > 1:
+                    # Discover missing approvals without consuming earlier once-only grants.
+                    for index, target in enumerate(targets):
+                        preview = await PermissionService(self.instruction_store).check(
+                            target['mode'], target['path'], ev.session_id, request_ctx=payload,
+                            strict=True, legacy_fallback=False, unbound_policy='deny', permit_request=True)
+                        if preview.decision != 'allow':
+                            pending = index
+                            break
+                if pending is not None:
+                    result = await self.event_handler(target_event(pending))
+                    result['approval_path'] = targets[pending]['path']
+                else:
+                    result = await self.event_handler(ev)
+                    if result.get('verdict') == 'ok':
+                        for index in range(1, len(targets)):
+                            result = await self.event_handler(target_event(index))
+                            if result.get('verdict') != 'ok':
+                                result['approval_path'] = targets[index]['path']
+                                break
+                if enforce and result.get('verdict') == 'ok':
+                    for target in targets:
+                        await self.check_file_lease(ws, target['path'], target['mode'], ev.session_id,
+                            lease_id=target['lease_id'], operation_id=payload.get('operation_id') or payload.get('call_id') or '',
+                            context=path_ctx)
                 verdict = result.get("verdict", "ok")
                 decision = {"block": "deny", "suspicious": "ask"}.get(verdict, "allow")
                 reason = result.get("reason", "")
-                metadata = {key: result[key] for key in ("approval_id", "expires_at", "error_code", "hint", "default_hit")
+                metadata = {key: result[key] for key in ("approval_id", "approval_path", "expires_at", "error_code", "hint", "default_hit")
                             if key in result}
+            except LeasePathError as exc:
+                decision, reason = 'deny', '文件租约或资源身份核验失败'
+                metadata = {'error_code': exc.code}
+                if self.instruction_store is not None:
+                    await self.instruction_store.insert_admin_audit(
+                        principal.subject if principal else None, 'file_lease_check', str(msg.get('path', '')),
+                        result='denied', error_code=exc.code)
             except Exception as e:  # noqa: BLE001
                 decision, reason = "deny", f"hub error（fail-closed）: {e}"
             print(f"[AgentGuard] permit from {agent}: decision={decision} reason={reason}")
@@ -261,11 +373,14 @@ class HubManager:
                 **metadata,
             })
 
-        elif t == "lease_request":
-            owner = msg.get("session_id", agent)
-            base = self.conn_ctx.get(agent, {})
+        elif t in ("lease_request", "lease_validate"):
+            connection_id = self.connection_ids.get(ws)
+            per_call = msg.get("per_call") is True
+            owner = uuid.uuid4().hex if per_call else msg.get("session_id", agent)
+            base = connection_path if connection_path is not None else self.conn_ctx.get(agent, {})
             request_ctx = {
                 "client_os": msg.get("client_os") or base.get("client_os"),
+                "host": base.get("host"),
                 "workspace_root": msg.get("workspace_root")
                 or base.get("workspace_root"),
             }
@@ -279,17 +394,43 @@ class HubManager:
                 resource_identity = ""
             else:
                 try:
-                    granted, expires_at, lease_id = self.lease.acquire_scoped(
-                        ctx, path, owner, mode, int(msg.get("ttl_ms", 0)))
-                    error_code = None
+                    target = canonicalize(path, ctx)
+                    if target.error_code or target.unresolved:
+                        raise LeasePathError(target.error_code or "E_PATH_UNRESOLVED")
                     resource_identity = canonical_lease_key(path, ctx)
+                    if self.resource_resolver is not None:
+                        resource_identity = await self.resource_resolver(msg.get("resource"), path, ctx, msg)
+                    if t == "lease_validate":
+                        lease_id = str(msg.get("lease_id") or "")
+                        proof = self.file_grants.get(lease_id)
+                        if proof:
+                            await self.check_file_lease(ws, path, mode, msg.get('session_id') or proof['session_id'],
+                                                       lease_id=lease_id, context=ctx)
+                        granted = self.lease.owns(lease_id, resource_identity, connection_id, mode)
+                        expires_at = 0.0
+                    else:
+                        granted, expires_at, lease_id = self.lease._acquire_key(
+                            resource_identity, owner, mode, 0 if per_call else int(msg.get("ttl_ms", 0)),
+                            connection_id=connection_id)
+                        if granted:
+                            proof = dict(key=resource_identity, local_identity=target.identity, context=ctx,
+                                connection_id=connection_id, session_id=msg.get('session_id', ''),
+                                per_call=per_call, operation_id=None, resource=msg.get('resource'))
+                            self.file_grants[lease_id] = proof
+                            history_key = (connection_id, proof['session_id'], target.identity)
+                            self.file_resources.pop(history_key, None)
+                            self.file_resources[history_key] = proof.copy()
+                            while len(self.file_resources) > 4096:
+                                self.file_resources.popitem(last=False)
+                    error_code = None if granted else "E_LEASE_CONFLICT"
                 except LeasePathError as exc:
                     granted, expires_at, lease_id = False, 0.0, ""
                     error_code = exc.code
                     resource_identity = ""
             await ws.send_json({
-                "type": "lease_result",
+                "type": "lease_validation" if t == "lease_validate" else "lease_result",
                 "request_id": request_id,
+                "per_call": per_call,
                 "resource_identity": resource_identity,
                 "granted": granted,
                 "mode": mode,
@@ -299,21 +440,24 @@ class HubManager:
             })
             if self.instruction_store is not None:
                 await self.instruction_store.insert_admin_audit(
-                    None, "lease_grant", resource_identity or path,
+                    principal.subject if principal else None, "lease_grant", resource_identity or path,
                     result="ok" if granted else "denied",
                     error_code=error_code)
 
         elif t == "lease_release":
             lease_id = str(msg.get("lease_id") or "")
             if lease_id:
-                released = self.lease.release_by_id(lease_id)
+                released = self.lease.release_by_id(lease_id, self.connection_ids.get(ws))
+                if released:
+                    self.file_grants.pop(lease_id, None)
                 target = lease_id
             else:
                 released = self.lease.release(
-                    msg.get("path", ""), msg.get("session_id", agent))
+                    msg.get("path", ""), msg.get("session_id", agent), self.connection_ids.get(ws))
                 target = msg.get("path", "")
             await ws.send_json({
                 "type": "lease_release_ack",
+                "request_id": msg.get("request_id"),
                 "lease_id": lease_id,
                 "released": released,
             })
@@ -322,11 +466,13 @@ class HubManager:
                     None, "lease_release", target,
                     result="ok" if released else "not_found")
 
-        elif t == "lease_release":
-            self.lease.release(msg.get("path", ""), msg.get("session_id", agent))
-
         elif t == "heartbeat":
-            self.lease.renew_owner(msg.get("session_id", agent), int(msg.get("ttl_ms", 0)))
+            connection_id = self.connection_ids.get(ws)
+            ids = msg.get("lease_ids")
+            if isinstance(ids, list) and connection_id:
+                self.lease.renew_ids(connection_id, {i for i in ids if isinstance(i, str)})
+            else:
+                self.lease.renew_owner(msg.get("session_id", agent), int(msg.get("ttl_ms", 0)), connection_id)
 
         elif t == "instruction_ack":
             instruction_id = str(msg.get("instruction_id") or "")
@@ -363,6 +509,111 @@ class HubManager:
         if (ws is None or self.connection_ids.get(ws) != connection_id
                 or self.capabilities(agent).get("rollback") is not True):
             return {"result": "failed", "reason": "原宿主连接不可用，或宿主未声明安全写回能力。"}
+        ctx = resolve_path_context(self.conn_ctx.get(agent, {}), None, None)
+        if isinstance(ctx, PathError):
+            return dict(result='failed', reason='缺少原宿主路径上下文', error_code=ctx.error_code)
+        target = canonicalize(args['path'], ctx)
+        if target.error_code or target.unresolved or not target.is_absolute:
+            return dict(result='failed', reason='回滚目标路径无效', error_code='E_RESOURCE_PATH')
+        previous = self.file_resources.get((connection_id, args['session_id'], target.identity))
+        try:
+            if self.resource_resolver is not None:
+                if not previous:
+                    raise LeasePathError('E_FILE_LEASE_REQUIRED')
+                key = await self.resource_resolver(previous['resource'], args['path'], previous['context'], {
+                    'type': 'lease_validate', 'session_id': args['session_id'], 'mode': 'write'})
+                if key != previous['key']:
+                    raise LeasePathError('E_RESOURCE_PATH_CHANGED')
+            else:
+                key = canonical_lease_key(args['path'], ctx)
+            granted, _, lease_id = self.lease._acquire_key(key, uuid.uuid4().hex, 'write', 30000,
+                                                        connection_id=connection_id)
+            if not granted:
+                raise LeasePathError('E_LEASE_CONFLICT')
+        except LeasePathError as exc:
+            return dict(result='conflict', reason='回滚资源或写租约核验失败', error_code=exc.code)
+        self.file_grants[lease_id] = dict(key=key, local_identity=target.identity, context=ctx,
+            connection_id=connection_id, session_id=args['session_id'], per_call=True,
+            operation_id=None, resource=previous['resource'] if previous else None)
+        outcome = None
+        try:
+            outcome = await self._restore_with_lease(ws, connection_id, dict(args, lease_id=lease_id))
+            return outcome
+        finally:
+            if outcome is not None and outcome.get('result') != 'unconfirmed':
+                self.lease.release_by_id(lease_id, connection_id)
+                self.file_grants.pop(lease_id, None)
+
+    async def query_file_evidence(self, agent, session_id, path, include_text=False):
+        """Read-only, bounded host query under the same resource coordination as tool calls."""
+        if include_text and not allow_message_body.get():
+            return dict(ok=False, error_code='E_SPACE_BODY_DISABLED')
+        ws = self.conns.get(agent)
+        if ws is None:
+            return dict(ok=False, error_code='E_EVIDENCE_HOST_OFFLINE')
+        if self.capabilities(agent).get('evidence_read') is not True:
+            return dict(ok=False, error_code='E_EVIDENCE_HOST_UPGRADE')
+        connection_id = self.connection_ids.get(ws)
+        ctx = resolve_path_context(self.conn_ctx.get(agent, {}), None, None)
+        if isinstance(ctx, PathError):
+            return dict(ok=False, error_code=ctx.error_code)
+        target = canonicalize(path, ctx)
+        if target.error_code or target.unresolved or not target.is_absolute:
+            return dict(ok=False, error_code='E_RESOURCE_PATH')
+        previous = self.file_resources.get((connection_id, session_id, target.identity))
+        lease_id, confirmed = None, False
+        try:
+            if self.resource_resolver:
+                if not previous:
+                    raise LeasePathError('E_FILE_LEASE_REQUIRED')
+                key = await self.resource_resolver(previous['resource'], path, previous['context'], {
+                    'type': 'lease_validate', 'session_id': session_id, 'mode': 'read'})
+                if key != previous['key']:
+                    raise LeasePathError('E_RESOURCE_PATH_CHANGED')
+            else:
+                key = canonical_lease_key(path, ctx)
+            granted, _, lease_id = self.lease._acquire_key(key, uuid.uuid4().hex, 'read', 30000,
+                                                        connection_id=connection_id)
+            if not granted:
+                raise LeasePathError('E_LEASE_CONFLICT')
+            self.file_grants[lease_id] = dict(key=key, local_identity=target.identity, context=ctx,
+                connection_id=connection_id, session_id=session_id, per_call=True,
+                operation_id=None, resource=previous['resource'] if previous else None)
+            instruction_id = uuid.uuid4().hex
+            future = asyncio.get_running_loop().create_future()
+            self.rollback_waiters[instruction_id] = (ws, future)
+            try:
+                await self._send_instruction(ws, 'verify_file', 'evidence', dict(path=target.path,
+                    session_id=session_id, lease_id=lease_id, include_text=bool(include_text)), instruction_id)
+                reply = await asyncio.wait_for(future, timeout=8)
+                confirmed = True
+                if not reply.get('ok') or not isinstance(reply.get('evidence'), dict):
+                    return dict(ok=False, error_code=reply.get('error_code', 'E_EVIDENCE_UNAVAILABLE'))
+                value = reply['evidence']
+                if (type(value.get('exists')) is not bool or type(value.get('bytes')) is not int
+                        or not 0 <= value['bytes'] <= 1024 * 1024
+                        or (value['exists'] and (not isinstance(value.get('sha256'), str)
+                            or not re.fullmatch('[0-9a-f]{64}', value['sha256'])))
+                        or (not value['exists'] and (value.get('sha256') is not None or value['bytes'] != 0 or 'text' in value))
+                        or set(value) - {'exists', 'sha256', 'bytes', 'text', 'text_unavailable'}
+                        or len(json.dumps(value)) > 20000 or value.get('text') is not None
+                        and (not include_text or not isinstance(value['text'], str) or len(value['text']) > 8192)):
+                    raise LeasePathError('E_EVIDENCE_INVALID')
+                await self.check_file_lease(ws, path, 'read', session_id, lease_id=lease_id)
+                return dict(ok=True, evidence={**value, 'agent': agent, 'connection_id': connection_id,
+                                               'resource_identity': key})
+            finally:
+                self.rollback_waiters.pop(instruction_id, None)
+        except LeasePathError as exc:
+            return dict(ok=False, error_code=exc.code)
+        except (asyncio.TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+            return dict(ok=False, error_code='E_EVIDENCE_UNCONFIRMED')
+        finally:
+            if lease_id and confirmed:
+                self.lease.release_by_id(lease_id, connection_id)
+                self.file_grants.pop(lease_id, None)
+
+    async def _restore_with_lease(self, ws, connection_id, args):
         instruction_id = uuid.uuid4().hex
         self.rollback_reports[instruction_id] = (
             connection_id, args["session_id"], args["operation_id"], args["path"],

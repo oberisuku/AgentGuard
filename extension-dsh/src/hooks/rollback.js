@@ -24,6 +24,7 @@
  */
 
 import { EVENT_TYPE } from '../protocol.js';
+import { verifyRollbackPath } from '../resource_identity.js';
 import {
   E_ROLLBACK_WRITE_FAILED,
   restoreFileContent,
@@ -162,6 +163,9 @@ export function installRollback(ctx, hub, opts = {}) {
     // 4) 写回（内容/摘要/冲突全部在 restoreFileContent 里逐项校验）
     let outcome;
     try {
+      verifyRollbackPath(args.path, opts.workspaceRoot);
+      await hub.validateRollbackLease(args.lease_id, args.path, sessionId);
+      verifyRollbackPath(args.path, opts.workspaceRoot);
       outcome = restoreFileContent({
         path: args.path,
         content: args.content,

@@ -19,6 +19,7 @@ EXEC = {'X-AgentGuard-Token': 'b17-exec'}
 def test_command_policy_and_approval_over_real_routes(tmp_path, monkeypatch):
     store = AuditStore(str(tmp_path / 'b17.sqlite'))
     monkeypatch.setattr(main, 'store', store)
+    monkeypatch.setattr(main.hub, 'instruction_store', store)
     monkeypatch.setattr(main, 'sessions', {})
     monkeypatch.setattr(main.permission_service, 'store', store)
     monkeypatch.setattr(main.policy_service, '_snapshot', DEFAULT_POLICY)

@@ -112,6 +112,31 @@ def test_lease_release_by_id_and_request_context():
     run(_lease())
 
 
+def test_per_call_leases_are_owned_by_the_connection():
+    async def scenario():
+        lease = LeaseStore()
+        hub = _hub(_Handler("ok"), lease=lease)
+        first, second = _FakeWS(), _FakeWS()
+        hub.connection_ids[first] = "connection-one"
+        hub.connection_ids[second] = "connection-two"
+        request = {"type": "lease_request", "path": "/work/shared.txt", "client_os": "posix",
+                   "workspace_root": "/work", "session_id": "same-session", "per_call": True}
+        await hub._dispatch("codearts", first, {**request, "request_id": "first"})
+        held = first.sent[-1]["lease_id"]
+        assert first.sent[-1]["granted"]
+        await hub._dispatch("dsh", second, request)
+        assert second.sent[-1]["error_code"] == "E_LEASE_CONFLICT"
+        await hub._dispatch("codearts", first, request)
+        assert not first.sent[-1]["granted"]  # A second operation in the same session also conflicts.
+        await hub._dispatch("dsh", second, {"type": "lease_release", "lease_id": held})
+        assert not second.sent[-1]["released"]
+        await hub._dispatch("codearts", first, {"type": "lease_release", "lease_id": held})
+        assert first.sent[-1]["released"]
+        await hub._dispatch("dsh", second, request)
+        assert second.sent[-1]["granted"]
+    run(scenario())
+
+
 async def _lease():
     lease = LeaseStore()
     hub = _hub(_Handler("ok"), lease=lease)
@@ -142,3 +167,27 @@ async def _lease():
     assert result["error_code"] == "E_PATH_CONTEXT_REQUIRED"
     # D-4：请求级 id 必须回显，客户端才能按请求配对
     assert result["request_id"] == "req-1"
+
+
+def test_evidence_receipts_are_bounded_and_do_not_accept_fabricated_shapes():
+    async def scenario():
+        ws = _FakeWS()
+        hub = _hub(_Handler())
+        hub.conns['codearts'] = ws
+        hub.conn_caps['codearts'] = {'evidence_read': True}
+        hub.connection_ids[ws] = 'host'
+        hub.conn_ctx['codearts'] = {'client_os': 'posix', 'workspace_root': '/work'}
+        for value in (
+            {'exists': True, 'sha256': 'wrong', 'bytes': 1},
+            {'exists': True, 'sha256': 'a' * 64, 'bytes': 2 ** 32},
+            {'exists': False, 'sha256': None, 'bytes': 0, 'text': 'not actually read'},
+            {'exists': True, 'sha256': 'a' * 64, 'bytes': 1, 'extra': 'untrusted field'},
+        ):
+            async def answer(socket, action, target, args, instruction_id):
+                assert action == 'verify_file' and args['include_text'] is False
+                hub.rollback_waiters[instruction_id][1].set_result({'ok': True, 'evidence': value})
+            hub._send_instruction = answer
+            result = await hub.query_file_evidence('codearts', 'chat', '/work/source.txt')
+            assert result == {'ok': False, 'error_code': 'E_EVIDENCE_INVALID'}
+            assert not hub.file_grants
+    run(scenario())

@@ -84,6 +84,12 @@ function makeHub(decisions) {
   const queue = [...decisions];
   return {
     calls,
+    async requestLease() { return { granted: true, leaseId: 'fixture-lease' }; },
+    holdsLease() { return true; },
+    releaseLease() {},
+    async releaseFileLease() {},
+    async validateFileLease() {},
+    completeFileLease() {},
     async requestPermit(req) {
       calls.push(req);
       const next = queue.length > 1 ? queue.shift() : queue[0];

@@ -57,6 +57,8 @@ from .onboarding import build_onboarding_router
 from .preferences import build_preferences_router
 from .suggestions import build_suggestions_router, submit_suggestion
 from .policy import PolicyService, build_policy_router
+from .planning_api import build_planning_router
+from .verification_api import build_verification_router
 from .session_view import build_session_view_router
 from .permission_reviews import build_review_router, command_replay, request_approval
 from .review_presets import active_review, build_review_presets_router
@@ -846,6 +848,8 @@ app.include_router(build_policy_router(get_policy, _check_auth))
 app.include_router(build_onboarding_router(get_store, _check_auth))
 app.include_router(build_suggestions_router(get_store, _check_auth))
 app.include_router(build_preferences_router(get_store, _check_auth))
+app.include_router(build_planning_router(get_store, _check_auth))
+app.include_router(build_verification_router(get_store, _check_auth, get_hub))
 
 
 app.mount("/ui", StaticFiles(directory=Path(__file__).resolve().parent.parent / "web",

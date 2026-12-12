@@ -1,0 +1,2 @@
+# Keep byte-pinned example input/state digests stable on Windows and Linux.
+* text eol=lf
