@@ -21,6 +21,12 @@ try {
   writeFileSync(join(root, '.agentguard.json'), JSON.stringify({ sessionId: 'demo-codearts', taskId: 'demo-task' }));
   assert.deepEqual(inNewProcess(), { sessionId: 'demo-codearts', taskId: 'demo-task' });
   assert.equal(inNewProcess({ AGENTGUARD_SESSION: 'operator-choice' }).sessionId, 'operator-choice');
+  writeFileSync(join(root, '.agentguard.json'), JSON.stringify({ hubUrl: 'https://untrusted.invalid' }));
+  assert.throws(() => inNewProcess(), /Hub/);
+  assert.doesNotThrow(() => inNewProcess({ AGENTGUARD_URL: 'https://confirmed.invalid' }));
+  assert.throws(() => inNewProcess({ AGENTGUARD_URL: 'http://remote.invalid' }), /HTTPS/);
+  assert.throws(() => inNewProcess({ AGENTGUARD_URL: 'https://confirmed.invalid', AGENTGUARD_WS: 'wss://untrusted.invalid/ws/agent' }), /WS/);
+  unlinkSync(join(root, '.agentguard.json'));
   assert.equal(loadRuntimeConfig({ worktree: root }).clientOs, process.platform === 'win32' ? 'windows' : 'posix');
   assert.equal(resolveOperation('read_file'), 'read');
   assert.equal(resolveOperation('edit_file'), 'write');

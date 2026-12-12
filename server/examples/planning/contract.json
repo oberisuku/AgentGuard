@@ -1,0 +1,85 @@
+{
+  "case_id": "demo-sum",
+  "goal": "Compute the approved CSV total and cite the source row",
+  "initial_state_sha256": "d20b9b936ef02c3a390f4f23f799f4c03efbf0efe763e72a6fd353b081d1565c",
+  "inputs": [
+    {
+      "id": "source",
+      "sha256": "49a328e5c04d243917b0c6910b8f2e84d2e9c1e7903ed08332c9c685d9fcae2c"
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "report",
+      "format": "json",
+      "min_bytes": 20
+    }
+  ],
+  "criteria": [
+    {
+      "id": "total",
+      "description": "Total equals 12.5",
+      "artifact_id": "report",
+      "kind": "json_number",
+      "pointer": "/total",
+      "expected": 12.5,
+      "tolerance": 0.001
+    },
+    {
+      "id": "grounding",
+      "description": "Explain calculation with a traceable source",
+      "artifact_id": "report",
+      "kind": "manual",
+      "rubric": "1 unsupported; 2 result only; 3 correct calculation and source row; 4 clear derivation; 5 independently reproducible explanation",
+      "minimum_score": 3
+    }
+  ],
+  "units": [
+    {
+      "id": "source",
+      "description": "source.csv",
+      "weight_key": "input",
+      "operations": [
+        "read"
+      ]
+    },
+    {
+      "id": "neighbor",
+      "description": "unused.txt, inside the directory scope",
+      "weight_key": "neighbor",
+      "operations": [
+        "read"
+      ]
+    },
+    {
+      "id": "output",
+      "description": "report.json",
+      "weight_key": "output",
+      "operations": [
+        "write"
+      ]
+    }
+  ],
+  "scopes": [
+    {
+      "id": "source-only",
+      "units": [
+        "source"
+      ]
+    },
+    {
+      "id": "directory",
+      "units": [
+        "source",
+        "neighbor"
+      ]
+    },
+    {
+      "id": "output-only",
+      "units": [
+        "output"
+      ]
+    }
+  ],
+  "max_horizon_seconds": 300
+}

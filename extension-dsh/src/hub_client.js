@@ -17,6 +17,7 @@
  */
 
 import { DOWN, POLICY, UP, digest, normalizeClientOs, shortId } from './protocol.js';
+import { readVerificationFile, ResourceIdentity } from './resource_identity.js';
 
 /** 默认能力声明（写进 hello，便于 Hub 侧按能力下发指令）。 */
 const DEFAULT_CAPABILITIES = Object.freeze({
@@ -77,7 +78,7 @@ export class HubClient {
     this.permitTimeoutMs = Number.isFinite(opts.permitTimeoutMs)
       ? Number(opts.permitTimeoutMs)
       : REQUEST_TIMEOUT_MS;
-    this.capabilities = { ...DEFAULT_CAPABILITIES, ...(opts.capabilities ?? {}) };
+    this.capabilities = { ...DEFAULT_CAPABILITIES, evidence_read: true, ...(opts.capabilities ?? {}) };
     // T16：数据源策略声明值必须如实（不发正文就声明 off），随 hello 上报，服务端
     // 据此区分"没有消息"与"客户端选择不上报正文"，避免空数据被误判为可完整验证。
     this.reportBody = opts.reportBody === 'on' || opts.reportBody === 'off' ? opts.reportBody : 'off';
@@ -107,6 +108,9 @@ export class HubClient {
      * @type {Map<string, {path?: string, mode?: string, expiresAt?: number, resourceIdentity?: string}>}
      */
     this.leases = new Map();
+    this.identities = new ResourceIdentity();
+    this.resourceProbes = new Map();
+    this.resourceIdentityEnabled = false;
     /** @type {Array<{resolve: Function, reject: Function, timer: any}>} 在途租约请求队列（FIFO） */
     this._leaseWaiters = [];
 
@@ -133,6 +137,8 @@ export class HubClient {
 
   /** 停止：断连、清定时器、拒绝未完成请求。 */
   stop() {
+    this.leases.clear();
+    this.resourceProbes.clear();
     this._stopping = true;
     this._started = false;
     if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
@@ -246,6 +252,8 @@ export class HubClient {
     });
 
     ws.addEventListener('close', (ev) => {
+      this.leases.clear();
+      this.resourceProbes.clear();
       const wasReady = this.ready;
       this.ready = false;
       this.ws = null;
@@ -288,6 +296,8 @@ export class HubClient {
       for (const sessionId of ids) {
         this._sendRaw({ type: UP.HEARTBEAT, ts: Date.now() / 1000, session_id: sessionId });
       }
+      const active = [...this.leases].filter(([, info]) => info.perCall).map(([id]) => id);
+      if (active.length) this._sendRaw({ type: UP.HEARTBEAT, lease_ids: active });
     }, this.heartbeatMs);
     this._heartbeatTimer.unref?.();
   }
@@ -310,6 +320,7 @@ export class HubClient {
         this.messageBodyAllowed = msg.report_body_allowed !== false;
         this._attempt = 0;
         this.hubVersion = msg.hub_version ?? null;
+        this.resourceIdentityEnabled = msg.resource_identity_supported === true;
         this.policy = msg.policy === POLICY.FAIL_CLOSED ? POLICY.FAIL_CLOSED : POLICY.FAIL_OPEN;
         this.log('info', `[hub] 握手成功（hub=${this.hubVersion}，policy=${this.policy}）`);
         this._startHeartbeat();
@@ -326,17 +337,22 @@ export class HubClient {
           reason: msg.reason ?? '',
           errorCode: msg.error_code ?? null,
           approvalId: msg.approval_id ?? msg.approvalId ?? null,
+          approvalPath: msg.approval_path ?? null,
           expiresAt: msg.expires_at ?? null,
         });
         break;
       case DOWN.LEASE_RESULT:
-        // D-04：服务端回的是它自己生成的 lease_id，因此按 FIFO 配对而非按 id 查表
+        // Modern per-call requests require exact request_id correlation.
         this._settleLease(msg);
         break;
       case DOWN.LEASE_RELEASE_ACK:
         this.log('info', `[hub] 租约释放回执 lease_id=${msg.lease_id ?? ''} released=${Boolean(msg.released)}`);
         if (msg.lease_id) this.leases.delete(String(msg.lease_id));
         this._emit('lease_release_ack', msg);
+        if (msg.request_id) this._settle(msg.request_id, msg);
+        break;
+      case 'lease_validation':
+        this._settle(msg.request_id, msg);
         break;
       case DOWN.EVENT_ACK:
         // D-03：回执只用于观测/排障，成功记 info；失败记 error_code/reason 但不抛、不断线
@@ -377,7 +393,7 @@ export class HubClient {
   }
 
   /**
-   * D-04：处理 `lease_result`（FIFO 配对）。
+   * 按 request_id 配对，旧版单请求才允许 FIFO 回退。
    * 成功时保存服务端生成的 `lease_id` 与 `resource_identity`，供释放与排障使用；
    * 失败时把 `error_code` 一并交回调用方，**不静默**。
    */
@@ -388,11 +404,11 @@ export class HubClient {
     if (echoRequestId) {
       index = this._leaseWaiters.findIndex((w) => w.requestId === echoRequestId);
       if (index < 0) {
-        this.log('warn', `[hub] lease_result 的 request_id 无匹配（${echoRequestId}），按 FIFO 兜底`);
-        index = 0;
+        this.log('warn', '[hub] 忽略已超时或已结束的租约请求回执');
+        return;
       }
     } else {
-      index = 0;
+      index = this._leaseWaiters.length === 1 && !this._leaseWaiters[0].perCall ? 0 : -1;
     }
     const waiter = index >= 0 ? this._leaseWaiters.splice(index, 1)[0] : undefined;
     if (!waiter) {
@@ -401,21 +417,25 @@ export class HubClient {
     }
     if (waiter.timer) clearTimeout(waiter.timer);
     const leaseId = String(msg?.lease_id ?? '');
-    const granted = msg?.granted === true;
+    const granted = msg?.granted === true && Boolean(leaseId) && (!waiter.perCall || msg.per_call === true);
+    if (!granted && msg?.granted === true && leaseId) this.releaseLease({ leaseId });
     const result = {
       granted,
       mode: msg?.mode ?? waiter.mode ?? 'write',
       expiresAt: msg?.expires_at ?? null,
       leaseId,
       resourceIdentity: msg?.resource_identity ?? '',
-      errorCode: msg?.error_code ?? null,
+      errorCode: msg?.error_code ?? (granted ? null : 'E_LEASE_PROTOCOL'),
       // 配对自检：调用方可断言 echoRequestId === requestId（e2e 用）
       requestId: waiter.requestId,
       echoRequestId: echoRequestId || null,
       path: waiter.path,
     };
     if (granted && leaseId) {
+      if (waiter.probe) this.resourceProbes.set(leaseId, waiter.probe);
       this.leases.set(leaseId, {
+        perCall: waiter.perCall,
+        sessionId: waiter.sessionId,
         mode: result.mode,
         expiresAt: result.expiresAt,
         resourceIdentity: result.resourceIdentity,
@@ -443,6 +463,18 @@ export class HubClient {
    * "能力不支持"回执，绝不当成执行成功。
    */
   async _handleInstruction(instr) {
+    if (instr.action === 'verify_file') {
+      const args = instr.args || {};
+      try {
+        await this.validateRollbackLease(args.lease_id, args.path, args.session_id, 'read');
+        const evidence = readVerificationFile(args.path, this.workspaceRoot, args.include_text === true);
+        this._sendRaw({ type: UP.INSTRUCTION_ACK, instruction_id: instr.instruction_id, ok: true, evidence });
+      } catch {
+        this._sendRaw({ type: UP.INSTRUCTION_ACK, instruction_id: instr.instruction_id, ok: false,
+          error_code: 'E_EVIDENCE_UNAVAILABLE' });
+      }
+      return;
+    }
     let ok = false;
     let reason = 'C 档未实现：本插件不执行 pause/resume（control=false）';
     let errorCode = 'E_CAPABILITY_UNSUPPORTED';
@@ -578,6 +610,8 @@ export class HubClient {
         // D-02：文件类必须带 operation 与 path；命令类两者都可省略
         ...(req.operation ? { operation: req.operation } : {}),
         ...(req.path ? { path: req.path } : {}),
+        ...(req.leaseId ? { lease_id: req.leaseId } : {}),
+        ...(req.targets ? { file_targets: req.targets } : {}),
         // B17f：命令工具的三态特征 + 版本 + 可解析性（只报特征，不含命令原文）
         ...(req.destructive !== undefined ? { destructive: Boolean(req.destructive) } : {}),
         ...(Array.isArray(req.riskTokens) ? { risk_tokens: req.riskTokens } : {}),
@@ -601,8 +635,8 @@ export class HubClient {
   /**
    * C 档：申请文件租约（写操作前必须调用，§5.4）。
    *
-   * 注意：服务端 `lease_result` 返回的是**它自己生成的** `lease_id`（不是请求里的 id），
-   * 因此这里用 FIFO 队列配对——同一时刻只允许一个在途租约请求。
+   * perCall 用于受管文件操作；服务端必须确认独立调用租约能力。
+   * 旧接口保留会话级语义，无 request_id 的响应只兼容单个旧式请求。
    *
    * @returns {Promise<{granted: boolean, mode: string, expiresAt: number|null,
    *                    leaseId: string, resourceIdentity: string, errorCode: string|null}>}
@@ -620,8 +654,12 @@ export class HubClient {
       return Promise.reject(err);
     }
     const requestId = shortId('lease');
+    const probe = this.resourceIdentityEnabled
+      ? this.identities.prepare(req.path, this.workspaceRoot, req.sessionId, req.mode || 'write') : undefined;
     const msg = {
       type: UP.LEASE_REQUEST,
+      per_call: req.perCall === true,
+      resource: probe?.evidence,
       // D-09 / D-4：请求级 id，服务端在 lease_result 里原样回显，用于精确配对
       request_id: requestId,
       session_id: req.sessionId,
@@ -632,7 +670,8 @@ export class HubClient {
       ...(this.workspaceRoot ? { workspace_root: this.workspaceRoot } : {}),
     };
     return new Promise((resolve, reject) => {
-      const waiter = { requestId, resolve, reject, timer: null, path: req.path, mode: msg.mode };
+      const waiter = { requestId, resolve, reject, timer: null, path: req.path, mode: msg.mode,
+        perCall: msg.per_call, probe, sessionId: req.sessionId };
       if (timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
           this._dropLeaseWaiter(waiter);
@@ -657,6 +696,7 @@ export class HubClient {
    */
   releaseLease({ leaseId, sessionId, path } = {}) {
     if (leaseId) {
+      this.leases.delete(leaseId);
       return this._sendRaw({ type: UP.LEASE_RELEASE, lease_id: leaseId });
     }
     return this._sendRaw({
@@ -664,6 +704,51 @@ export class HubClient {
       session_id: sessionId,
       path: path ?? '',
     });
+  }
+
+  holdsLease(id) {
+    return this.ready && this.leases.has(id);
+  }
+
+  async releaseFileLease(id) {
+    this.leases.delete(id);
+    this.resourceProbes.delete(id);
+    if (!this.ready) return;
+    try {
+      await this._request({ what: 'lease-release', timeoutMs: 8000,
+        build: request_id => ({ type: UP.LEASE_RELEASE, lease_id: id, request_id }) });
+    } catch {
+      this.log('warn', '[hub] 文件租约释放未确认，等待 TTL 到期');
+    }
+  }
+
+  async validateFileLease(id, path) {
+    if (!this.holdsLease(id)) throw new Error('E_LEASE_LOST');
+    const probe = this.resourceProbes.get(id);
+    probe?.check();
+    const context = this.leases.get(id);
+    await this.verifyLease(id, path, context?.sessionId, context?.mode || 'write', probe?.evidence);
+    probe?.check();
+  }
+
+  async validateRollbackLease(id, path, sessionId, mode = 'write') {
+    if (!id || !this.ready) throw new Error('E_FILE_LEASE_REQUIRED');
+    const probe = this.resourceIdentityEnabled ? this.identities.prepare(path, this.workspaceRoot, sessionId, 'read', false) : undefined;
+    probe?.check();
+    await this.verifyLease(id, path, sessionId, mode, probe?.evidence);
+    probe?.check();
+  }
+
+  async verifyLease(id, path, sessionId, mode, resource) {
+    const result = await this._request({ what: 'lease-validate', timeoutMs: 8000,
+      build: request_id => ({ type: 'lease_validate', request_id, lease_id: id, path,
+        session_id: sessionId, mode, client_os: this.clientOs, workspace_root: this.workspaceRoot, resource }) });
+    if (!result.granted) throw new Error(result.error_code || 'E_LEASE_LOST');
+  }
+
+  completeFileLease(id) {
+    try { this.resourceProbes.get(id)?.complete(); }
+    catch { /* Failed reads cannot establish a known resource version. */ }
   }
 
   /** 已持有的租约快照（排障用）。 */

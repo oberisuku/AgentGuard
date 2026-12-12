@@ -24,12 +24,22 @@ def test_session_presets_and_runtime_authorizations(tmp_path, monkeypatch):
         ws = Socket()
 
         async def permit(tool, session='chat-a', **fields):
+            lease_id = None
+            if fields.get('path'):
+                await hub._dispatch('codearts', ws, {'type': 'lease_request', 'session_id': session,
+                    'path': fields['path'], 'mode': fields.get('operation', 'write'), 'per_call': True,
+                    'client_os': 'windows', 'workspace_root': 'C:/work'})
+                lease_id = ws.response['lease_id']
             await hub._dispatch('codearts', ws, {
                 'type': 'permit_request', 'session_id': session, 'request_id': 'fixture',
                 'tool': tool, 'runtime_id': runtime, 'call_id': 'call', 'args_digest': 'a' * 64,
+                'lease_id': lease_id,
                 **fields,
             }, principal=principal, connection_path={'client_os': 'windows', 'workspace_root': 'C:/work'})
-            return ws.response
+            result = ws.response
+            if lease_id:
+                await hub._dispatch('codearts', ws, {'type': 'lease_release', 'lease_id': lease_id})
+            return result
 
         async with client() as api:
             async def bind(session):

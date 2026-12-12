@@ -38,15 +38,21 @@ export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string }
   const sessionId = process.env.AGENTGUARD_SESSION?.trim() || value('sessionId') || `codearts-${key}`;
   const taskId = profile ? '' : process.env.AGENTGUARD_TASK?.trim() || value('taskId');
   const token = profile?.token ?? (process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN || 'dev-token-change-me');
-  const base = new URL(profile?.origin ?? (process.env.AGENTGUARD_URL || value('hubUrl') || 'http://127.0.0.1:8080'));
-  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
-    throw new Error('AgentGuard hubUrl 必须是无凭证的 HTTP(S) URL');
+  const trusted = new URL(profile?.origin || process.env.AGENTGUARD_URL || 'http://127.0.0.1:8080');
+  const base = new URL(profile?.origin || process.env.AGENTGUARD_URL || value('hubUrl') || trusted.href);
+  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password
+      || base.search || base.hash || base.pathname !== '/' || base.origin !== trusted.origin
+      || base.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) {
+    throw new Error('AgentGuard Hub 地址未绑定到可信来源；请使用空间配置或 AGENTGUARD_URL，远程地址必须为 HTTPS');
   }
   const baseUrl = base.href.replace(/\/$/, '');
   const explicitWs = profile ? undefined : process.env.AGENTGUARD_WS;
   const ws = new URL(explicitWs || `${baseUrl}/ws/agent`);
   if (!explicitWs) ws.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
-  if (!['ws:', 'wss:'].includes(ws.protocol)) throw new Error('AgentGuard WS URL 必须使用 ws 或 wss');
+  const wsOrigin = new URL(ws.href);
+  if (!['ws:', 'wss:'].includes(ws.protocol) || ws.username || ws.password || ws.hash) throw new Error('AgentGuard WS URL 无效');
+  wsOrigin.protocol = ws.protocol === 'wss:' ? 'https:' : 'http:';
+  if (wsOrigin.origin !== trusted.origin) throw new Error('AgentGuard WS 地址与可信 Hub 不同源');
   ws.searchParams.set('token', token);
   const conversationTitle = (process.env.AGENTGUARD_CONVERSATION_TITLE?.trim() || value('conversationTitle')).slice(0, 160);
   // T16：正文上报开关（显式声明给服务端）。默认 true（保持 CodeArts 一直上报正文的现状）；

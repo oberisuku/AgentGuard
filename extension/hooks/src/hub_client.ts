@@ -16,6 +16,7 @@
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { ResourceIdentity } from './resource_identity.js';
 
 export type EventType =
   | 'message_added' | 'file_edited' | 'tool_called'
@@ -50,7 +51,7 @@ export interface HubClientOptions {
   sessionId: string;
   pluginVersion?: string;
   context?: { client_os: 'windows' | 'posix'; workspace_root: string; host: string };
-  onInstruction?: (ins: Instruction) => void;  // C 档：收到控制指令时回调
+  onInstruction?: (ins: Instruction) => void | Promise<void>;
   reconnect?: boolean;                          // 默认启用重连
   // T16：数据源策略声明（正文是否上报），随 hello 一并声明给服务端。
   reportBody?: 'on' | 'off';
@@ -67,6 +68,12 @@ export class HubClient {
   private bodyAllowed = false;
   private readonly connection = new EventEmitter().setMaxListeners(0);
   private bufferedEvents: HubEvent[] = [];
+  private readonly fileLeases = new Set<string>();
+  private leaseHeartbeat?: NodeJS.Timeout;
+  private resourceIdentityEnabled = false;
+  private readonly identities = new ResourceIdentity();
+  private readonly resourceProbes = new Map<string, ReturnType<ResourceIdentity['prepare']>>();
+  private readonly leaseContexts = new Map<string, { mode: 'read' | 'write'; sessionId: string }>();
 
   constructor(private opts: HubClientOptions) {}
 
@@ -84,7 +91,7 @@ export class HubClient {
         // M4：CodeArts 侧不真正暂停/恢复，control 必须如实声明 false；
         // T22：本轮已实现"回滚写回 / 写前快照"，如实声明 rollback 与 write_snapshot 能力，
         // 服务端据此决定是否下发回滚指令（未实现时不得声明 true）。
-        capabilities: { observability: true, intercept: true, control: false, rollback: true, write_snapshot: true },
+        capabilities: { observability: true, intercept: true, control: false, rollback: true, write_snapshot: true, evidence_read: true },
         // T16：数据源策略声明（正文是否上报），随 hello 一并给服务端判双端一致性。
         ...(this.opts.reportBody ? {
           report_body: this.opts.reportBody,
@@ -95,6 +102,7 @@ export class HubClient {
     });
     this.ws.on('message', (data) => this.onMessage(data.toString()));
     this.ws.on('close', () => {
+      this.stopLeaseHeartbeat();
       this.ready = false;
       this.bodyAllowed = false;
       this.connection.emit('offline');
@@ -125,6 +133,7 @@ export class HubClient {
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hello_ack' && msg.ok === true) {
+      this.resourceIdentityEnabled = msg.resource_identity_supported === true;
       this.ready = true;
       this.bodyAllowed = msg.report_body_allowed !== false;
       this.retry = 0;
@@ -137,13 +146,16 @@ export class HubClient {
 
     // permit_response / lease_result 通过请求 id 回到对应的 await
     const key = (msg.request_id ?? msg.lease_id) as string | undefined;
-    if ((msg.type === 'permit_response' || msg.type === 'lease_result') && key) {
+    if ((msg.type === 'permit_response' || msg.type === 'lease_result' || msg.type === 'lease_release_ack'
+        || msg.type === 'lease_validation') && key) {
       const resolver = this.pending.get(key);
       if (resolver) { this.pending.delete(key); resolver(msg); }
       return;
     }
     if (msg.type === 'instruction') {
-      this.opts.onInstruction?.(msg as unknown as Instruction);
+      void Promise.resolve(this.opts.onInstruction?.(msg as unknown as Instruction)).catch(() => {
+        this.instructionAck(String(msg.instruction_id || ''), { ok: false, result: 'failed', error_code: 'E_INSTRUCTION_FAILED' });
+      });
       return;
     }
     // hello_ack / instruction_ack：当前无需处理
@@ -191,7 +203,7 @@ export class HubClient {
    * @param timeoutMs 0 表示无限期（插件侧负责在动作边界挂起）。
    */
   async permit(req: {
-    tool: string; path?: string; argsDigest?: string; callId?: string; operationId?: string;
+    tool: string; path?: string; argsDigest?: string; callId?: string; operationId?: string; leaseId?: string;
     sessionId?: string; runtimeId?: string; timeoutMs?: number;
     destructive?: boolean; riskTokens?: string[]; operation?: 'read' | 'write';
     commandGuard?: boolean; inGuardList?: boolean; riskTokensVersion?: string; parsed?: boolean;
@@ -214,6 +226,7 @@ export class HubClient {
       type: 'permit_request', request_id,
       session_id: req.sessionId ?? this.opts.sessionId, runtime_id: req.runtimeId,
       tool: req.tool, path: req.path, args_digest: req.argsDigest,
+      lease_id: req.leaseId,
       ...(req.callId ? { call_id: req.callId } : {}),
       ...(req.operationId ? { operation_id: req.operationId } : {}),
       destructive: req.destructive, risk_tokens: req.riskTokens,
@@ -242,12 +255,114 @@ export class HubClient {
   }
 
   /** 申请文件租约（写操作前调用）。 */
-  async lease(path: string, mode: 'read' | 'write', ttlMs = 30000): Promise<{ granted: boolean; expiresAt: number }> {
-    const lease_id = this.nextId('lease');
-    const p = new Promise<Record<string, unknown>>((resolve) => this.pending.set(lease_id, resolve));
-    this.send({ type: 'lease_request', lease_id, session_id: this.opts.sessionId, path, mode, ttl_ms: ttlMs });
-    const resp = await p;
-    return { granted: resp.granted as boolean, expiresAt: resp.expires_at as number };
+  async lease(path: string, mode: 'read' | 'write', ttlMs = 30000, sessionId?: string) {
+    const request_id = this.nextId('lease');
+    if (!await this.waitForHandshake(8000) || !this.ready) throw new Error('E_LEASE_OFFLINE：Hub 离线，文件操作已阻止');
+    let timer: NodeJS.Timeout | undefined;
+    const perCall = sessionId !== undefined;
+    const probe = this.resourceIdentityEnabled
+      ? this.identities.prepare(path, this.opts.context?.workspace_root || '', sessionId || this.opts.sessionId, mode)
+      : undefined;
+    const response = new Promise<Record<string, unknown>>(resolve => {
+      this.pending.set(request_id, resolve);
+      timer = setTimeout(() => resolve({ error_code: 'E_LEASE_TIMEOUT' }), 8000);
+    });
+    try {
+      this.send({ type: 'lease_request', request_id, session_id: sessionId ?? this.opts.sessionId,
+        per_call: perCall, path, mode, ttl_ms: ttlMs, ...this.opts.context, resource: probe?.evidence });
+      const reply = await response;
+      const leaseId = typeof reply.lease_id === 'string' ? reply.lease_id : '';
+      const granted = reply.granted === true && Boolean(leaseId) && (!perCall || reply.per_call === true);
+      if (granted && perCall) {
+        this.fileLeases.add(leaseId);
+        this.leaseContexts.set(leaseId, { mode, sessionId: sessionId || this.opts.sessionId });
+        if (probe) this.resourceProbes.set(leaseId, probe);
+        this.leaseHeartbeat ??= setInterval(() => {
+          this.send({ type: 'heartbeat', lease_ids: [...this.fileLeases] });
+        }, 10000).unref();
+      } else if (reply.granted === true && leaseId) {
+        this.releaseLeaseById(leaseId);
+      }
+      return { granted, leaseId, expiresAt: Number(reply.expires_at) || 0,
+        errorCode: String(reply.error_code ?? (reply.offline ? 'E_LEASE_OFFLINE' : 'E_LEASE_PROTOCOL')) };
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(request_id);
+    }
+  }
+
+  holdsLease(id: string): boolean {
+    return this.ready && this.fileLeases.has(id);
+  }
+
+  async validateFileLease(id: string, path: string): Promise<void> {
+    if (!this.holdsLease(id)) throw new Error('E_LEASE_LOST：文件租约已失效');
+    const probe = this.resourceProbes.get(id);
+    probe?.check();
+    const context = this.leaseContexts.get(id);
+    await this.verifyLease(id, path, context?.mode || 'write', context?.sessionId || this.opts.sessionId, probe?.evidence);
+    probe?.check();
+  }
+
+  async validateRollbackLease(id: string, path: string, sessionId: string, mode: 'read' | 'write' = 'write'): Promise<void> {
+    if (!id || !this.ready) throw new Error('E_FILE_LEASE_REQUIRED');
+    const probe = this.resourceIdentityEnabled
+      ? this.identities.prepare(path, this.opts.context?.workspace_root || '', sessionId, 'read', false) : undefined;
+    probe?.check();
+    await this.verifyLease(id, path, mode, sessionId, probe?.evidence);
+    probe?.check();
+  }
+
+  private async verifyLease(id: string, path: string, mode: 'read' | 'write', sessionId: string, resource: unknown): Promise<void> {
+    const request_id = this.nextId('validate');
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const response = new Promise<Record<string, unknown>>(resolve => {
+        this.pending.set(request_id, resolve);
+        timer = setTimeout(() => resolve({ error_code: 'E_LEASE_TIMEOUT' }), 8000);
+      });
+      this.send({ type: 'lease_validate', request_id, lease_id: id, path,
+        mode, session_id: sessionId, resource, ...this.opts.context });
+      const result = await response;
+      if (result.granted !== true) throw new Error(String(result.error_code || 'E_LEASE_LOST'));
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(request_id);
+    }
+  }
+
+  completeFileLease(id: string): void {
+    try { this.resourceProbes.get(id)?.complete(); }
+    catch { /* An unreadable result cannot become a known file version. */ }
+  }
+
+  async releaseLeaseById(id: string): Promise<void> {
+    this.fileLeases.delete(id);
+    this.resourceProbes.delete(id);
+    this.leaseContexts.delete(id);
+    if (!this.fileLeases.size) this.stopLeaseHeartbeat();
+    if (!this.ready) return;
+    const request_id = this.nextId('release');
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const ack = new Promise<Record<string, unknown>>(resolve => {
+        this.pending.set(request_id, resolve);
+        timer = setTimeout(() => resolve({}), 8000);
+      });
+      this.send({ type: 'lease_release', lease_id: id, request_id });
+      await ack;
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(request_id);
+    }
+  }
+
+  private stopLeaseHeartbeat() {
+    clearInterval(this.leaseHeartbeat);
+    this.leaseHeartbeat = undefined;
+    this.fileLeases.clear();
+    this.resourceProbes.clear();
+    this.leaseContexts.clear();
   }
 
   /** 释放文件租约。 */
@@ -270,6 +385,7 @@ export class HubClient {
   /** 主动关闭（不再自动重连）。 */
   close(): void {
     this.closedByUser = true;
+    this.stopLeaseHeartbeat();
     this.ws?.close();
   }
 

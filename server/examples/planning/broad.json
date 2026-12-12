@@ -1,0 +1,30 @@
+{
+  "contract_id": "select-contract-in-console",
+  "title": "broad",
+  "input_versions": {
+    "source": "49a328e5c04d243917b0c6910b8f2e84d2e9c1e7903ed08332c9c685d9fcae2c"
+  },
+  "artifact_ids": [
+    "report"
+  ],
+  "criterion_plan": {
+    "total": "Parse both approved CSV numbers and sum them",
+    "grounding": "Include calculation and source.csv row 1 in the report"
+  },
+  "grants": [
+    {
+      "scope_id": "directory",
+      "operation": "read",
+      "start": 0,
+      "end": 10
+    },
+    {
+      "scope_id": "output-only",
+      "operation": "write",
+      "start": 10,
+      "end": 15
+    }
+  ],
+  "execution_cost": 1,
+  "steps": "Read source.csv, calculate the total, and write report.json. The grant scope covers all declared authority atoms even when they are not accessed."
+}

@@ -110,6 +110,13 @@ function makeFakeHub(decision = 'allow') {
     unregisterSession() {},
     on() { return () => {}; },
     off() {},
+    async requestLease() { return { granted: true, leaseId: 'fixture-lease' }; },
+    holdsLease() { return true; },
+    releaseLease() {},
+    async releaseFileLease() {},
+    async validateFileLease() {},
+    async validateRollbackLease() {},
+    completeFileLease() {},
     async requestPermit(req) {
       permits.push(req);
       return { decision: this.decision, reason: this.reason ?? '', errorCode: null };

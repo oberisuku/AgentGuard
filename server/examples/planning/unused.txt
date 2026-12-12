@@ -1,0 +1,1 @@
+Adjacent fixture file; task does not need its contents.

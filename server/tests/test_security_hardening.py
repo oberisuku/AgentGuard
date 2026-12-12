@@ -202,6 +202,7 @@ def test_rollback_protocol_conflict_confirmation_and_history(tmp_path, monkeypat
     monkeypatch.setattr(main.hub, "conns", {"dsh": ws})
     monkeypatch.setattr(main.hub, "connection_ids", {ws: "origin"})
     monkeypatch.setattr(main.hub, "conn_caps", {"dsh": {"rollback": True}})
+    monkeypatch.setattr(main.hub, 'conn_ctx', {'dsh': {'client_os': 'windows', 'workspace_root': str(tmp_path)}})
 
     async def scenario():
         await store.init()
@@ -260,7 +261,9 @@ def test_rollback_protocol_conflict_confirmation_and_history(tmp_path, monkeypat
                 }, index * 2 + 1, agent="dsh", connection_id="origin")
                 pending = {"mode": mode, "triggered_by": "exec"}
                 pending.update({"operation_id": op} if mode == "file_chain" else {"operation_ids": [op]})
-                assert (await exec_api.post(path, json=pending)).json()["summary"]["success"] == 1
+                assert (await exec_api.post(path, json=pending)).status_code == 403
+                pending['triggered_by'] = 'admin'
+                assert (await api.post(path, json=pending)).json()['summary']['success'] == 1
                 assert target.read_bytes() == b"original"
             for index, before, after in ((5, b"original", b"first"), (6, b"external", b"last")):
                 op = f"op-{index}"

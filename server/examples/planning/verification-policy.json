@@ -1,0 +1,23 @@
+{
+  "impact": "shared",
+  "requirements": [
+    {
+      "id": "current-source",
+      "source": "file",
+      "question": "核对当前原始资料版本与内容",
+      "path": "server/examples/planning/source.csv",
+      "agent": "codearts",
+      "input_id": "source",
+      "include_text": true,
+      "max_age_seconds": 60
+    }
+  ],
+  "max_supplements": 2,
+  "max_model_calls": 1,
+  "semantic_question": "原始资料中的数值是否支持报告的 total？请引用原文。",
+  "semantic_artifact_id": "report",
+  "claim_pointer": "/total",
+  "generation_model": "REPLACE_WITH_GENERATING_MODEL_ID",
+  "model_processing_allowed": false,
+  "escalation_owners": ["REPLACE_WITH_AUTHENTICATED_SUBJECT"]
+}

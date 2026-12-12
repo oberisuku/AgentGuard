@@ -23,6 +23,7 @@ import { isAbsolute, resolve, relative } from 'node:path';
 import { HubClient, type HubEvent, type Instruction } from './hub_client.js';
 import { RestClient } from './rest_client.js';
 import { loadBuildVersion, loadRuntimeConfig } from './runtime_config.js';
+import { readVerificationFile, verifyRollbackPath } from './resource_identity.js';
 import { ownsChat, profilePath, readSpaceProfile, type SpaceProfile } from './space_profile.js';
 import {
   extractFilePath,
@@ -30,7 +31,7 @@ import {
   resolveOperation,
 } from './path_args.js';
 import { MessageDeduper, identityOf } from './message_identity.js';
-import { authorizeFileCall, finishFileCall } from './tool_call_once.js';
+import { authorizeFileCall, finishFileCall, type FileLease } from './tool_call_once.js';
 import { HttpPollingApprovalPort, type ApprovalRequest } from './approval.js';
 import { analyzeCommandRisk, RISK_TOKENS_VERSION, type CommandVocabulary } from './command_risk.js';
 import {
@@ -104,7 +105,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
    *  - 只写工作区内的绝对路径；先做冲突/摘要校验，再"写临时文件 + 改名"原子替换，最后读回校验；
    *  - 无论成功失败，都用 instruction_ack 回执，并落一条 file_edited{rollback:true} 审计事件。
    */
-  function handleRollback(ins: Instruction): void {
+  async function handleRollback(ins: Instruction): Promise<void> {
     if (!ins || typeof ins.action !== 'string' || !ins.action.startsWith('rollback')) return;
     const args = (ins.args ?? {}) as Record<string, unknown>;
     const targetSession = typeof args.session_id === 'string' ? args.session_id : config.sessionId;
@@ -133,6 +134,14 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
     // 2) 路径必须是工作区内的绝对路径。
     if (!filePath || !isAbsolute(filePath) || !isWithinWorkspace(filePath)) {
       ack({ ok: false, result: 'failed', error_code: 'E_ROLLBACK_BAD_PATH', reason: '目标路径非法或越出工作区' });
+      return;
+    }
+    try {
+      verifyRollbackPath(filePath, config.workspaceRoot);
+      await h.validateRollbackLease(typeof args.lease_id === 'string' ? args.lease_id : '', filePath, targetSession);
+      verifyRollbackPath(filePath, config.workspaceRoot);
+    } catch (error) {
+      ack({ ok: false, result: 'failed', error_code: 'E_ROLLBACK_RESOURCE', reason: String(error) });
       return;
     }
     let current: Buffer | null = null;
@@ -187,7 +196,18 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
 
   const h = new HubClient({ url: config.wsUrl, agent: 'codearts', sessionId: config.sessionId,
     pluginVersion: BUILD_VERSION, context, reportBody: reportBodyStr, reportBodySource: 'config',
-    onInstruction: (ins) => handleRollback(ins) });
+    onInstruction: async (ins) => {
+      if (ins.action !== 'verify_file') return handleRollback(ins);
+      const args = ins.args || {};
+      try {
+        const path = String(args.path || ''), session = String(args.session_id || '');
+        await h.validateRollbackLease(String(args.lease_id || ''), path, session, 'read');
+        const evidence = readVerificationFile(path, config.workspaceRoot, args.include_text === true);
+        h.instructionAck(ins.instruction_id, { ok: true, evidence });
+      } catch {
+        h.instructionAck(ins.instruction_id, { ok: false, error_code: 'E_EVIDENCE_UNAVAILABLE' });
+      }
+    } });
   const rest = new RestClient({ baseUrl: config.baseUrl, token: config.token });
   const sessions = new Map<string, ReturnType<typeof sessionHooks>>();
   let vocabulary: CommandVocabulary | undefined;
@@ -246,7 +266,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
     }
 
     type TerminalResult = { input: object; error?: string; contentDigest?: string };
-    type Execution = { tool: string; operationId: string; path: string; allowed: boolean; terminal?: TerminalResult };
+    type Execution = { tool: string; operationId: string; path: string; allowed: boolean; terminal?: TerminalResult; lease?: FileLease };
     const pendingCalls = new Map<string, Execution>();
     const pendingInputs = new WeakMap<object, Execution>();
 
@@ -266,8 +286,9 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
       if (callId) {
         pendingCalls.set(callId, execution);
         if (pendingCalls.size > 2048) {
-          const oldest = pendingCalls.keys().next().value;
-          if (oldest !== undefined) pendingCalls.delete(oldest);
+          for (const [id, call] of pendingCalls) {
+            if (resolveOperation(call.tool) === null) { pendingCalls.delete(id); break; }
+          }
         }
       } else if (input && typeof input === 'object') {
         pendingInputs.set(input, execution);
@@ -275,7 +296,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
       return execution;
     }
 
-    function flushExecution(input: object, callId: string | undefined, execution: Execution) {
+    async function flushExecution(input: object, callId: string | undefined, execution: Execution) {
       if (!execution.allowed || !execution.terminal || executionFor(input, callId) !== execution) return;
       const { tool, operationId } = execution;
       const { error, input: terminalInput, contentDigest } = execution.terminal;
@@ -286,9 +307,11 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
       });
       if (contentDigest) payload.content_digest = contentDigest;
       h.event(mkEvent('tool_result', payload));
+      if (error === undefined) execution.lease?.complete();
+      await execution.lease?.release();
     }
 
-    function reportExecution(input: object, tool: string, callId: string | undefined, error?: string) {
+    async function reportExecution(input: object, tool: string, callId: string | undefined, error?: string) {
       const execution = executionFor(input, callId);
       if (!execution || execution.tool !== tool || execution.terminal) return;
       const terminal: TerminalResult = { input, error };
@@ -298,15 +321,15 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
         } catch { /* An unreadable target cannot provide a write digest. */ }
       }
       execution.terminal = terminal;
-      flushExecution(input, callId, execution);
+      await flushExecution(input, callId, execution);
     }
 
-    function reportHostToolError(part: HostToolPart) {
+    async function reportHostToolError(part: HostToolPart) {
       if (part.type !== 'tool' || part.state?.status !== 'error'
           || !part.callID || !part.tool) return;
       // The host publishes a terminal tool part even when execute() throws before the after hook.
       // Its error text can include workspace contents. The state and call identity are sufficient.
-      reportExecution(part, part.tool, part.callID, '宿主报告工具执行失败');
+      await reportExecution(part, part.tool, part.callID, '宿主报告工具执行失败');
     }
 
     function mkEvent(type: HubEvent['type'], payload: Record<string, unknown>): HubEvent {
@@ -504,13 +527,15 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
       const operationId = computeOperationId({ callId, sessionId, tool, argsDigest });
       const execution = rememberExecution(input, callId, { tool, operationId, path, allowed: false });
       try {
-        await authorizeTool(input, tool, args, path, callId, argsDigest, operationId);
+        const lease = await authorizeTool(input, tool, args, path, callId, argsDigest, operationId);
+        if (lease && !lease.valid()) throw new Error('E_LEASE_LOST：文件租约已失效，请重试');
+        execution.lease = lease;
       } catch (error) {
-        forgetExecution(input, callId, execution);
+        if (!execution.allowed && !execution.lease) forgetExecution(input, callId, execution);
         throw error;
       }
       execution.allowed = true;
-      flushExecution(input, callId, execution);
+      await flushExecution(input, callId, execution);
     }
 
     async function authorizeTool(input: any, tool: string, args: unknown, path: string,
@@ -529,33 +554,53 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
 
       // 受支持的读/写文件操作：await permit 带 operation（无损暂停点）
       if (op !== null) {
-        await authorizeFileCall(permitScope, input, tool, args, async () => {
-          const perm = await requestPermit({ tool, path, callId, operationId, argsDigest, operation: op, timeoutMs: 8000 });
-          if (perm.decision === 'ask') {
-            // B08：等待 Web/弹窗审批；批准后重放 permit 继续执行。
+        return authorizeFileCall(permitScope, input, tool, args, async () => {
+          const check = async () => {
+            const lease = await h.lease(path, op, 30000, sessionId);
+            if (!lease.granted) {
+              if (lease.errorCode === 'E_RESOURCE_MAPPING_PENDING')
+                throw new Error('共享目录待核验，请联系管理员在网页“共享存储与挂载确认”绑定来源');
+              throw new Error(lease.errorCode === 'E_LEASE_CONFLICT'
+                ? 'E_LEASE_CONFLICT：文件由其他操作占用，请稍后重试' : '文件租约申请失败：' + lease.errorCode);
+            }
             try {
-              await awaitApproval({ tool, path, operation: op, reason: perm.reason,
-                approvalId: perm.approvalId }, perm.expiresAt);
+              const perm = await requestPermit({ tool, path, callId, operationId, argsDigest,
+                leaseId: lease.leaseId, operation: op, timeoutMs: 8000 });
+              if (perm.decision !== 'allow') await h.releaseLeaseById(lease.leaseId);
+              else await h.validateFileLease(lease.leaseId, path);
+              return { perm, lease };
             } catch (error) {
-              emitNotExecuted(tool, operationId, String((error as Error)?.message ?? error), 'approval');
+              await h.releaseLeaseById(lease.leaseId);
               throw error;
             }
-            const retry = await requestPermit({ tool, path, callId, operationId, argsDigest, operation: op, timeoutMs: 8000 });
-            if (retry.decision !== 'allow') {
-              emitNotExecuted(tool, operationId, retry.reason, 'permit');
-              throw new Error(`AgentGuard 熔断：${retry.reason}`);
+          };
+          let stage = 'lease';
+          try {
+            let { perm, lease } = await check();
+            if (perm.decision === 'ask') {
+              stage = 'approval';
+              await awaitApproval({ tool, path, operation: op, reason: perm.reason,
+                approvalId: perm.approvalId }, perm.expiresAt);
+              stage = 'lease';
+              ({ perm, lease } = await check());
             }
-            if (op === 'write') captureAndEmitSnapshot(tool, operationId, path);
-            return;
+            if (perm.decision !== 'allow') {
+              stage = 'permit';
+              throw new Error(`AgentGuard 熔断：${perm.reason}`);
+            }
+            try {
+              if (op === 'write') captureAndEmitSnapshot(tool, operationId, path);
+            } catch (error) {
+              await h.releaseLeaseById(lease.leaseId);
+              throw error;
+            }
+            return { valid: () => h.holdsLease(lease.leaseId), release: () => h.releaseLeaseById(lease.leaseId),
+              complete: () => h.completeFileLease(lease.leaseId) };
+          } catch (error) {
+            emitNotExecuted(tool, operationId, String((error as Error)?.message ?? error), stage);
+            throw error;
           }
-          if (perm.decision !== 'allow') {
-            emitNotExecuted(tool, operationId, perm.reason, 'permit');
-            throw new Error(`AgentGuard 熔断：${perm.reason}`);
-          }
-          // T22：写类操作在真正执行前采集"操作前文件内容"快照并随写意图帧上传。
-          if (op === 'write') captureAndEmitSnapshot(tool, operationId, path);
         });
-        return;
       }
 
       h.event(mkEvent('tool_pre_execute',
@@ -609,7 +654,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
         const callId = typeof input?.callID === 'string' && input.callID.trim() ? input.callID : undefined;
         const errSrc = output && (output.error ?? output.isError ?? (output.result && output.result.error));
         const errorMsg = errSrc ? String((errSrc as { message?: unknown })?.message ?? errSrc) : undefined;
-        reportExecution(input, tool, callId, errorMsg);
+        await reportExecution(input, tool, callId, errorMsg);
       },
 
       'chat.message': async (input: any, output: any) => {
@@ -713,7 +758,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
         const part = event.properties?.part;
         const nativeId = part?.sessionID ?? event.properties?.sessionID;
         if (part?.type === 'tool' && part.state?.status === 'error' && typeof nativeId === 'string' && nativeId) {
-          sessions.get(sessionIdFor(nativeId))?.reportHostToolError(part);
+          await sessions.get(sessionIdFor(nativeId))?.reportHostToolError(part);
         }
         return;
       }

@@ -26,6 +26,7 @@ export class RestClient {
   private async post(path: string, body: object): Promise<Record<string, unknown>> {
     const response = await fetch(this.opts.baseUrl + path, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json', 'X-AgentGuard-Token': this.opts.token },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
@@ -71,6 +72,7 @@ export class RestClient {
     }
     const response = await fetch(url, {
       method: 'GET',
+      redirect: 'error',
       headers: { 'X-AgentGuard-Token': this.opts.token },
       signal: AbortSignal.timeout(8000),
     });

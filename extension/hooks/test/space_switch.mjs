@@ -30,7 +30,17 @@ sockets.on('connection', (socket, request) => {
       permits.push([token, message]);
       socket.send(JSON.stringify({ type: 'permit_response', request_id: message.request_id, decision: 'allow' }));
     }
+    if (message.type === 'lease_request') socket.send(JSON.stringify({
+      type: 'lease_result', request_id: message.request_id, per_call: true,
+      granted: true, lease_id: 'fixture-' + message.request_id,
+    }));
     if (message.type === 'event') events.push([token, message.event]);
+    if (message.type === 'lease_validate') socket.send(JSON.stringify({
+      type: 'lease_validation', request_id: message.request_id, granted: true,
+    }));
+    if (message.type === 'lease_release') socket.send(JSON.stringify({
+      type: 'lease_release_ack', request_id: message.request_id, released: true,
+    }));
   });
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
