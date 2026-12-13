@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse
 
 from .auth import Principal, _same_token, allow_message_body, request_principal
 from .config import settings
+from .deployment import InstanceBoundary, single_process
 from .main import HubRuntime, app as hub_app, current_runtime
 from .semantic_alerts import worker
 from .workspaces import router as workspace_router
@@ -341,15 +342,17 @@ def create_app(directory: Path, bootstrap_token: str):
 
     @asynccontextmanager
     async def lifespan(_app):
-        await registry.initialize()
-        try:
-            yield
-        finally:
-            await registry.close()
+        with single_process(registry.database):
+            await registry.initialize()
+            try:
+                yield
+            finally:
+                await registry.close()
 
     app = FastAPI(title="AgentGuard Spaces", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(SpaceIngress, registry=registry)
+    app.add_middleware(InstanceBoundary)
 
     @app.post("/space/bootstrap", status_code=201)
     async def bootstrap(body: SpaceBody, request: Request):

@@ -122,4 +122,14 @@ assert(all(verificationRoot).some(node => node.textContent === '向事实来源�
 verification.decision = { action: 'blocked', reason: 'Owner rejected this artifact' };
 await renderVerification(verificationRoot, 'task', 'case', () => {}, 'owner');
 assert(!all(verificationRoot).some(node => node.textContent === '向事实来源补证／重新核对'));
+verification.decision = { action: 'configure', reason: 'Expected terminal states required' };
+verification.policy.requirements = [{ id: 'operation', source: 'operation', operation_id: 'write-1', question: 'Did it succeed?' }];
+await renderVerification(verificationRoot, 'task', 'case', () => {}, 'owner');
+assert(text().includes('等待任务负责人配置可接受终态'));
+assert(!all(verificationRoot).some(node => node.textContent === '向事实来源补证／重新核对'));
+verification.policy.requirements[0].expected_states = ['success'];
+verification.decision = { action: 'revise', reason: 'Actual failure does not meet required success' };
+await renderVerification(verificationRoot, 'task', 'case', () => {}, 'owner');
+assert(text().includes('可接受终态：success'));
+assert(!all(verificationRoot).some(node => node.tagName === 'form'));
 console.log('PLANNING_PAGE_WORKFLOW_PASS');

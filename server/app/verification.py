@@ -27,6 +27,7 @@ class Requirement(Model):
     operation: Literal['read', 'write'] = 'read'
     operation_id: str = Field(default='', max_length=256)
     session_id: str | None = Field(default=None, min_length=1, max_length=200)
+    expected_states: list[Literal['success', 'fail', 'not_executed']] | None = Field(default=None, min_length=1, max_length=3)
 
     @model_validator(mode='after')
     def valid(self):
@@ -34,6 +35,9 @@ class Requirement(Model):
             raise ValueError('file and authorization facts require a fixed target')
         if self.source == 'operation' and not self.operation_id.strip():
             raise ValueError('operation facts require an operation ID')
+        if self.expected_states is not None:
+            if self.source != 'operation' or len(set(self.expected_states)) != len(self.expected_states):
+                raise ValueError('distinct terminal states apply only to operation facts')
         return self
 
 
@@ -200,7 +204,10 @@ def route_case(policy: VerificationPolicy, state, *, now, calibrated=False):
     if collecting and now < collecting['deadline']:
         return dict(action='collect_pending', reason='正在向事实来源查询')
     missing, conflicts, forbidden, authorization = [], [], [], []
+    terminal_mismatches, unconfigured = [], []
     for spec in policy.requirements:
+        if spec.source == 'operation' and spec.expected_states is None:
+            unconfigured.append(spec.id)
         fact = state['facts'].get(spec.id)
         if not fact or now - fact['at'] > spec.max_age_seconds or fact['status'] == 'missing':
             missing.append(spec.id)
@@ -210,14 +217,25 @@ def route_case(policy: VerificationPolicy, state, *, now, calibrated=False):
             authorization.append(spec.id)
         elif fact['status'] == 'conflict':
             conflicts.append(spec.id)
+        elif spec.source == 'operation':
+            states = fact['value'].get('states', [])
+            if len(states) != 1 or states[0] not in ('success', 'fail', 'not_executed'):
+                conflicts.append(spec.id)
+            elif spec.expected_states is not None and states[0] not in spec.expected_states:
+                terminal_mismatches.append(spec.id)
     base = dict(missing=missing, conflicts=conflicts, forbidden=forbidden,
-                authorization=authorization, fingerprint=fingerprint(state['facts']))
+                authorization=authorization, terminal_mismatches=terminal_mismatches,
+                unconfigured=unconfigured, fingerprint=fingerprint(state['facts']))
     if forbidden:
         return dict(**base, action='blocked', reason='明确禁止项须按现有规则拒绝')
     if authorization:
         return dict(**base, action='human_authorization', reason='须经现有权限管理或审批流程处理')
     if conflicts:
         return dict(**base, action='reconcile', reason='证据冲突，暂停重试并核对实际状态')
+    if unconfigured:
+        return dict(**base, action='configure', reason='操作尚未声明可接受终态，请由任务负责人在新契约版本中明确配置')
+    if terminal_mismatches:
+        return dict(**base, action='revise', reason='实际操作终态不符合契约要求，不能通过人工确认或模型意见覆盖')
     if missing:
         if state['supplements'] >= policy.max_supplements:
             return dict(**base, action='human', reason='补证预算已用尽，必要事实仍未核实')

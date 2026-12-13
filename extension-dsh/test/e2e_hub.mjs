@@ -688,10 +688,15 @@ async function main() {
         /E_APPROVAL_TIMEOUT/,
       );
       check('B07 超时给可感知提示', () => assert.ok(noticesT.some((m) => m.includes('#/approvals'))));
-      const replayT = await hubT.requestPermit({
-        sessionId: sessionT, tool: 'write', path: timeoutPath, operation: 'write',
-      });
-      check('B07 超时后审批未生效（重放 permit 仍 ask）', () => assert.equal(replayT.decision, 'ask'));
+      const retryLease = await hubT.requestLease({ sessionId: sessionT, path: timeoutPath, mode: 'write', perCall: true });
+      assert.equal(retryLease.granted, true);
+      try {
+        const replayT = await hubT.requestPermit({
+          sessionId: sessionT, tool: 'write', path: timeoutPath, operation: 'write',
+          operationId: 'c-b07-timeout-retry', leaseId: retryLease.leaseId,
+        });
+        check('B07 超时后审批未生效（有效租约重试仍 ask）', () => assert.equal(replayT.decision, 'ask'));
+      } finally { await hubT.releaseFileLease(retryLease.leaseId); }
       await sleep(400);
       const auditT = await api('GET', `/audit/${encodeURIComponent(sessionT)}?limit=100&include_payload=true`);
       const rowsT = Array.isArray(auditT.body) ? auditT.body : [];

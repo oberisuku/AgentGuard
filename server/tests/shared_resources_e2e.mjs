@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HubClient as DshClient } from '../../extension-dsh/src/hub_client.js';
 import { installIntercept } from '../../extension-dsh/src/hooks/intercept.js';
+import { stopChild } from '../../tools/stop-child.mjs';
 
 const directory = fileURLToPath(new URL('../', import.meta.url));
 const python = process.env.AGENTGUARD_TEST_PYTHON ||
@@ -104,8 +105,8 @@ try {
 } finally {
   dsh?.stop();
   await hooks?.event({ event: { type: 'server.instance.disposed' } });
-  child.kill();
+  await stopChild(child);
   await closed;
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   process.exit(process.exitCode || 0);
 }

@@ -24,6 +24,69 @@ def initial():
     return dict(facts={}, supplements=0, model_calls=0, answers={})
 
 
+@pytest.mark.parametrize('actual,expected,action', [
+    (['success'], ['success'], 'ready'), (['fail'], ['success'], 'revise'),
+    (['not_executed'], ['success'], 'revise'), (['fail'], ['fail'], 'ready'),
+    (['not_executed'], ['not_executed'], 'ready'),
+    (['fail'], ['success', 'fail', 'not_executed'], 'ready'),
+    (['unknown'], ['success'], 'reconcile'), (['fail', 'success'], ['success'], 'reconcile'),
+    (['success'], None, 'configure'),
+])
+def test_operation_terminal_constraints_are_hard_conditions(actual, expected, action):
+    state = initial()
+    state['facts']['result'] = dict(status='ok', source='operation', at=10, value={'states': actual})
+    state['resolution'] = dict(fingerprint=fingerprint(state['facts']), outcome='approve', reason='Approved')
+    state['semantic'] = dict(fingerprint=fingerprint(state['facts']), verdict='supported', citations_verified=True)
+    assert decision(state, requirements=[dict(id='result', source='operation', question='Check actual result',
+        operation_id='request-1', max_age_seconds=300, expected_states=expected)])['action'] == action
+
+
+def test_new_operation_contracts_require_explicit_states(api):
+    requirement = dict(id='result', source='operation', question='Check result', operation_id='request-1', max_age_seconds=300)
+    data = contract_data(); data['verification'] = policy(requirements=[requirement])
+    assert create(api, 'contracts', data, status=422)['detail'] == 'E_VERIFY_EXPECTED_STATES'
+    for states in ([], ['unknown'], ['success', 'success']):
+        requirement['expected_states'] = states
+        create(api, 'contracts', data, status=422)
+    with pytest.raises(ValidationError):
+        VerificationPolicy(**policy(requirements=[dict(id='source', source='review', question='Check source',
+            max_age_seconds=300, expected_states=['success'])]))
+
+
+def test_failed_operation_cannot_pass_actual_acceptance(api):
+    run_id, case_id = setup_case(api, policy(requirements=[dict(id='result', source='operation',
+        question='Did this request succeed?', operation_id='request-1', max_age_seconds=300, expected_states=['success'])]))
+    async def insert_receipt():
+        from app.permission_reviews import transaction
+        async with transaction(main.get_store(), write=True) as db:
+            await db.execute('INSERT INTO operation_evidence(event_id,audit_id,session_id,operation_id,segment,event_type,at,state,task_id) '
+                'VALUES(?,?,?,?,?,?,?,?,?)', (999, 999, 'chat', 'request-1', 'execution', 'tool_result', 1, 'fail', 'task'))
+    run(insert_receipt())
+    result = request(api, case_id, '/collect', {}, headers=EXEC)
+    assert result['decision']['action'] == 'revise'
+    assert result['decision']['terminal_mismatches'] == ['result']
+    request(api, case_id, '/decide', dict(question_id='__review__', outcome='approve',
+        reason='Attempted override', attest_current_artifact=True), expected=409)
+    create(api, 'run-reviews', review_body(run_id), status=409)
+
+
+def test_legacy_operation_contract_requires_a_new_configured_version(api):
+    run_id, case_id = setup_case(api, policy(requirements=[dict(id='result', source='operation',
+        question='Check result', operation_id='request-1', max_age_seconds=300, expected_states=['success'])]))
+    async def emulate_legacy():
+        from app.permission_reviews import transaction
+        async with transaction(main.get_store(), write=True) as db:
+            async with db.execute("SELECT id,document FROM planning_records WHERE kind='contract'") as cursor:
+                records = await cursor.fetchall()
+            for record in records:
+                document = json.loads(record['document'])
+                document['verification']['requirements'][0].pop('expected_states')
+                await db.execute('UPDATE planning_records SET document=? WHERE id=?', (json.dumps(document), record['id']))
+    run(emulate_legacy())
+    assert request(api, case_id)['decision']['action'] == 'configure'
+    create(api, 'run-reviews', review_body(run_id), status=409)
+
+
 def fact(status='ok', text='Revenue 12.5', at=10):
     return dict(status=status, source='review', at=at, value={'text': text, 'reference': 'source:row1'})
 
@@ -154,7 +217,7 @@ def test_model_advice_uses_actual_artifact_and_cannot_repeat_without_new_evidenc
 
 def test_operation_supplement_does_not_use_an_old_tasks_receipt_for_a_rebound_session(api):
     _, case_id = setup_case(api, policy(requirements=[dict(id='result', source='operation',
-        question='Did this request commit?', operation_id='request-1', max_age_seconds=300)]))
+        question='Did this request commit?', operation_id='request-1', max_age_seconds=300, expected_states=['success'])]))
     async def insert_receipt():
         from app.permission_reviews import transaction
         async with transaction(main.get_store(), write=True) as db:

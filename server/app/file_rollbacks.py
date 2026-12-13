@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
     path TEXT NOT NULL,
     identity TEXT NOT NULL,
     content TEXT,
-    digest TEXT
+    digest TEXT,
+    before_state TEXT NOT NULL DEFAULT 'unavailable'
 );
 CREATE INDEX IF NOT EXISTS file_snapshots_session ON file_snapshots(session_id,event_id);
 CREATE INDEX IF NOT EXISTS file_snapshots_operation
@@ -142,11 +143,20 @@ async def record_evidence(db, ev, event_id):
                  and not re.search(r"[\ud800-\udfff]", content))
     else:
         valid = False
+    existence = [payload.get('existed'), payload.get('file_existed')]
+    missing_valid = (inside and any(value is False for value in existence)
+                     and not any(value is True for value in existence)
+                     and payload.get('snapshot_state') in (None, 'missing')
+                     and content in (None, '')
+                     and (payload.get('content_digest') is None or digest == content_hash(b'')))
+    before_state = 'missing' if missing_valid else 'present' if valid else 'unavailable'
     # An observation without a snapshot still appears with an explicit reason.
-    await db.execute("INSERT INTO file_snapshots VALUES(?,?,?,?,?,?,?,?,?)",
+    await db.execute("INSERT INTO file_snapshots "
+                     "(event_id,session_id,operation_id,connection_id,agent,path,identity,content,digest,before_state) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (event_id, ev.session_id, operation_id, connection_id, ev.agent.value,
                       target.path if inside else path, target.identity if inside else path,
-                      content if valid else None, digest if valid else None))
+                      content if valid else None, digest if valid else None, before_state))
 
 
 class RollbackBody(BaseModel):
@@ -174,7 +184,7 @@ def mask_file(path):
 async def snapshot_rows(db, sid):
     async with db.execute(
         """SELECT s.event_id,s.session_id,s.operation_id,s.connection_id,s.agent,s.path,
-                  s.identity,s.digest,o.at,
+                  s.identity,s.digest,s.before_state,o.at,
                   d.digest AS after_digest,
                   x.state AS execution_state, a.verdict,c.rollback_id AS restored_by
            FROM file_snapshots s
@@ -195,7 +205,14 @@ async def snapshot_rows(db, sid):
     by_operation_file = {}
     for row in rows:
         key = (row["operation_id"], row["identity"])
-        if key not in by_operation_file or row["digest"]:
+        old = by_operation_file.get(key)
+        if old and old.get('_snapshot_conflict'):
+            continue
+        if (old and old['before_state'] != 'unavailable' and row['before_state'] != 'unavailable'
+                and (old['before_state'], old['digest'], old['connection_id'])
+                != (row['before_state'], row['digest'], row['connection_id'])):
+            by_operation_file[key] = dict(row, before_state='unavailable', digest=None, _snapshot_conflict=True)
+        elif old is None or row['before_state'] != 'unavailable':
             by_operation_file[key] = row
     return sorted(by_operation_file.values(), key=lambda row: row["event_id"])
 
@@ -203,7 +220,7 @@ async def snapshot_rows(db, sid):
 def unavailable(row):
     if row["restored_by"]:
         return "该版本已回滚，无需再次写回。"
-    if not row["digest"]:
+    if row['before_state'] == 'unavailable' or (row['before_state'] == 'present' and not row['digest']):
         return "没有通过校验的操作前文件快照。"
     if row["execution_state"] != "success" or not row["after_digest"]:
         return "缺少同一宿主报告的写入成功结果或写后文件摘要。"
@@ -313,12 +330,13 @@ def build_router(get_store, authenticate, check_scope, get_hub, process_event):
         if result["verdict"] == "block":
             raise HTTPException(409, result.get("error_code", "E_NOT_ROLLBACKABLE"))
         async with transaction(get_store()) as db:
-            stored = await one(db, "SELECT event_id,digest FROM file_snapshots WHERE session_id=? "
+            stored = await one(db, "SELECT event_id,digest,before_state FROM file_snapshots WHERE session_id=? "
                                "AND operation_id=? ORDER BY event_id DESC LIMIT 1",
                                (sid, body.operation_id))
-        if stored is None or body.existed and stored["digest"] != normalized:
+        if (stored is None or stored['before_state'] != ('present' if body.existed else 'missing')
+                or body.existed and stored["digest"] != normalized):
             raise HTTPException(409, "E_NOT_ROLLBACKABLE")
-        return {"accepted": True, "snapshot_ref": stored["event_id"] if stored["digest"] else None}
+        return {"accepted": True, "snapshot_ref": stored["event_id"], 'before_state': stored['before_state']}
 
     @router.get("/sessions/{sid}/rollback-candidates")
     async def candidates(sid: str, x_agentguard_token: str | None = Header(None)):
@@ -335,7 +353,9 @@ def build_router(get_store, authenticate, check_scope, get_hub, process_event):
             items.append({
                 "operation_id": row["operation_id"], "affected_file": mask_file(row["path"]),
                 "at": row["at"], "rollbackable": bool(group) and reason is None,
-                "snapshot_ref": row["event_id"] if row["digest"] else None,
+                "snapshot_ref": row["event_id"] if row['before_state'] != 'unavailable' else None,
+                "restore_state": row['before_state'],
+                "restore_action": 'remove' if row['before_state'] == 'missing' else 'write',
                 "suggested_scope": "file_chain", "operation_count": len(group),
                 "suspect_reason": ("写入观测触发规则提示。" if row["verdict"] == "suspicious"
                                    else "已观测到文件写入，可人工核对。"),
@@ -355,7 +375,9 @@ def build_router(get_store, authenticate, check_scope, get_hub, process_event):
             await db.execute("INSERT INTO file_rollback_confirmations VALUES(?,?,?,?,?)",
                              (content_hash(token.encode()), sid, principal.subject,
                               json.dumps([row["event_id"] for row in rows]), now + 120))
-        return {"confirm_token": token, "expires_at": now + 120, "operation_count": len(rows)}
+        return {"confirm_token": token, "expires_at": now + 120, "operation_count": len(rows),
+                "remove_file_count": sum(group[0]['before_state'] == 'missing'
+                                         for group in pending_by_file(rows).values())}
 
     @router.post("/sessions/{sid}/rollback")
     async def rollback(sid: str, body: RollbackBody, x_agentguard_token: str | None = Header(None),
@@ -430,13 +452,19 @@ def build_router(get_store, authenticate, check_scope, get_hub, process_event):
                     async with transaction(store) as db:
                         snapshot = await one(db, "SELECT content FROM file_snapshots WHERE event_id=?",
                                              (first["event_id"],))
-                    outcome = await get_hub().restore_snapshot(first["agent"], first["connection_id"], {
+                    restore_args = {
                         "operation_id": first["operation_id"], "session_id": sid, "mode": body.mode,
-                        "path": first["path"], "content": snapshot["content"], "content_digest": first["digest"],
+                        "path": first["path"],
                         "expect_current_digest": last["after_digest"], "triggered_by": principal.subject,
-                    })
+                    }
+                    if first['before_state'] == 'missing':
+                        restore_args['remove'] = True
+                    else:
+                        restore_args.update(content=snapshot['content'], content_digest=first['digest'])
+                    outcome = await get_hub().restore_snapshot(first["agent"], first["connection_id"], restore_args)
                 results.extend({"operation_id": row["operation_id"], "file": mask_file(row["path"]),
                                 "snapshot_ref": row["event_id"], "restore_digest": first["digest"],
+                                "restore_state": first['before_state'],
                                 **outcome} for row in group)
         finally:
             response = {"accepted": True, "rollback_id": rollback_id,

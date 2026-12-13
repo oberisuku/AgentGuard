@@ -330,6 +330,9 @@ class AuditStore:
                                    + suggestion_schema + review_presets_schema + REPORTING_SCHEMA
                                    + operation_schema + semantic_schema + rollback_schema)
             await db.execute('BEGIN IMMEDIATE')
+            await _ensure_columns(db, 'file_snapshots', {'before_state': "TEXT NOT NULL DEFAULT 'unavailable'"})
+            await db.execute("UPDATE file_snapshots SET before_state='present' "
+                             "WHERE before_state='unavailable' AND digest IS NOT NULL AND content IS NOT NULL")
             if 'audit_id' in await _column_names(db, 'denied_resolutions'):
                 await db.execute('ALTER TABLE denied_resolutions RENAME TO denied_resolutions_legacy')
                 await db.execute("""CREATE TABLE denied_resolutions (

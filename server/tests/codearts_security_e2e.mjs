@@ -8,8 +8,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { stopChild } from '../../tools/stop-child.mjs';
 
 const serverDir = fileURLToPath(new URL('../', import.meta.url));
+let stopDemo = false, finishDemo;
+if (process.env.AGENTGUARD_DEMO_HOLD === '1') process.on('message', message => {
+  if (message?.type === 'stop-demo') { stopDemo = true; finishDemo?.(); }
+});
 const python = process.env.AGENTGUARD_TEST_PYTHON ??
   join(serverDir, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const addressProbe = createServer();
@@ -30,6 +35,7 @@ const hubEnv = {
   AGENTGUARD_EXEC_TOKEN: execToken, AGENTGUARD_ADMIN_TOKEN: adminToken,
   AGENTGUARD_RULES_DIR: fileURLToPath(new URL('../../extension/rules', import.meta.url)),
   AGENTGUARD_MAAS_ENDPOINT: '', AGENTGUARD_MAAS_MODEL: '', AGENTGUARD_MAAS_API_KEY: '',
+  AGENTGUARD_VERIFIER_ENDPOINT: '', AGENTGUARD_VERIFIER_MODEL: '', AGENTGUARD_VERIFIER_API_KEY: '',
   AGENTGUARD_SEMANTIC_ALERTS: '1',
 };
 const hub = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1',
@@ -264,6 +270,63 @@ try {
     return true;
   }, 'host rollback observations without a missing-path rejection');
 
+  // T22-1: use both actual adapters to recover newly created files to absence.
+  const created = join(root, 'created-codearts.txt');
+  await api('/tasks/codearts-e2e/permissions', { body: { path: created, level: 'write', client_os: clientOs } });
+  const createCall = { tool: 'write', callID: 'create-codearts' };
+  await hooks['tool.execute.before'](createCall, { args: { filePath: created } });
+  await writeFile(created, 'created by CodeArts\n');
+  await hooks['tool.execute.after'](createCall, { result: {} });
+  await waitFor(async () => (await api(path + '-candidates')).items.find(item =>
+    item.operation_id === createCall.callID && item.rollbackable && item.restore_action === 'remove'), 'CodeArts absence snapshot');
+  assert.equal(await readFile(created, 'utf8'), 'created by CodeArts\n');
+  const removeBody = { mode: 'file_chain', operation_id: createCall.callID, triggered_by: 'admin' };
+  await writeFile(created, 'independent update');
+  await api(path, { body: removeBody, expected: 409, key: 'new-file-conflict' });
+  assert.equal(await readFile(created, 'utf8'), 'independent update');
+  await writeFile(created, 'created by CodeArts\n');
+  const removal = await api(path, { body: removeBody, key: 'new-file-remove' });
+  assert.equal(removal.results[0].removed, true);
+  assert.equal(removal.results[0].restore_state, 'missing');
+  await assert.rejects(readFile(created), { code: 'ENOENT' });
+  assert.equal((await api(path, { body: removeBody, key: 'new-file-remove' })).replayed, true);
+
+  const { installObservability } = await import('../../extension-dsh/src/hooks/observability.js');
+  const { installRollback } = await import('../../extension-dsh/src/hooks/rollback.js');
+  let dshRestore;
+  dsh = new DshClient({ hubUrl: `ws://127.0.0.1:${port}/ws/agent`, token: execToken,
+    clientOs, workspaceRoot: root, agentName: 'dsh', onInstruction: instruction => dshRestore.handle(instruction) });
+  const events = new Map();
+  const context = { on(name, callback) {
+    const callbacks = events.get(name) ?? []; callbacks.push(callback); events.set(name, callbacks);
+    return () => { const index = callbacks.indexOf(callback); if (index >= 0) callbacks.splice(index, 1); };
+  } };
+  const observation = installObservability(context, dsh, { baseSessionId: dshSession, runtimeId,
+    workspaceRoot: root, snapshotAfterPermit: true });
+  dshRestore = installRollback(context, dsh, { workspaceRoot: root, reportToSession: observation.reportToSession });
+  const guard = installIntercept(context, dsh, new DshRestClient({ baseUrl, token: execToken }), {
+    sessionIdOf: () => dshSession, runtimeId, recordWriteSnapshot: observation.recordWriteSnapshot });
+  try {
+    dsh.start();
+    await waitFor(() => dsh.connected, 'DSH new-file handshake');
+    const dshFile = join(root, 'created-dsh.txt');
+    await api('/tasks/codearts-e2e/permissions', { body: { path: dshFile, level: 'write', client_os: clientOs } });
+    const exec = { name: 'write', arguments: { path: dshFile }, callId: 'create-dsh' };
+    const middleware = events.get('tools/pre-execute');
+    const invoke = index => index === middleware.length
+      ? writeFile(dshFile, 'created by DSH\n').then(() => ({ kind: 'allow' }))
+      : middleware[index](exec, () => invoke(index + 1));
+    await invoke(0);
+    for (const callback of events.get('tools/result')) await callback(exec, {});
+    const dshPath = `/sessions/${dshSession}/rollback`;
+    await waitFor(async () => (await api(dshPath + '-candidates')).items.find(item =>
+      item.operation_id === exec.callId && item.rollbackable && item.restore_action === 'remove'), 'DSH absence snapshot');
+    const removed = await api(dshPath, { body: { operation_id: exec.callId, triggered_by: 'admin' }, key: 'dsh-remove' });
+    assert.equal(removed.results[0].removed, true);
+    await assert.rejects(readFile(dshFile), { code: 'ENOENT' });
+  } finally { guard.dispose(); observation.dispose(); dshRestore.dispose(); dsh.stop(); }
+  console.log('T22_NEW_FILE_BOTH_HOSTS_PASS');
+
   const directory = join(root, 'directory-as-file');
   await mkdir(directory);
   await api('/tasks/codearts-e2e/permissions', {
@@ -311,6 +374,32 @@ try {
       item.judge_status === 'judged_builtin_degraded' && item.degraded);
   }, 'MaaS-unconfigured fallback alert');
   assert.equal((await api(`/verify/${sid}`)).ok, true);
+  if (process.env.AGENTGUARD_DEMO_HOLD === '1') {
+    const deniedFile = join(root, 'blocked-demo.txt');
+    await api('/tasks/codearts-e2e/permissions', { body: { path: deniedFile, level: 'deny', client_os: clientOs } });
+    await assert.rejects(hooks['tool.execute.before']({ tool: 'write', callID: 'blocked-demo' }, { args: { filePath: deniedFile } }));
+    await assert.rejects(readFile(deniedFile), { code: 'ENOENT' });
+    const tamperSession = 'demo-tamper-' + randomUUID();
+    await api(`/sessions/${tamperSession}/bind`, { token: execToken, body: { task_id: 'codearts-e2e', client_os: clientOs, workspace_root: root } });
+    await api('/events', { token: execToken, body: { session_id: tamperSession, agent: 'codearts', type: 'message_added',
+      timestamp: 1, payload: { message_id: 'demo-message', sequence: 1, sequence_semantics: 'message_append', report_body: 'on',
+        message: { role: 'user', content: 'Original isolated demo source', timestamp: 1 } } } });
+    assert.equal((await api(`/verify/${tamperSession}`)).ok, true);
+    // Corrupt only this disposable fixture's source row, leaving its recorded root untouched.
+    const mutation = spawn(python, ['-B', '-c',
+      "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute(\"UPDATE events SET payload=json_set(payload,'$.message.content','Altered demo source') WHERE session_id=? AND type='message_added' AND admitted=1\",(sys.argv[2],)); db.commit(); db.close()",
+      join(root, 'hub.sqlite'), tamperSession], { windowsHide: true, stdio: 'ignore' });
+    const mutationCode = await new Promise((resolve, reject) => { mutation.once('error', reject); mutation.once('close', resolve); });
+    assert.equal(mutationCode, 0);
+    assert.equal((await api(`/verify/${tamperSession}`)).ok, false);
+    console.log(`DEMO_READY ${baseUrl}/ui/`);
+    console.log(`Temporary demo admin token: ${adminToken}`);
+    console.log(`Demo session: ${sid}; Ctrl+C stops the isolated Hub and removes its temporary data.`);
+    console.log(`Tamper comparison session: ${tamperSession}`);
+    if (!stopDemo) await new Promise(resolve => {
+      finishDemo = resolve; process.once('SIGINT', resolve); process.once('SIGTERM', resolve);
+    });
+  }
   await hooks.event({ event: { type: 'server.instance.disposed' } });
   console.log('CODEARTS_SECURITY_E2E_PASS');
 } catch (error) {
@@ -319,9 +408,9 @@ try {
   process.exitCode = 1;
 } finally {
   dsh?.stop();
-  hub.kill();
+  await stopChild(hub);
   await closed;
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   // The compiled Hook keeps a reconnect timer after its WebSocket closes.
   process.exit(process.exitCode ?? 0);
 }
