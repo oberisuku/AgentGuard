@@ -19,8 +19,9 @@ export function approvalPage({ list, status, heading, onError }) {
   function card(item, context, canDecide, focus, currentGeneration) {
     const id = encodeURIComponent(item.approval_id);
     const element = make('article', '', 'panel approval-card');
-    element.append(make('h2', auditTitle(item, context)),
-      make('p', auditOperation(item, context)),
+    const badge = make('span',states[item.state] ?? item.state,'chip');
+    element.append(badge,make('h2', auditTitle(item, context)),
+      make('p', auditOperation(item, context),'target-path'),
       make('p', `${states[item.state] ?? item.state} · 发起于 ${auditTime(item.created_at)}`, 'approval-meta'),
       make('p', `审批原因 · ${auditReason(item)}`),
       make('p', `任务 ${item.task_id} · 会话 ID ${item.session_id} · 审批 #${item.approval_id}`, 'approval-meta'));
@@ -44,7 +45,8 @@ export function approvalPage({ list, status, heading, onError }) {
     const actions = make('div', '', 'approval-actions');
     const approve = make('button', '批准一次');
     const reject = make('button', '拒绝', 'secondary');
-    actions.append(approve, reject);
+    const note = make('span','仅授权当前操作，不会改变后续权限。','approval-meta');
+    actions.append(approve, reject, note);
     element.append(actions);
     const decide = async (action) => {
       approve.disabled = reject.disabled = true;

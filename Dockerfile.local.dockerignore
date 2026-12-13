@@ -1,0 +1,17 @@
+**
+!server/
+!server/pyproject.toml
+!server/app/
+!server/app/**
+!server/web/
+!server/web/**
+!extension/
+!extension/rules/
+!extension/rules/**
+**/.env*
+**/*.sqlite*
+**/*.db
+**/__pycache__
+**/*.pyc
+**/*.pem
+**/*.key

@@ -102,6 +102,17 @@ function showOperation(parent, item) {
   const title = [label(item.reconciliation.conclusion), target, item.at ? time(item.at) : null]
     .filter(Boolean).join(' · ');
   const card = details(parent, title);
+  card.classList.add('evidence');
+  const strip = el('div','','steps');
+  for (const [title, result] of [['观测',item.observation.present?'已记录':'缺失'],['许可',item.permission.present?label(item.permission.decision):'未记录'],['执行结果',label(item.execution.state??'unknown')]]) {
+    const step = el('div');
+    step.append(el('span', title), el('strong',result));
+    if (['失败','冲突','拒绝','目标不一致'].includes(result)) step.className='bad';
+    else if (['成功','放行','已记录'].includes(result)) step.className='good';
+    strip.append(step);
+  }
+  card.prepend(strip);
+  card.prepend(card.querySelector('summary'));
   facts(card, [['会话标题', item.conversation_title], ['会话 ID', item.session_id],
     ['操作 ID', item.operation_id], ['目标一致性', label(item.target_consistency)],
     ['许可重试次数', item.retry_count]]);
@@ -246,6 +257,7 @@ async function showAlerts(parent, sid, request, range, cursor, focusAlert) {
   if (!page.items.length) parent.append(el('p', '没有语义告警。'));
   for (const item of page.items) {
     const card = details(parent, `${label(item.judge_status)} · ${label(item.risk_type)} · ${label(item.disposition)}`);
+    card.classList.add('alert-detail');
     const body = el('div');
     const path = `/alerts/${item.alert_id}`;
     async function load() {
@@ -295,7 +307,10 @@ export function securityPage(name, onError) {
       const focusAlert = route.get('alert_id');
       const submit = el('button', name === 'integrity' ? '校验' : '查询');
       const output = el('div');
+      input.placeholder = required ? '输入会话 ID' : '留空查询所有可见会话';
       query.append(sessionField);
+      if (name === 'operations') root.append(el('p','展开记录，分别核对观测、许可和执行回执。批准一次不代表宿主已执行成功。','helper'));
+      if (name === 'rollbacks') root.append(el('p','查询候选不会写入文件。请先核对受影响的文件及连续改动范围。','helper'));
       const rangeFields = {};
       if (name === 'alerts') {
         root.append(el('p', '语义检测仅生成告警，许可裁决与执行流程照常运行。'));

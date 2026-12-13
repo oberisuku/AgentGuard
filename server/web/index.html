@@ -3,43 +3,43 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AgentGuard 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20width%3D%2234%22%20height%3D%2234%22%20viewBox%3D%220%200%2048%2048%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20aria-hidden%3D%22true%22%3E%3Cpath%20d%3D%22M2%2036%2020%205h8L10%2036zM32%2012l14%2024H35L26.5%2021zM17%2036l6-10%206%2010-6%207z%22%20fill%3D%22%23ff743d%22%2F%3E%3C%2Fsvg%3E">
+  <title>AgentGuard · AI 编码智能体安全平台</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
-<body>
-  <header>
-    <a class="brand" href="#/">AgentGuard</a>
-    <nav aria-label="管理控制台">
-      <a id="work-link" href="#/" hidden>待处理</a>
-      <a id="group-link" href="#/organization" hidden>组织管理</a>
-      <a id="approvals-link" href="#/approvals" hidden>待审批</a>
-      <a id="permissions-link" href="#/permissions" hidden>会话权限</a>
-      <a id="denials-link" href="#/denials" hidden>被拒操作</a>
-      <a id="integrity-link" href="#/integrity" hidden>完整性</a>
-      <a id="operations-link" href="#/operations" hidden>操作账本</a>
-      <a id="rollbacks-link" href="#/rollbacks" hidden>回滚</a>
-      <a id="alerts-link" href="#/alerts" hidden>告警</a>
-      <a id="suggestions-link" href="#/suggestions" hidden>权限建议</a>
-      <a id="review-presets-link" href="#/review-presets" hidden>审核预设</a>
-      <a id="preferences-link" href="#/preferences" hidden>偏好</a>
-      <a id="onboarding-link" href="#/onboarding" hidden>配置引导</a>
-      <a id="planning-link" href="#/planning" hidden>任务规划</a>
-    </nav>
-    <button id="logout" class="secondary" hidden>退出</button>
-  </header>
+<body class="guest">
+  <aside id="rail"><a class="brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><nav aria-label="管理控制台"><div class="nav-group"><small>工作台</small><a id="work-link" href="#/" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg><span>安全总览</span></a>
+<a id="approvals-link" href="#/approvals" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg><span>操作审批</span></a>
+<a id="alerts-link" href="#/alerts" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M22 8c0-2.3-.8-4.3-2-6"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/><path d="M4 2C2.8 3.7 2 5.7 2 8"/></svg><span>语义告警</span></a>
+<a id="denials-link" href="#/denials" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><circle cx="12" cy="12" r="10"/><line x1="9" x2="15" y1="15" y2="9"/></svg><span>被拒操作</span></a></div>
+<div class="nav-group"><small>审计与恢复</small><a id="operations-link" href="#/operations" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></svg><span>操作账本</span></a>
+<a id="integrity-link" href="#/integrity" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg><span>完整性校验</span></a>
+<a id="rollbacks-link" href="#/rollbacks" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg><span>文件回滚</span></a></div>
+<div class="nav-group"><small>策略管理</small><a id="planning-link" href="#/planning" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/></svg><span>任务规划</span></a>
+<a id="permissions-link" href="#/permissions" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span>会话权限</span></a>
+<a id="suggestions-link" href="#/suggestions" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg><span>权限建议</span></a>
+<a id="review-presets-link" href="#/review-presets" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></svg><span>审核预设</span></a></div>
+<div class="nav-group"><small>系统设置</small><a id="group-link" href="#/organization" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/></svg><span>组织管理</span></a>
+<a id="preferences-link" href="#/preferences" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span>规则偏好</span></a>
+<a id="onboarding-link" href="#/onboarding" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg><span>配置引导</span></a></div></nav>
+    <footer><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg></span><div id="who"></div><button id="logout" aria-label="退出登录" title="退出登录" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg></button></footer>
+  </aside>
+  <button id="shade" aria-label="关闭导航" tabindex="-1"></button>
+  <div id="bar"><button id="menu" aria-controls="rail" aria-expanded="false" aria-label="切换导航"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg></button><span id="crumb">工作台</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="m9 18 6-6-6-6"/></svg><strong id="current"></strong><button type="button" id="ag-find" aria-label="搜索页面"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>查找页面</span><kbd>Ctrl K</kbd></button><div id="space"></div></div>
   <main>
     <p id="notice" class="notice" role="alert" hidden></p>
-    <section id="login" class="panel" hidden>
-      <h1>登录控制台</h1>
-      <form id="login-form">
-        <label for="token">访问令牌</label>
-        <input id="token" name="token" type="password" autocomplete="off" required>
-        <button type="submit">登录</button>
-      </form>
-    </section>
+    <section id="ag-site" hidden>
+<header class="ag-top"><div class="ag-shell"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><nav aria-label="产品导航"><a href="#/home">产品概览</a><a href="#/story">交互演示</a><a href="#/guide">接入指南</a></nav><a class="ag-cta ag-entry" href="#/login"><span>登录控制台</span><svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a></div></header>
+<div class="ag-shell ag-hero"><div class="ag-pitch"><div class="ag-eyebrow"><i></i> AI 编码智能体安全平台</div><h1>让 AI 写代码，<br>由你批准改动<span>。</span></h1><p>在 CodeArts 写入文件前审查请求，执行后核对结果。<br class="ag-wide">需要撤销时，先确认文件有没有被同事改过。</p><div class="ag-actions"><a class="ag-cta ag-hot ag-tour" href="./tour.html#/">体验控制台 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a><a class="ag-cta ag-ghost" href="#/story"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><path d="M5 3.7v12.6q0 1.1 1 .55l10-6.25q.9-.6 0-1.2L6 3.15q-1-.55-1 .55Z"/></svg> 试一次审批</a></div><div class="ag-meta">免登录体验使用本地示例，不会改动真实文件。</div></div>
+<div id="ag-object"><div id="ag-orbit"></div><span class="ag-coordinate">FIG. 01 &nbsp; / &nbsp; GUARD STACK</span><button class="ag-spin" type="button" aria-label="暂停动效" aria-pressed="false">Ⅱ</button></div></div>
+<div class="ag-shell ag-layers" aria-label="切换主视觉层级"><button type="button" data-layer="0" aria-pressed="true"><em>01</em><span><strong>操作审批</strong><small>写入前，确认文件与权限范围。</small></span><b>↗</b></button><button type="button" data-layer="1" aria-pressed="false"><em>02</em><span><strong>执行回执</strong><small>将批准记录与实际执行结果分开。</small></span><b>↗</b></button><button type="button" data-layer="2" aria-pressed="false"><em>03</em><span><strong>版本恢复</strong><small>发现后续修改时，暂停回滚。</small></span><b>↗</b></button></div>
+<section class="ag-shell ag-story" id="ag-story"><div><div class="ag-eyebrow"><i></i> 交互演示</div><h2>批准之后，<br>文件真的改了吗？</h2><p>订单页的金额校验需要修复。智能体申请写入一个文件，你可以拒绝，也可以批准一次，再看编辑器返回什么。</p><a class="ag-text ag-tour" href="./tour.html#/">打开示例工作区 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a></div><div class="ag-case"><div class="ag-caption"><strong>CodeArts</strong><span>本地模拟 · 不执行写入</span></div><div class="ag-file">src/checkout/amount.ts</div><div class="ag-code"><div><span>12</span>− &nbsp;if (amount &lt; 0) return false;</div><div><span>12</span>+ &nbsp;if (amount &lt;= 0) return false;</div></div><div id="ag-decision" aria-live="polite"></div></div></section>
+<section class="ag-shell ag-guide" id="ag-guide"><div class="ag-eyebrow"><i></i> 开始使用</div><h2>连接团队工作区</h2><details open><summary>我第一次来，怎样体验？</summary><p>选择「体验控制台」即可操作示例数据。打开操作审批，核对变更目标；然后在操作账本查看不同写入的实际结果。退出后再进入即可重置。</p></details><details><summary>如何登录现有工作区？</summary><p>向空间管理员申请个人 Web 令牌，打开团队部署的控制台后选择「登录控制台」。网页令牌和执行端令牌不能混用。离线体验版不接受真实凭证。</p></details><details><summary>怎样接入 CodeArts？</summary><p>由管理员配置团队的 Hub，安装项目提供的 Hook 和 IDE 侧栏，只在执行端配置专用凭证。登记工作区后，到网页确认目录，再用测试文件发起一次写入申请。</p></details><details><summary>模型服务不可用，会影响审批吗？</summary><p>语义告警和操作授权分开处理。模型超时时，后台改用内置规则，并记录判断来源。能否执行仍取决于任务权限、策略和人工决定。</p></details></section>
+<footer class="ag-shell ag-foot"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><a href="#/home">返回顶部 ↑</a></footer></section>
+<section id="login" hidden><div class="ag-sign"><div class="ag-signhead"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><a href="#/home">← 返回首页</a></div><form id="login-form"><div class="ag-eyebrow"><i></i> 团队工作区</div><h1>登录控制台</h1><p id="ag-instruction">使用管理员为你签发的网页令牌。</p><label for="token">Web 令牌</label><div class="ag-secret"><input id="token" type="password" spellcheck="false" autocomplete="off" required placeholder="输入网页令牌" aria-describedby="ag-instruction"><button id="ag-see" type="button" aria-pressed="false">显示</button></div><div id="ag-login-error"></div><button type="submit" id="ag-submit">进入工作台 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button><details><summary>没有令牌或令牌已失效？</summary><p>请联系空间管理员申请新的 Web 令牌。IDE 使用的执行令牌不能用于网页登录。</p></details><a class="ag-tour ag-text" href="./tour.html#/"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><path d="M5 3.7v12.6q0 1.1 1 .55l10-6.25q.9-.6 0-1.2L6 3.15q-1-.55-1 .55Z"/></svg> 免登录体验示例空间</a></form><small>AgentGuard &nbsp; / &nbsp; 仅限获授权的空间成员</small></div><div class="ag-poster"><div id="ag-orbit-login"></div><strong>一次批准，一笔记录。</strong><p>审批决定和编辑器回执，在同一笔操作里核对。</p></div></section>
     <section id="overview" hidden>
-      <h1>待处理</h1>
+      <div class="title-row"><h1>安全总览</h1><span id="updated"></span><button id="sync" class="secondary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true" class="icon"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>刷新</button></div>
       <div id="work-items"></div>
     </section>
     <section id="planning" hidden></section>
@@ -192,7 +192,7 @@
       </form>
     </section>
     <section id="review-presets" hidden><h1>审核预设</h1><div id="review-presets-content"></div></section>
-    <section id="integrity" hidden><h1>完整性</h1><div></div></section>
+    <section id="integrity" hidden><h1>完整性校验</h1><div></div></section>
     <section id="operations" hidden><h1>操作账本</h1><div></div></section>
     <section id="rollbacks" hidden><h1>文件回滚</h1><div></div></section>
     <section id="alerts" hidden><h1>语义告警</h1><div></div></section>
@@ -207,5 +207,6 @@
       <button id="preference-more" type="button" class="secondary" hidden>加载更多</button>
     </section>
   </main>
+<dialog id="ag-search" aria-label="查找页面"><div><input aria-label="搜索导航" placeholder="搜索页面，例如：操作账本" autocomplete="off"><button aria-label="关闭搜索">Esc</button></div><nav aria-label="可用页面"></nav></dialog>
 </body>
 </html>

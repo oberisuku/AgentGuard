@@ -1,0 +1,28 @@
+name: agentguard-studio-v7
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    ports:
+      - "127.0.0.1:${AG_LOCAL_PORT:-18726}:8080"
+    environment:
+      AGENTGUARD_DB: /data/legacy.sqlite
+      AGENTGUARD_SPACES_DIR: /data/spaces
+      AGENTGUARD_RULES_DIR: /opt/agentguard/extension/rules
+      AGENTGUARD_PUBLIC_URL: http://127.0.0.1:${AG_LOCAL_PORT:-18726}
+      AGENTGUARD_BOOTSTRAP_TOKEN: ${AG_LOCAL_BOOTSTRAP:?Generate a local bootstrap first}
+      UVICORN_WORKERS: "1"
+    volumes:
+      - local-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ui/',timeout=3).read(50)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 12s
+volumes:
+  local-data:
