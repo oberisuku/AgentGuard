@@ -1,5 +1,7 @@
 # AgentGuard · 原规划路线对齐说明
 
+> 2026-12-13 当前核对：逐卡实现、证据入口及终版人工验收条件见 [TASK_ACCEPTANCE.md](../../../docs/TASK_ACCEPTANCE.md)，一键验证和运行方式见 [DELIVERY_RUNBOOK.md](../../../docs/DELIVERY_RUNBOOK.md)。下文保留原规划的事实坐标与预期；已实现增量以当前核对和 DEVELOPMENT 追加日志为准。T22-2 按用户确认暂缓，待宿主接口资料。
+
 > 用途：把项目**原规划路线**（`docs/DEVELOPMENT.md` 基准、`docs/handoff/ROADMAP.md` 的阶段 0–4 / R-1 P0–P3 / R-2 G1–G4 / M1–M8 里程碑、`REGRESSION_PLAN.md`、`REAL_MACHINE_RUNBOOK.md`、`CODEARTS_CODEX_LOG.md` 四步真机、`BLOCKERS_AND_ARCHITECTURE.md`）与本次任务清单（**T01–T19、M01–M09**）做**逐项映射与核对**，确保“清单执行完 → 可演示提交甚至完成度更高”。
 >
 > 本文只做对齐核对，不含实现代码、不改业务代码。

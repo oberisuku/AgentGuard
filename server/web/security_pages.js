@@ -154,14 +154,14 @@ async function showRollbackHistory(parent, sid, request) {
       ['操作', row.plan.flat().join('、')]]);
     if (!row.response || row.response.pending) card.append(el('p', '尚有写回结果未确认。'));
     for (const item of row.response?.results ?? []) {
-      card.append(el('p', `${item.file} · ${label(item.result)} ${item.reason ?? ''}`));
+      card.append(el('p', `${item.file} · ${label(item.result)} ${item.removed ? '已恢复为不存在。' : ''} ${item.reason ?? ''}`));
     }
   }
 }
 
 async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation, previousStatus = '') {
   const path = sessionPath(sid);
-  const canWrite = auth.roles.some(role => role === 'admin' || role === 'exec');
+  const canWrite = isAdmin;
   const card = el('section', '', 'panel');
   const history = el('section');
   const status = el('p', previousStatus);
@@ -202,8 +202,9 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
       const option = el('label');
       option.append(checkbox, document.createTextNode(name));
       options.push([checkbox, item.operation_id]);
-      row.append(option, button('恢复到本次写入前', () => {
-        if (window.confirm(`将 ${item.affected_file} 恢复到本次写入前？会撤销 ${item.operation_count} 次连续写入。`)) {
+      row.append(option, button(item.restore_action === 'remove' ? '移除本次新建文件' : '恢复到本次写入前', () => {
+        const action = item.restore_action === 'remove' ? '恢复为不存在，将删除本次新建的文件' : '恢复到本次写入前';
+        if (window.confirm(`将 ${item.affected_file} ${action}？会撤销 ${item.operation_count} 次连续写入。`)) {
           return run({ mode: 'file_chain', operation_id: item.operation_id });
         }
       }));
@@ -219,7 +220,8 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
   if (canWrite && options.length) card.append(button('回滚勾选的操作', () => {
     const operation_ids = [...new Set(options.filter(([box]) => box.checked).map(([, id]) => id))];
     if (!operation_ids.length) { status.textContent = '请先勾选操作。'; return; }
-    if (window.confirm(`回滚勾选的 ${operation_ids.length} 项操作？`)) {
+    const removes = result.items.some(item => operation_ids.includes(item.operation_id) && item.restore_action === 'remove');
+    if (window.confirm(`回滚勾选的 ${operation_ids.length} 项操作？${removes ? '包含将新建文件删除、恢复为不存在。' : ''}`)) {
       return run({ mode: 'selected', operation_ids });
     }
   }));
@@ -227,7 +229,7 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
     const advanced = details(card, '整会话全部回滚（危险操作）');
     advanced.append(button('请求确认', async () => {
       const challenge = await request(apiClient.post(`${path}/rollback-confirmation`));
-      if (challenge && window.confirm(`确认回滚本会话的全部文件改动？本次计划包含 ${challenge.operation_count} 条写入记录。`)) {
+      if (challenge && window.confirm(`确认回滚本会话的全部文件改动？本次计划包含 ${challenge.operation_count} 条写入记录，其中 ${challenge.remove_file_count ?? 0} 个新建文件将删除并恢复为不存在。`)) {
         await run({ mode: 'session_all', confirm_token: challenge.confirm_token });
       }
     }));

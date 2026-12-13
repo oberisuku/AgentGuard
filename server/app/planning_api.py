@@ -137,6 +137,9 @@ def build_planning_router(get_store, authenticate):
     @router.post('/tasks/{task_id}/planning/contracts', status_code=201)
     async def contract(task_id: str, body: Contract, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token)
+        if body.verification and any(item.source == 'operation' and item.expected_states is None
+                                     for item in body.verification.requirements):
+            raise HTTPException(422, 'E_VERIFY_EXPECTED_STATES')
         async with records(task_id, write=True) as db:
             return await add(db, task_id, 'contract', body.model_dump(), principal.subject)
 

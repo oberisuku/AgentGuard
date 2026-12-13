@@ -330,7 +330,6 @@ export function apply(ctx, config) {
       maxBytes: cfg.snapshotMaxBytes,
       logger: log,
       reportEvent: observability.report,
-      recordWriteSnapshot: observability.recordWriteSnapshot,
       reportToSession: observability.reportToSession,
     });
     instructionHandler = rollback.handle;
@@ -451,6 +450,7 @@ export function apply(ctx, config) {
       notify: makeNotifier(ctx, log),
       // 复用 A 档通道上报 approval_asked / approval_decided
       reportEvent: observability.report,
+      recordWriteSnapshot: observability.recordWriteSnapshot,
     });
 
     log(

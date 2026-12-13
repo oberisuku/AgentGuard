@@ -638,6 +638,11 @@ class HubManager:
             return {"result": "conflict", "reason": "宿主当前文件与预期摘要不一致。",
                     "error_code": "E_ROLLBACK_CONFLICT"}
         if reply.get("ok") is True:
+            if args.get('remove') is True:
+                if (reply.get('result') == 'success' and reply.get('removed') is True
+                        and reply.get('content_digest') is None):
+                    return {'result': 'success', 'removed': True, 'noop': reply.get('noop') is True}
+                return {'result': 'unconfirmed', 'reason': '未收到宿主已恢复为不存在的明确回执。'}
             if reply.get("result") == "success" and reply.get("content_digest") == args["content_digest"]:
                 return {"result": "success", "noop": reply.get("noop") is True}
             return {"result": "unconfirmed", "reason": "宿主回报的写回摘要与快照不一致。"}

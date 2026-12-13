@@ -2,6 +2,7 @@ import { apiClient } from './api.js';
 
 const el = (tag, text = '') => Object.assign(document.createElement(tag), { textContent: text });
 const actions = { ready: '核验条件已满足', collect: '需要补充事实', reconcile: '证据冲突，暂停重试',
+  configure: '等待任务负责人配置可接受终态',
   human: '等待责任人核验', human_authorization: '等待权限管理或审批', blocked: '当前动作被阻止',
   model: '需要独立语义复核', model_pending: '独立语义复核进行中', collect_pending: '事实补证进行中', revise: '需要修订成果' };
 
@@ -45,7 +46,7 @@ export async function renderVerification(root, task, caseId, onError, actor) {
     });
     root.append(button);
   }
-  if (state.supplements < policy.max_supplements && !['model_pending', 'collect_pending', 'revise'].includes(decision.action)
+  if (state.supplements < policy.max_supplements && !['model_pending', 'collect_pending', 'revise', 'configure'].includes(decision.action)
       && (decision.action !== 'blocked' || decision.forbidden?.length)) {
     button('向事实来源补证／重新核对', '/collect');
   }
@@ -57,6 +58,8 @@ export async function renderVerification(root, task, caseId, onError, actor) {
     const fact = state.facts[spec.id];
     const block = el('details');
     block.append(el('summary', `${spec.question} · ${fact?.status || '尚未取得'}`));
+    if (spec.source === 'operation') block.append(el('p', spec.expected_states?.length
+      ? '可接受终态：' + spec.expected_states.join('、') : '请由任务负责人创建声明可接受终态的新契约版本。'));
     block.append(el('p', `来源：${spec.source}${spec.path ? ' · 目标：' + spec.path : ''}${spec.operation_id ? ' · 操作 ID：' + spec.operation_id : ''}`));
     if (fact) block.append(el('pre', JSON.stringify(fact, null, 2)));
     if (spec.source === 'review' && policy.escalation_owners.includes(actor)) {

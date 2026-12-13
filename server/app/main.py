@@ -40,6 +40,7 @@ from .audit_presentation import build_audit_presentation_router
 from .auth import Principal, allow_message_body, require_role, resolve_principal
 from .command_decision import soft_risk_features
 from .config import settings
+from .deployment import InstanceBoundary, diagnostics, single_process
 from .control import build_router
 from .file_rollbacks import (build_router as build_file_rollback_router, recover_interrupted,
                              without_snapshot_content)
@@ -435,18 +436,20 @@ async def initialize_store(store, policy_service):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await initialize_store(store, policy_service)
-    classifier = asyncio.create_task(semantic_worker(store)) if settings.semantic_alerts_enabled else None
-    try:
-        yield
-    finally:
-        if classifier is not None:
-            classifier.cancel()
-            with suppress(asyncio.CancelledError):
-                await classifier
+    with single_process(store.db_path):
+        await initialize_store(store, policy_service)
+        classifier = asyncio.create_task(semantic_worker(store)) if settings.semantic_alerts_enabled else None
+        try:
+            yield
+        finally:
+            if classifier is not None:
+                classifier.cancel()
+                with suppress(asyncio.CancelledError):
+                    await classifier
 
 
 app = FastAPI(title="AgentGuard", lifespan=lifespan)
+app.add_middleware(InstanceBoundary)
 
 
 @app.exception_handler(RequestValidationError)
@@ -812,7 +815,7 @@ async def get_authorization(task_id: str, auth_id: int,
 async def health():
     # F-017：采集器指标（lazy import，避免 main 启动即依赖 watchdog/psutil）。
     from .collectors.process_sidecar import collector_stats
-    return {"status": "ok", "time": time.time(), **collector_stats}
+    return {"status": "ok", "time": time.time(), **collector_stats, **diagnostics()}
 
 
 @app.get("/ui/auth", include_in_schema=False)

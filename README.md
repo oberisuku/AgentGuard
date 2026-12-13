@@ -2,6 +2,8 @@
 
 > 新成员先读[队伍任务卡交接](docs/TASK_CARDS.md)、[统一开发文档](docs/DEVELOPMENT.md)和[空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。内部过程记录保存在本地。
 
+当前全量任务状态见[任务卡核对](docs/TASK_ACCEPTANCE.md)，启动/演示/交付见[运行手册](docs/DELIVERY_RUNBOOK.md)。本机启动 `./tools/Start-Hub.ps1`，隔离演示 `node tools/demo.mjs`，完整验证 `node tools/verify-release.mjs --full --repeat`。全部自动化使用独立验收数据，真实宿主及生产验收分别记录。
+
 监控 AI Agent 运行的安全监护系统——华为 ICT 创新赛参赛项目。
 
 给 CodeArts、DSH 等 Agent 加一层"上下文完整性保护 + 篡改熔断 + 操作溯源"。
@@ -112,6 +114,8 @@ asyncio.run(main())
 
 回滚由管理凭证发起，组织成员网页仍受管理员回滚策略约束，执行凭证仅保留快照上传和执行能力。Hub 按原资源身份取得共享写租约，宿主重新核验租约与真实路径后恢复文件；回执未确认时保留租约至 TTL，避免立即与其他操作重叠。
 
+新建文件回滚（T22-1）要求同一宿主明确报告操作前不存在，并提供本次写成功后的摘要。候选会显示「移除本次新建文件」，管理者确认后，Hub 下发带当前摘要约束的 `remove:true`；原宿主返回 `removed:true` 才记成功。空文件仍按文件恢复，未采集、矛盾快照及旧版空缺记录不能转成删除授权。整串、勾选和整会话沿用版本连续性、租约与幂等检查，整会话仍须二次确认。本机真实双端适配器联调已覆盖创建后删除及冲突保留，ECS 至真实宿主跨机演练按 T22-1 接续。
+
 当前使用单 worker Hub 的空间级内存租约和 SQLite 登记，覆盖受管工具的执行前核验。共享文件以存储内相对路径标识。符号链接绕到其他目标、未知网络文件系统及缺少挂载证据时会要求处理或升级适配器。实际共享盘部署需验证各设备确实挂载同一存储。存储端原子条件写入与稳定文件 ID 接入属于后续扩展。
 
 可重复验证命令为 `node server/tests/shared_resources_e2e.mjs`（先构建 Hook），以及在 `server/` 运行 `python -m pytest tests/test_shared_resources.py -q`。DSH 的资源采集模块由 `extension/hooks/src/resource_identity.ts` 编译生成，更新时将 `dist/resource_identity.js` 同步到 `extension-dsh/src/resource_identity.js` 并保留首行来源说明，`extension/hooks/test/resource_identity.mjs` 检查两端一致。
@@ -198,6 +202,8 @@ asyncio.run(main())
 ## 补证、独立语义复核与人工决定
 
 在任务契约中显式添加 `verification`，即可在「任务规划」的执行结果内使用证据核验面板。核验决定控制该次成果能否进入验收；文件执行继续经过原权限、审批及租约链路。没有添加该字段的契约沿用原验收流程。
+
+`source: "operation"` 的每项要求必须声明非空、无重复的 `expected_states`，可选值为 `success`、`fail`、`not_executed`。例如任务要求实际写入成功时使用 `"expected_states": ["success"]`；验证阻断行为的任务可由负责人选择 `not_executed`。结果已知仅说明事实可核对，不代表满足成果要求；终态不符时暂停验收，人工确认或模型意见均不能覆盖。旧契约仍可读取，缺少此配置时显示等待配置，负责人需创建新的契约版本和执行记录，系统不替旧任务推定业务标准。
 
 | 条件 | 系统处理 |
 | --- | --- |

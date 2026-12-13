@@ -26,6 +26,7 @@ const messages = {
   E_PLAN_RECORD_LIMIT: '当前任务已达到规划记录数量上限。',
   E_PLAN_CANDIDATE_LIMIT: '同一契约最多保留 16 条候选路径。',
   E_PLAN_INVALID: '请检查规划字段与证据格式。',
+  E_VERIFY_EXPECTED_STATES: '请为每项操作核验明确声明可接受终态。',
   E_RESOURCE_MAPPING_PENDING: '共享目录待核验，请由管理员确认挂载来源。',
   E_RESOURCE_MAPPING_REVOKED: '此共享挂载已停用，请联系管理员。',
   E_RESOURCE_MAPPING_STATE: '该绑定的状态已变化，请刷新后核对。',
