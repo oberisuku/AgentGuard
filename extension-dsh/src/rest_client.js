@@ -74,6 +74,15 @@ export class RestClient {
     };
   }
 
+  async collaborationMarker(sessionId, runtimeId) {
+    const response = await fetch(this.baseUrl + '/collaboration/checkpoint', {
+      method: 'POST', headers: this._headers(), redirect: 'error',
+      signal: AbortSignal.timeout(1800),
+      body: JSON.stringify({ session_id: sessionId, runtime_id: runtimeId }),
+    });
+    return response.ok ? (await response.json()).marker : null;
+  }
+
   /**
    * 绑定会话到任务。失败（401/404）不抛致命错误，返回 {ok:false} 并记录日志，
    * 会话保持未绑定（spec 5.1.3-1）。

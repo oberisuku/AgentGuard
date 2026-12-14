@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 import { renderVerification } from './verification_panel.js';
 
@@ -52,6 +53,7 @@ export function planningPage(onError) {
   let selection;
   let selectedContract = '';
   let actor = '';
+  let latestRevision;
 
   function form(parent, title, submitText, action) {
     const box = el('details');
@@ -74,12 +76,147 @@ export function planningPage(onError) {
     return node;
   }
 
+  function dependencies(card, run, current) {
+    const button = el('button', '查看后续任务依赖');
+    const box = el('div');
+    box.setAttribute('aria-live', 'polite');
+    button.type = 'button';
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const reply = await apiClient.get(`/tasks/${enc(taskId)}/planning/runs/${enc(run.id)}/dependencies`);
+        if (current !== revision) return;
+        if (!reply.ok) throw new Error(reply.error.message);
+        button.textContent = '重新查询后续依赖';
+        const { edges, truncated } = reply.data;
+        box.replaceChildren();
+        if (truncated) {
+          box.append(el('p', '当前任务或关系超过分析上限，未采用不完整的依赖图。'));
+          return;
+        }
+        if (!edges.length) {
+          box.append(el('p', '当前没有匹配的后续任务。'));
+          return;
+        }
+        const grades = { observed: '版本与取证一致', version_changed: '同一资源的不同版本', ambiguous: '存在多个可能的来源',
+          unverified: '缺少有效使用记录', content_only: '仅内容相同', semantic: '语义线索' };
+        box.append(el('p', '按最新契约和验收记录查询。本次查询不会改变原复验顺序。'));
+        for (const edge of edges) {
+          const link = el('details');
+          link.append(el('summary', grades[edge.reason] + ' · ' + edge.producer + ' → ' + edge.consumer),
+            el('p', '成果 ' + edge.artifact + ' → 输入 ' + edge.input));
+          if (edge.operation) link.append(el('p', '相同会话和目标有成功操作回执。'));
+          if (edge.projections.length) link.append(el('p', '下游取值节点 · ' + edge.projections.join('、')));
+          if (edge.calculations.length) link.append(el('p', '下游已复验成果 · ' + edge.calculations.join('、')));
+          link.append(el('p', edge.checks.length ? '关联本次复验指标 · ' + edge.checks.join('、') :
+            '未关联可调度的复验指标。'));
+          box.append(link);
+        }
+      } catch (error) {
+        if (current === revision) box.replaceChildren(el('p', error.message));
+      } finally {
+        button.disabled = false;
+      }
+    };
+    card.append(button, box);
+  }
+
+  function recoveryForm(card, run, current) {
+    const path = `/tasks/${enc(taskId)}/planning/runs/${enc(run.id)}/recovery`;
+    const panel = el('details');
+    const status = el('p');
+    const files = el('form');
+    const downloads = el('div');
+    let attempt = 0;
+    const reset = () => {
+      attempt++;
+      downloads.replaceChildren();
+      status.textContent = '';
+    };
+    const download = (title, filename, content) => {
+      const button = el('button', title);
+      button.type = 'button';
+      button.onclick = () => {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([content], { type: 'application/octet-stream' }));
+        link.download = filename;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      };
+      downloads.append(button);
+    };
+    panel.append(el('summary', '按新数据恢复关联任务'), files, status, downloads);
+    card.append(panel);
+    panel.ontoggle = async () => {
+      reset();
+      files.replaceChildren();
+      files.onsubmit = null;
+      if (!panel.open) return;
+      const ticket = attempt;
+      status.textContent = '正在核对依赖…';
+      try {
+        const response = await apiClient.get(path);
+        if (ticket !== attempt || current !== revision) return;
+        if (!response.ok) throw new Error(response.error.message);
+        const { steps, snapshot } = response.data;
+        files.append(el('p', '生成待验收的副本，保留原文件和原审批记录。'));
+        const controls = steps.map((step, index) => {
+          files.append(el('h3', step.task + ' · ' + step.run_id.slice(0, 8)));
+          for (const [key, [source, artifact]] of Object.entries(step.links)) {
+            files.append(el('p', key + ' ← ' + source + ' / ' + artifact));
+          }
+          const group = (title, ids) => ids.map(id => [id, field(files, title + ' · ' + id, 'file')]);
+          return { run_id: step.run_id, inputs: group(index ? '未变的输入' : '最新输入', step.inputs),
+            artifacts: group('已验收的原成果', step.artifacts) };
+        });
+        status.textContent = '';
+        const submit = el('button', '生成并核对新版本');
+        files.append(submit);
+        files.onchange = reset;
+        files.onsubmit = async event => {
+          event.preventDefault();
+          reset();
+          const request = attempt;
+          submit.disabled = true;
+          try {
+            const read = pairs => Promise.all(pairs.map(([id, input]) => fileEvidence(input, id)));
+            const uploads = await Promise.all(controls.map(async c => ({
+              run_id: c.run_id, inputs: await read(c.inputs), artifacts: await read(c.artifacts)
+            })));
+            if (request !== attempt || current !== revision) return;
+            const result = await apiClient.post(path, { snapshot, uploads });
+            if (request !== attempt || current !== revision) return;
+            if (!result.ok) throw new Error(result.error.message);
+            status.textContent = '请按任务顺序导入新契约和候选路径，重新提交成果验收。';
+            for (const step of result.data.steps) {
+              const prefix = step.run_id.slice(0, 8);
+              downloads.append(el('h3', step.task), el('p', '重算 ' + (step.recomputed.join('、') || '无') +
+                ' · 沿用 ' + (step.reused.join('、') || '无')));
+              download('下载新契约', prefix + '-contract.json', JSON.stringify(step.contract, null, 2));
+              download('下载候选路径', prefix + '-candidate.json', JSON.stringify(step.candidate, null, 2));
+              for (const [i, item] of step.artifacts.entries()) {
+                const type = step.contract.artifacts.find(a => a.id === item.id).format;
+                download('下载 ' + item.id, prefix + '-' + (i + 1) + '.' + type,
+                  Uint8Array.from(atob(item.content_base64), c => c.charCodeAt(0)));
+              }
+            }
+          } catch (error) {
+            if (request === attempt) status.textContent = error.message;
+          } finally { submit.disabled = false; }
+        };
+      } catch (error) {
+        if (ticket === attempt) status.textContent = error.message;
+      }
+    };
+  }
+
   async function send(path, data) {
     const current = revision;
     const result = await apiClient.post(`/tasks/${enc(taskId)}/planning/${path}`, data);
     if (current !== revision) return;
     if (!result.ok) throw new Error(result.error.message);
     if (result.data?.kind === 'contract') selectedContract = result.data.id;
+    if (path === 'runs') latestRevision = result.data.repair;
     const expected = revision + 1;
     await load();
     if (revision !== expected) return;
@@ -99,8 +236,27 @@ export function planningPage(onError) {
     if (contracts.some(row => row.id === selectedContract)) choice.value = selectedContract;
     selectedContract = choice.value;
     choice.addEventListener('change', () => { selectedContract = choice.value; void load(); });
-    content.append(picker);
+    if(contracts.length) content.append(picker);
+    else content.append(el('p','当前任务还没有验收契约。请先在下方导入任务契约 JSON，导入后可选择版本进行核验。'));
     importForm('contract', '导入任务契约', 'contracts');
+    const shadowForm = form(content, '导入核验对照样本', '计算风险与预期损失', async () => {
+      const file = shadowFile.files[0];
+      if (file.size > 2 * 1024 * 1024) throw new Error('对照样本文件不能超过 2 MiB。');
+      const current = revision;
+      const body = JSON.parse(await file.text());
+      if (current !== revision) return;
+      const result = await apiClient.post(`/tasks/${enc(taskId)}/verification/shadow-profiles`, body);
+      if (current !== revision) return;
+      if (!result.ok) throw new Error(result.error.message);
+      shadowBox.replaceChildren(el('p', '新契约的 verification.shadow_profile_id 可填写以下版本号。'),
+        el('code', result.data.id));
+      showJSON(shadowBox, '核对各动作的校准和留出结果', result.data.estimates);
+    });
+    shadowForm.append(el('p', '仅用独立标注的成对样本做后台比较，原核验流程保持不变。'));
+    const shadowFile = field(shadowForm, '对照样本和成本配置 JSON', 'file');
+    shadowFile.accept = '.json,application/json';
+    const shadowBox = el('div');
+    content.append(shadowBox);
     if (!selectedContract) return;
     const contract = contracts.find(row => row.id === selectedContract).document;
     const summary = el('article');
@@ -137,7 +293,11 @@ export function planningPage(onError) {
       const verdict = select(check, '能否使用这些权限满足全部验收条件', [['yes', '可以'], ['no', '不可以']]);
       const reason = field(check, '依据与理由');
       reason.maxLength = 3000;
-      if (reviewed?.feasible) runForm(card, row, contract);
+      if (reviewed?.feasible) {
+        if (!contract.delivery) runForm(card, row, contract);
+        else if (selectedContract === contracts.at(-1).id) handoff(card, row, contract);
+        else card.append(el('p', '已有新版契约，请切换后再交给 CodeArts。'));
+      }
       content.append(card);
     }
     if (candidates.length > 1) {
@@ -187,7 +347,35 @@ export function planningPage(onError) {
     for (const row of records.filter(row => row.kind === 'run' && row.document.contract_id === selectedContract)) {
       const card = el('article'); card.className = 'panel';
       card.append(el('h3', `执行结果 ${row.id.slice(0, 8)}`));
+      const delivery = row.document.delivery;
+      if (delivery) {
+        card.append(el('p', delivery.parent_run_id
+          ? 'CodeArts 修订版 · 原稿 ' + delivery.parent_run_id.slice(0, 8) + ' · 更正 ' + delivery.changed.join('、')
+          : 'CodeArts 原稿'));
+        card.append(el('p', delivery.parent_run_id ? contract.delivery.revision_path : contract.delivery.draft_path));
+      }
+      const lineage = row.document.repair;
+      if (lineage) {
+        card.append(el('p', `修订自 ${lineage.parent_run_id.slice(0, 8)} · 已更正 ${lineage.changed.join('、')} · 沿用 ${lineage.reused.join('、') || '无'}`));
+        if (latestRevision?.run_id === row.id) {
+          card.append(el('p', '修订文件仅在本次提交后可下载。请在离开页面或再次提交前保存，并核对后再验收。'));
+          for (const [index, item] of latestRevision.artifacts.entries()) {
+            const button = el('button', '下载修订版 · ' + item.id);
+            button.type = 'button';
+            button.onclick = () => {
+              const bytes = Uint8Array.from(atob(item.content_base64), c => c.charCodeAt(0));
+              const link = document.createElement('a');
+              link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/json' }));
+              link.download = `revision-${row.id.slice(0, 8)}-${index + 1}.json`;
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            };
+            card.append(button);
+          }
+        }
+      }
       showJSON(card, '输入、交付物摘要与自动检查', row.document);
+      dependencies(card, row, current);
       if (row.document.verification_id) {
         const verification = el('section');
         card.append(verification); content.append(card);
@@ -195,8 +383,12 @@ export function planningPage(onError) {
         if (current !== revision) return;
       }
       const review = records.find(item => item.kind === 'run_review' && item.document.run_id === row.id);
+      if (review?.document.status === 'accepted' && !delivery && contract.verification?.recheck &&
+          contract.verification.impact !== 'publication') recoveryForm(card, row, current);
       if (review) card.append(el('p', review.document.status === 'accepted' ? '验收通过' : '验收未通过'));
-      else if (row.document.verification.status !== 'failed') {
+      else if (row.document.verification.status !== 'failed' &&
+               !records.some(item => item.kind === 'run' && (item.document.repair?.parent_run_id === row.id ||
+                 item.document.delivery?.parent_run_id === row.id))) {
         const scores = Object.create(null);
         const attestations = [];
         const reviewForm = form(card, '人工验收', '提交验收', async () => {
@@ -226,11 +418,50 @@ export function planningPage(onError) {
     const node = form(content, title, '核对后导入', async () => {
       if (file.files[0].size > 128 * 1024) throw new Error('配置文件超过 128 KiB。');
       const data = JSON.parse(await file.files[0].text());
-      if (!window.confirm(`确认导入${stages[kind]}？请先核对文件中的目标、范围及依据。`)) return;
+      if (!await askUser(`确认导入${stages[kind]}？请先核对文件中的目标、范围及依据。`)) return;
       await send(path, { ...data, ...fixed });
     });
     const file = field(node, '由 CodeArts 或团队准备的 JSON 配置文件', 'file');
     file.accept = '.json,application/json';
+  }
+
+  function handoff(card, row, contract) {
+    const host = contract.delivery;
+    const args = { task_id: taskId, candidate_id: row.id, session_id: host.session_id };
+    const sources = contract.verification.requirements.filter(r => r.source === 'file').map(r => r.path);
+    const last = records.filter(r => r.kind === 'run' && r.document.candidate_id === row.id).at(-1);
+    const review = last && records.find(r => r.kind === 'run_review' && r.document.run_id === last.id);
+    const refresh = el('button', '刷新交付进度');
+    refresh.type = 'button';
+    refresh.onclick = () => void load();
+    const stage = review ? (review.document.status === 'accepted' ? '已验收' : '未通过验收') :
+      !last ? '等待原稿' : last.document.delivery?.parent_run_id ? '已收到修订版' : '已收到原稿';
+    card.append(el('h3', 'CodeArts 交付 · ' + stage));
+    if (!review) {
+      const box = el('details');
+      const prompt = el('textarea');
+      prompt.readOnly = true;
+      prompt.rows = 10;
+      prompt.setAttribute('aria-label', 'CodeArts 任务说明');
+      prompt.value = [
+        '在当前已绑定的 CodeArts 会话执行任务。' + contract.goal,
+        '使用 AgentGuard MCP 工具，公共参数为 ' + JSON.stringify(args),
+        '先调用 delivery_status。仅当阶段为 write_draft 时读取初始状态和输入，完成计算，另存 JSON 原稿后调用 submit_delivery。',
+        '初始状态文件 ' + host.initial_path, '输入文件 ' + JSON.stringify(sources),
+        '原稿 ' + host.draft_path, '修订版 ' + host.revision_path,
+        '仅在 revise_fields 时重新核算 fields 列出的字段，在原稿副本中仅修改这些数值，保存修订版后再次调用 submit_delivery，增加 parent_run_id 为原稿 run_id。',
+        '保留原件，不覆盖已有文件，读写遵守现有权限。遇到数据变化、缺证、拒绝或工具不可用就暂停并说明原因。待验收时报告 run_id 和文件位置，只有 accepted 表示已验收。'
+      ].join('\n');
+      const copy = el('button', '复制任务说明');
+      copy.type = 'button';
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(prompt.value); copy.textContent = '已复制'; }
+        catch { prompt.select(); copy.textContent = '已选中，请手动复制'; }
+      };
+      box.append(el('summary', '交给 CodeArts'), prompt, copy);
+      card.append(box);
+    }
+    card.append(refresh);
   }
 
   function runForm(parent, row, contract) {
@@ -243,6 +474,8 @@ export function planningPage(onError) {
         inputs: await Promise.all(Object.entries(inputs).map(([id, input]) => fileEvidence(input, id))),
         artifacts: await Promise.all(Object.entries(artifacts).map(([id, input]) => fileEvidence(input, id))) });
     });
+    const limits = contract.verification?.recheck?.repair;
+    if (limits) node.append(el('p', `已启用局部修订。最多 ${limits.max_attempts} 轮，成本上限 ${limits.max_cost}。仅生成新的 JSON 副本，保留原件。`));
     const initialState = field(node, '本次执行初始状态 SHA-256');
     initialState.pattern = '[0-9a-f]{64}';
     const session = contract.verification ? field(node, '核验使用的当前宿主会话 ID') : null;
@@ -282,7 +515,7 @@ export function planningPage(onError) {
   }
 
   return {
-    reset() { revision++; root.replaceChildren(); },
+    reset() { revision++; latestRevision = null; root.replaceChildren(); },
     async open(isAdmin, identity) {
       actor = identity?.subject || '';
       if (!isAdmin) { root.append(el('p', '请使用管理凭证进行任务规划。')); return; }
@@ -294,7 +527,7 @@ export function planningPage(onError) {
       selection = select(picker, '任务', result.data.items.map(row => [row.task_id, row.goal]));
       if (result.data.items.some(row => row.task_id === taskId)) selection.value = taskId;
       taskId = selection.value;
-      selection.addEventListener('change', () => { taskId = selection.value; selectedContract = ''; void load(); });
+      selection.addEventListener('change', () => { taskId = selection.value; selectedContract = ''; latestRevision = null; void load(); });
       content = el('div');
       root.replaceChildren(el('h1', '任务契约与权限规划'),
         el('p', '先固定成果要求，再比较有效授权范围与持有时间。选择候选路径后，工具调用仍逐次接受权限核验。'), picker, content);

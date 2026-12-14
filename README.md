@@ -1,5 +1,11 @@
 # AgentGuard
 
+CodeArts 主导的智能体安全与协作中心。单独使用 CodeArts 即可审核操作、查看记录和恢复文件。接入 DSH 后，可由 CodeArts 委托任务、传递成果并跟踪版本变更。
+
+[在线体验](https://agentguard.gsr1.cn/ui/#/home) · [Windows 快速开始](docs/PRELIMINARY_CLIENT.md) · [R5 验收与构建](docs/R5.md) · [更新日志](CHANGELOG.md)
+
+[协同中心本机开发版](docs/COLLABORATION_LOCAL.md)支持隔离演示 CodeArts 主导委托、双端成果传递和接口版本复核。
+
 > 新成员先读[队伍任务卡交接](docs/TASK_CARDS.md)、[统一开发文档](docs/DEVELOPMENT.md)和[空间模式交付与验收](docs/RELEASE_HANDOFF_2026-12-12.md)。内部过程记录保存在本地。
 
 当前全量任务状态见[任务卡核对](docs/TASK_ACCEPTANCE.md)，启动/演示/交付见[运行手册](docs/DELIVERY_RUNBOOK.md)。本机启动 `./tools/Start-Hub.ps1`，隔离演示 `node tools/demo.mjs`，完整验证 `node tools/verify-release.mjs --full --repeat`。全部自动化使用独立验收数据，真实宿主及生产验收分别记录。

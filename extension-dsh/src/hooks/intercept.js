@@ -210,7 +210,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
         ...(callId ? { callId } : {}),
         ...(operationId ? { operationId } : {}),
         ...(destructive !== undefined ? { destructive } : {}),
-        ...(Array.isArray(riskTokens) ? { riskTokens } : {}),
+        ...(Array.isArray(riskTokens) ? { riskTokens, purpose: commandPurpose(args) } : {}),
         ...(Array.isArray(softRiskTokens) ? { softRiskTokens } : {}),
         ...(commandGuard ? { commandGuard } : {}),
         ...(inGuardList !== undefined ? { inGuardList } : {}),
@@ -275,6 +275,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
       }
     }
 
+    if (opts.checkCollaboration) void opts.checkCollaboration(agent, sessionId);
     // ---- 命令类：B15——只按**工具名**判定，名单可配置，默认开 --------------
     if (isCommandTool(tool, commandGuardListOf())) {
       const guardCommands = guardCommandsOf();
@@ -364,7 +365,7 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     }
 
     const path = /(move|rename)/i.test(String(tool)) ? fileTargets(tool, args)[0] : extractPath(args) ?? '';
-    if (!path && !opts.runtimeId) {
+    if (!path) {
       // F-018：不发空 path permit；本地拒绝（事件侧已由 observability 报 path_missing）
       log('warn', `[intercept] ${tool} 缺少路径参数，按 fail-closed 本地拒绝`);
       reportNotExecuted({
@@ -925,4 +926,13 @@ export function installIntercept(ctx, hub, rest, opts = {}) {
     // The client stops heartbeats on disconnect; in-flight operations retain the TTL grace period.
     activeFiles.clear();
   } };
+}
+
+// Report a category only. Never forward raw command arguments or use this to authorize execution.
+export function commandPurpose(args){
+  const line=args?.command??args?.cmd??args?.script;
+  if(typeof line!=='string'||/[\r\n]/.test(line))return 'unknown';
+  if(/^(?:node|python3?|py)\s+(?:[.\w/-]+\/)?(?:test[\w.-]*|[\w.-]+\.test)\.(?:m?js|py)$/i.test(line.trim().replaceAll('\\','/')))return 'test';
+  if(/^(?:npm test|python3? -m pytest|node --test)$/i.test(line.trim()))return 'test';
+  return 'unknown';
 }

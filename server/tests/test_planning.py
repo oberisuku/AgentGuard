@@ -138,8 +138,12 @@ def test_docx_expansion_is_bounded_and_no_files_are_extracted():
 
 @pytest.fixture
 def api(tmp_path, monkeypatch):
-    store = AuditStore(str(tmp_path / 'planning.sqlite'))
-    monkeypatch.setattr(main, 'store', store)
+    # Other suites rebuild the process-wide engine without a policy provider.
+    # Keep the store, permission lookup and command policy in the same runtime.
+    runtime = main.HubRuntime(str(tmp_path / 'planning.sqlite'))
+    store = runtime.store
+    for name in ('store', 'permission_service', 'policy_service', 'behavior', 'engine', 'sessions'):
+        monkeypatch.setattr(main, name, getattr(runtime, name))
     monkeypatch.setattr(auth, 'settings', replace(settings, auth_mode='split',
                       admin_token='planning-admin', exec_token='planning-exec'))
     async def prepare():

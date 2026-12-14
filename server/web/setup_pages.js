@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 import { auditContexts, auditOperation, auditTime, auditTitle } from './audit_context.js';
 
@@ -198,7 +199,7 @@ export function suggestionsPage(onError) {
         const actions = element('div', '', 'approval-actions');
         for (const [label, action] of [['确认放行', 'confirm'], ['拒绝', 'reject']]) {
           actions.append(button(label, async () => {
-            if (!window.confirm(`确认${label === '拒绝' ? '拒绝' : '放行'}这条建议？`)) return;
+            if (!await askUser(`确认${label === '拒绝' ? '拒绝' : '放行'}这条建议？`)) return;
             for (const control of actions.children) control.disabled = true;
             const result = await call.request(() => apiClient.post(`/suggestions/${item.suggestion_id}/decide`, { action }));
             if (result) await load();
@@ -231,15 +232,15 @@ export function suggestionsPage(onError) {
   });
   more.addEventListener('click', () => void load(true));
   id('boundary-read').addEventListener('click', () => void boundary());
-  id('boundary-revoke').addEventListener('click', () => {
-    if (window.confirm('确认撤销自动化边界及由它产生的授权？')) void boundary({ enabled: false });
+  id('boundary-revoke').addEventListener('click', async () => {
+    if (await askUser('确认撤销自动化边界及由它产生的授权？')) void boundary({ enabled: false });
   });
-  id('boundary-editor').addEventListener('submit', event => {
+  id('boundary-editor').addEventListener('submit', async event => {
     event.preventDefault();
     const path = id('boundary-path').value.trim();
     if (!path) { onError('请填写任务目录内的边界路径。'); return; }
     const operation = id('boundary-operation').value;
-    if (window.confirm(`允许该任务在 ${path} 内自动确认${operationLabel[operation]}建议？`)) {
+    if (await askUser(`允许该任务在 ${path} 内自动确认${operationLabel[operation]}建议？`)) {
       void boundary({ path, operation });
     }
   });
@@ -319,7 +320,7 @@ export function preferencesPage(onError) {
         form.append(choice, scope, submit);
         form.addEventListener('submit', async event => {
           event.preventDefault();
-          if (!window.confirm(`确认${preferenceLabel[choice.value]}？\n${auditOperation(item, context)}`)) return;
+          if (!await askUser(`确认${preferenceLabel[choice.value]}？\n${auditOperation(item, context)}`)) return;
           submit.disabled = true;
           const saved = await call.request(() => apiClient.post('/preferences', {
             rule_ref: item.rule_ref, default_behavior: item.default_behavior, choice: choice.value,

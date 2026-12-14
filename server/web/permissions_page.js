@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 
 const labels = { read: '允许读取', write: '允许写入', deny: '禁止' };
@@ -122,7 +123,7 @@ export function permissionsPage(root, onError) {
       status.textContent = '请先选择要调整的规则，或填写一条新规则。';
       return;
     }
-    if (!window.confirm(`确认提交 ${changes.length} 项调整？预设规则的改动适用于任务 ${view.task_id}。`)) return;
+    if (!await askUser(`确认提交 ${changes.length} 项调整？预设规则的改动适用于任务 ${view.task_id}。`)) return;
     const current = generation;
     const { task_id, session_id } = view;
     save.disabled = true;

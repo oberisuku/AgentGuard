@@ -59,6 +59,7 @@ from .preferences import build_preferences_router
 from .suggestions import build_suggestions_router, submit_suggestion
 from .policy import PolicyService, build_policy_router
 from .planning_api import build_planning_router
+from .collaboration import router as collaboration_router
 from .verification_api import build_verification_router
 from .session_view import build_session_view_router
 from .permission_reviews import build_review_router, command_replay, request_approval
@@ -852,6 +853,7 @@ app.include_router(build_onboarding_router(get_store, _check_auth))
 app.include_router(build_suggestions_router(get_store, _check_auth))
 app.include_router(build_preferences_router(get_store, _check_auth))
 app.include_router(build_planning_router(get_store, _check_auth))
+app.include_router(collaboration_router(get_store, _check_auth))
 app.include_router(build_verification_router(get_store, _check_auth, get_hub))
 
 

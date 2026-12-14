@@ -32,3 +32,6 @@ docs/handoff/
 # 测试残留探针
 agentguard_*_probe.txt
 .tmp_probe_*.txt
+# 本地 agent 技能生态（skills CLI 的真实源目录与锁文件，不入库，避免影响队友）
+.agents/
+skills-lock.json

@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const path = require('node:path');
 
 let provider, choose, onMessage, detailFailure = false, approvalWaiting = true;
+const updates = [];
 const writes = [], errors = [], opened = [], copied = [], commands = new Map();
 const origin = 'http://127.0.0.1:8080';
 const secrets = new Map([['agentguard.adminToken', 'fixture-secret'], ['agentguard.adminOrigin', origin]]);
@@ -42,12 +43,15 @@ const ide = {
   commands: { registerCommand(name, callback) { commands.set(name, callback); return disposable(); } },
   window: {
     registerWebviewViewProvider(_id, value) { provider = value; return disposable(); },
-    showWarningMessage(title, options) {
+    showWarningMessage(title, options, ...buttons) {
       assert.equal(options.modal, true);
+      if (title.startsWith('AgentGuard 待审批')) {
+        assert.equal(buttons.includes('本会话允许重复写入此文件'), approval.target_type === 'file');
+      }
       return new Promise(resolve => { choose = resolve; });
     },
     showErrorMessage: async error => errors.push(error),
-    showInformationMessage: async () => {},
+    showInformationMessage: async text => {updates.push(text);},
   },
 };
 const load = Module._load;
@@ -59,7 +63,7 @@ Module._load = function (name, ...args) {
 const { activate, hubUrl } = require('./extension.cjs');
 
 const approval = { approval_id: '1', task_id: 'task', session_id: 'chat', tool: '<img>',
-  operation: 'write', target: '目标 #11', state: 'Waiting', expires_at: Date.now() / 1000 + 120 };
+  target_type: 'tool', operation: 'write', target: '目标 #11', state: 'Waiting', expires_at: Date.now() / 1000 + 120 };
 const denied = { denied_id: 7, session_id: 'chat', task_id: 'task', tool: 'edit',
   operation: 'write', target: '目标 #22', status: 'pending', occurred_at: 1796896800 };
 const response = data => ({ ok: true, json: async () => data });
@@ -72,6 +76,7 @@ global.fetch = async (url, options) => {
     if (path.endsWith('/decide')) approvalWaiting = false;
     return response({});
   }
+  if (path === '/collaboration/notices') return response({now:200,items:[{room:'a',event:'1',at:199,actor:'DSH',action:'publish'}]});
   if (path === '/approvals/pending') return response({ items: approvalWaiting ? [approval] : [] });
   if (path === '/approvals/1/target') return response({ ...approval, target: '/repo/a.txt' });
   if (path === '/denied') return response({ items: [denied] });
@@ -107,7 +112,28 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     };
     provider.resolveWebviewView(view);
     await settle();
+    assert.match(view.webview.html, /启动本机助手/);
+    if(process.platform==='win32'){
+      const original=process.env.AGENTGUARD_ASSISTANT_DIR;
+      const fs=require('node:fs');
+      const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'ag-assistant-'));
+      fs.mkdirSync(path.join(dir,'tools'));
+      const files=['AgentGuard.cmd','tools/assistant_cli.py'].map(f=>path.join(dir,f));
+      files.forEach(f=>fs.writeFileSync(f,''));
+      process.env.AGENTGUARD_ASSISTANT_DIR=dir;
+      let launched;
+      ide.window.createTerminal=options=>({show(){launched=options;}});
+      await onMessage({action:'assistant',id:'ignored'});
+      files.forEach(f=>fs.unlinkSync(f));
+      fs.rmdirSync(path.join(dir,'tools'));
+      fs.rmdirSync(dir);
+      assert.deepEqual(launched.shellArgs,['/d','/c','.\\AgentGuard.cmd']);
+      assert.equal(launched.env.AGENTGUARD_ASSISTANT_TARGET,folder);
+      if(original===undefined)delete process.env.AGENTGUARD_ASSISTANT_DIR;
+      else process.env.AGENTGUARD_ASSISTANT_DIR=original;
+    }
     assert.equal(view.badge.value, 1);
+    assert.equal(updates.filter(t=>t.includes('DSH 发布成果')).length,1);
     assert.match(view.webview.html, /&lt;img&gt;/);
     assert.match(view.webview.html, /class="levels"/);
     assert.match(view.webview.html, /放行风险操作、询问黑名单操作/);
@@ -123,6 +149,14 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     choose('批准一次');
     await settle();
     assert.deepEqual(writes.shift(), ['/approvals/1/decide', { action: 'approve', scope: 'once' }]);
+    approvalWaiting = true;
+    approval.target_type = 'file';
+    await onMessage({ action: 'refresh' });
+    const repeated = onMessage({ action: 'approve', id: '1' });
+    await settle();
+    choose('本会话允许重复写入此文件');
+    await repeated;
+    assert.deepEqual(writes.shift(), ['/approvals/1/decide', { action: 'approve', scope: 'session' }]);
     await onMessage({ action: 'refresh' });
     await onMessage({ action: 'approve', id: '1' });
     assert.equal(writes.length, 0);

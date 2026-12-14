@@ -374,3 +374,18 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 - M04/M05/M06/M07/M08/M09 的工程交付增加 `tools/Start-Hub.ps1`、`verify-release.mjs`、`demo.mjs`、`space-acceptance.mjs`、`with-test-hub.mjs`、`stop-child.mjs`。提供本机空间/split 启动与依赖检查、隔离 Web 演示、逐项构建与回归、实际适配器双轮联调及代码/构建哈希 manifest。既有 DSH 联调脚本由专用临时 Hub 托管，不连接默认端口上的现有服务；修正 Windows Python 启动器子进程退出与锁文件清理，两个服务端联调脚本同步使用受控子进程树停止。
 - T24-1 API 脚本默认启动独立空间 Hub，覆盖同组成员隔离、跨空间拒绝、管理员代审、本人操作受组策略限制、幂等与撤销凭证关闭现存连接。线上模式须由部署者显式提供地址、bootstrap 凭证并确认创建专用测试空间，不改已有组织。当前本机输出 `LOCAL_ORGANIZATION_API_PASS`；尚未运行生产模式。真实 CodeArts/DSH 界面、实际共享盘、ECS 升级和最终版本冻结按运行手册接续，不由本机自动化虚报整卡验收。
 - 全任务卡收尾后的完整验证 `node tools/verify-release.mjs --full --repeat` 输出 `ENGINEERING_CHECKS_PASS`，服务端最终 `253 passed, 1 warning`，耗时 529.65 秒（既有 Starlette 依赖弃用提示）。Hook 构建仍为 `0.1.0+05c23327db75`。12 项 Hook 回归、IDE/网页替身、DSH 回归、12 项双端命令矩阵、两轮 DSH 完整装配/CodeArts-DSH 联调/空间资源版本联调及组织 API 演练通过。记录位于本地 `server/data/acceptance/2026-12-12T21-07-46.090Z-d22aa657/manifest.json`，不纳入版本库。随后仅增加 Demo 对照样本及 IPC 退出处理并单独复验，输出 `DEMO_DENIED_TAMPER_AND_CLEANUP_PASS`；未改变服务端或插件运行逻辑。运行脚本的两种模式分别输出 `START_SCRIPT_SPLIT_PASS`、`START_SCRIPT_SPACES_PASS`，核对本机服务启动、健康与鉴权。本次按用户授权提交并推送当前开发变更至 `origin/nod1fk`，提交比较基线为 `e3c93aa`，提交时间为 2026-12-13（北京时间），提交人员 Codex；不创建终版发布 tag，真实环境验收与最终冻结保持待执行。排除 `output/`、运行数据及本机配置，`output/` 未改动。
+
+### 2026-12-13 协同中心初赛设计（Codex，文档）
+
+新增[产品与实现设计](COLLABORATION.md)和[任务卡及验收脚本](COLLABORATION_TASKS.md)。拟复用单 Hub、SQLite、会话与工作区，将协同划分为任务、请求、成果及关系分析四个模块。COL-01 先验证双端会话绑定和实际消息处理。本次只登记方案，未实现或验收运行功能。
+补充第六轮决策 29–32。新增 COL-11 至 COL-14 及 S7 至 S10，覆盖用户选择 CodeArts 主导、接收方确认委托、公共规范与独立协作 Skill。仅更新设计与验收计划。
+
+### 2026-12-13 协同中心本机开发版（Codex，COL-01 至 COL-14 部分）
+
+单 Hub 内按两会话配对，SQLite 保存任务组、消息和版本。新增独立 stdio MCP、CodeArts 协作 Skill、DSH 可选通知、Web 总览及隔离演示。已接通委托、请求、交付、直接采用与待复核、字段差异、规则提醒及确认后模型建议。见[运行及边界](COLLABORATION_LOCAL.md)。
+
+服务端全套 255 passed（539.88s，运行期间继续开发）；后续最新协同专项 3 passed，含双 stdio 子进程回环、演示种子与模拟模型。Node 页面替身、DSH 提醒、审批、安全回归通过。一致性首次未启动 Hub，改用 tools/with-test-hub.mjs consistency_matrix 后 12 项一致。未做真实 IDE、浏览器视觉、线上模型或 ECS 验收，未提交及部署。
+
+### 2026-12-13 初赛双端模拟生产候选版（Codex）
+
+增加同主体同目录的宿主候选发现、任务阶段及可下钻依赖、inputs 多级复核和专项回归。node tools/verify-release.mjs --full --repeat 完成 30 组工程检查，服务端 257 passed，证据目录 server/data/acceptance/2026-12-13T11-18-36.823Z-5fd0ec43。代码树 f091e0a1ad7c9cefba6585c6e46a8732afcb1e46a4b151bdc8c02a480afdb61a。该目录内 ecs.zip、clients.zip 均已独立解压并检查加载，摘要见 SHA256SUMS.txt。按用户安排由用户部署，未连接 ECS，未提交。工程回归通过不代表真实宿主或生产验收；按[模拟生产清单](COLLABORATION_ECS.md)集中复测后统一修订。

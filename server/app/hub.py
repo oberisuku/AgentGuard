@@ -245,6 +245,8 @@ class HubManager:
                     payload['runtime_id'] = runtime_id
                 if "destructive" in msg:
                     payload["destructive"] = msg["destructive"]
+                if msg.get("command_purpose") == "test":
+                    payload["command_purpose"] = "test"
                 if "risk_tokens" in msg:
                     payload["risk_tokens"] = msg["risk_tokens"]
                 soft_tokens = msg.get("soft_risk_tokens")

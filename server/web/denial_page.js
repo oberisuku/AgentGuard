@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 import { auditContexts, auditOperation, auditTime, auditTitle } from './audit_context.js';
 
@@ -55,7 +56,7 @@ export function denialPage(root, onError) {
       submit.type = 'button';
       submit.addEventListener('click', async () => {
         const query = action === 'release' ? '放行后，当前会话可重新尝试这项操作。确认放行？' : '忽略后，原拦截规则继续生效。确认忽略？';
-        if (!window.confirm(query)) return;
+        if (!await askUser(query)) return;
         for (const control of actions.querySelectorAll('button')) control.disabled = true;
         const result = await apiClient.post(`/denied/${item.denied_id}/${action}`, body);
         if (current !== generation) return;

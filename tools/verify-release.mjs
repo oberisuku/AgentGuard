@@ -75,7 +75,8 @@ try {
   for (const name of hooks) await check('Hook ' + name, process.execPath, [`extension/hooks/test/${name}.mjs`]);
   await check('IDE sidebar', process.execPath, ['extension/ide/test.cjs']);
   await check('Web planning workflow', process.execPath, ['server/tests/planning_page.mjs']);
-  for (const name of ['approval_flow', 'security_hardening', 'launch_config'])
+  await check('Web collaboration workflow', process.execPath, ['server/tests/collaboration_page.mjs']);
+  for (const name of ['approval_flow', 'security_hardening', 'launch_config', 'collaboration'])
     await check('DSH ' + name, process.execPath, [`extension-dsh/test/${name}.mjs`]);
   await check('DSH consistency matrix', process.execPath, ['tools/with-test-hub.mjs', 'consistency_matrix']);
   const repeat = args.includes('--repeat') ? 2 : 1;
@@ -87,7 +88,8 @@ try {
   delete env.AGENTGUARD_ACCEPTANCE_URL;
   delete env.AGENTGUARD_ACCEPTANCE_BOOTSTRAP_TOKEN;
   await check('Organization API boundaries', process.execPath, ['tools/space-acceptance.mjs']);
-  const suite = args.includes('--full') ? ['tests'] : ['tests/test_mcp_approvals.py', 'tests/test_deployment.py', 'tests/test_t22_new_files.py'];
+  const suite = args.includes('--full') ? ['tests'] : ['tests/test_mcp_approvals.py', 'tests/test_deployment.py', 'tests/test_t22_new_files.py',
+    'tests/test_collaboration.py', 'tests/test_collaboration_stdio.py'];
   await check('Server pytest', python, ['-B', '-m', 'pytest', ...suite, '-q', '--tb=short', '-p', 'no:cacheprovider',
     '--basetemp', join(directory, 'pytest')], join(root, 'server'));
   manifest.engineering_passed = true;

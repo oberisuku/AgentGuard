@@ -6,6 +6,7 @@ class Element {
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
   replaceChildren(...children) { this.children.forEach(child => { child.parent = null; }); this.children = []; this.append(...children); }
   addEventListener(type, action) { this.events.set(type, action); }
+  setAttribute(name, value) { (this.attributes ??= new Map()).set(name, String(value)); }
   get value() { return this._value ?? (this.tagName === 'select' ? this.children[0]?.value ?? '' : ''); }
   set value(value) { this._value = String(value); }
   set selectedIndex(index) { this.value = this.children[index]?.value; }

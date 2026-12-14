@@ -58,6 +58,8 @@ export const WRITE_TOOL_RE = /(write|edit|create|patch|replace|append|mkdir|remo
  */
 export function resolveOperation(toolName) {
   const name = String(toolName ?? '');
+  // The collaboration overview has no file target. It still needs an ordinary tool permit.
+  if (/^(?:mcp__agentguard_collab__)?project_overview$/i.test(name)) return null;
   if (READ_TOOL_RE.test(name)) return 'read';
   if (WRITE_TOOL_RE.test(name)) return 'write';
   return null;

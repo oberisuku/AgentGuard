@@ -1,5 +1,7 @@
 # 队伍任务卡交接
 
+2026-12-13 协同中心见[本机演示和接入](COLLABORATION_LOCAL.md)、[产品与实现设计](COLLABORATION.md)及[开发任务卡 COL-01 至 COL-14](COLLABORATION_TASKS.md)。本机双 MCP 进程联调通过，真实宿主验收待完成。
+
 本页记录 2026-12-12 安全加固与空间模式交付涉及的卡号、验收范围和剩余工作。实现见 [04e6df0](https://github.com/oberisuku/ict26/commit/04e6df0df2de6dd7bb0f82e18f91d7bbdb33ce5e)，证据见[交付与验收](RELEASE_HANDOFF_2026-12-12.md)，历史见[统一开发文档](DEVELOPMENT.md)。
 
 2026-12-13 全量卡片核对见 [TASK_ACCEPTANCE.md](TASK_ACCEPTANCE.md)，覆盖 T01–T19、M01–M09 及下列新增卡。运行、演示与验收命令见 [DELIVERY_RUNBOOK.md](DELIVERY_RUNBOOK.md)。本轮补齐 T12 管理 MCP、T17 部署保护及交付脚本，并修复 DSH 完整装配未采集写前快照的接线问题。最终真实宿主证据与本机自动化分别登记。

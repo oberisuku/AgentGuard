@@ -1,5 +1,6 @@
 import json
 import asyncio
+import time
 
 import httpx
 import pytest
@@ -7,7 +8,7 @@ from pydantic import ValidationError
 
 from app import main, verification_api
 from app.verification import (Calibration, SemanticVerifier, VerificationPolicy, calibration_metrics,
-                              checked_semantics, fingerprint, route_case)
+                              checked_semantics, fingerprint, route_case, trusted_state)
 from test_planning import api, ADMIN, EXEC, contract_data, create, plan_data, run_data
 from _sandbox_loop import run
 
@@ -39,6 +40,17 @@ def test_operation_terminal_constraints_are_hard_conditions(actual, expected, ac
     state['semantic'] = dict(fingerprint=fingerprint(state['facts']), verdict='supported', citations_verified=True)
     assert decision(state, requirements=[dict(id='result', source='operation', question='Check actual result',
         operation_id='request-1', max_age_seconds=300, expected_states=expected)])['action'] == action
+
+
+@pytest.mark.parametrize('events,status', [
+    (['deny', 'success'], 'conflict'), (['ask', 'fail'], 'conflict'),
+    (['ask', 'allow', 'success'], 'ok'), (['deny', 'not_executed'], 'ok'),
+    (['allow', 'success', 'allow'], 'conflict'), (['allow', 'success', 'fail'], 'conflict'),
+])
+def test_operation_status_reconciles_all_permission_attempts(events, status):
+    evidence = [dict(segment='permission' if value in ('ask', 'allow', 'deny') else 'execution',
+                     state=value) for value in events]
+    assert verification_api.operation_status(evidence)[0] == status
 
 
 def test_new_operation_contracts_require_explicit_states(api):
@@ -120,6 +132,12 @@ def test_refreshing_timestamps_does_not_create_new_model_evidence_and_expiry_reo
     state['semantic'] = dict(fingerprint=old, verdict='supported', citations_verified=True)
     assert decision(state, semantic_question='Is the claim supported?', semantic_artifact_id='report', generation_model='actor', model_processing_allowed=True)['action'] == 'human'
     assert route_case(VerificationPolicy(**policy()), state, now=400)['action'] == 'collect'
+    spec = VerificationPolicy(**policy())
+    assert trusted_state(spec, state, now=311)['gaps'] == []
+    expired = trusted_state(spec, state, now=312)
+    assert expired['gaps'] == [dict(id='source', reason='expired')]
+    assert expired['observations']['source']['expires_at'] == 311
+    assert expired['fingerprint'] == old
 
 
 @pytest.mark.parametrize('result', [
@@ -177,16 +195,95 @@ def review_body(run_id):
                 attest_initial_state=True, attest_evidence=True, reason='Checked current artifact')
 
 
+@pytest.mark.parametrize('terminal,action', [('success', 'ready'), ('fail', 'revise')])
+def test_hub_receipts_reach_contract_verification(api, monkeypatch, terminal, action):
+    store = main.get_store()
+    monkeypatch.setattr(main.permission_service, 'store', store)
+    monkeypatch.setattr(main.hub, 'instruction_store', store)
+    monkeypatch.setattr(main, 'sessions', {})
+    run(store.insert_permission('task', '/fixture/**', 'read'))
+    requirements = [dict(id=op, source='operation', question='Has the operation finished?',
+                         operation_id=op, max_age_seconds=300, expected_states=['success'])
+                    for op in ('first', 'second')]
+    run_id, case_id = setup_case(api, policy(requirements=requirements))
+    with api.websocket_connect('/ws/agent?token=planning-exec') as ws:
+        ws.send_json(dict(type='hello', agent='codearts', client_os='posix'))
+        assert ws.receive_json()['type'] == 'hello_ack'
+        for op in ('first', 'second'):
+            ws.send_json(dict(type='permit_request', session_id='chat', request_id=op, operation_id=op,
+                              tool='bash', command_guard='on', risk_tokens=['echo'], parsed=True,
+                              risk_tokens_version=main.policy_service.current().risk_tokens_version))
+            assert ws.receive_json()['decision'] == 'allow'
+            ws.send_json(dict(type='event', event=dict(session_id='chat', agent='codearts',
+                              type='tool_result', timestamp=time.time(),
+                              payload=dict(operation_id=op, tool='bash', state=terminal))))
+            assert ws.receive_json()['ok']
+    collected = request(api, case_id, '/collect', {}, headers=EXEC)
+    assert collected['decision']['action'] == action, collected['state']['facts']
+    snapshot = collected['trusted_state']
+    assert snapshot['observations']['first']['states'] == [terminal]
+    assert snapshot['remaining']['supplements'] == 1
+    assert snapshot['gaps'] == ([] if action == 'ready' else [
+        dict(id=op, reason='terminal_mismatch') for op in ('first', 'second')])
+    if action == 'ready':
+        assert create(api, 'run-reviews', review_body(run_id))['document']['status'] == 'accepted'
+    else:
+        create(api, 'run-reviews', review_body(run_id), status=409)
+
+
+def test_late_receipts_follow_the_permit_and_ambiguous_receipts_stay_unassigned(api, monkeypatch):
+    from app.permission_reviews import transaction
+    from test_security_hardening import emit
+
+    store = main.get_store()
+    monkeypatch.setattr(main.permission_service, 'store', store)
+    monkeypatch.setattr(main, 'sessions', {})
+
+    async def scenario():
+        async def permit(op, at):
+            await emit('chat', 'tool_pre_execute', dict(tool='bash', operation_id=op, parsed=True,
+                       command_guard='on', risk_tokens=['echo'],
+                       risk_tokens_version=main.policy_service.current().risk_tokens_version), at, permit=True)
+
+        async def receipt(op, at, agent='codearts', **extra):
+            await emit('chat', 'tool_result', dict(tool='bash', operation_id=op, state='success',
+                       task_id='other', **extra), at, agent=agent)
+
+        await permit('late', 1)
+        await permit('shared-id', 2)
+        await store.bind_session('chat', 'other', principal='exec')
+        await receipt('late', 3)
+        await permit('shared-id', 4)
+        await receipt('shared-id', 5)
+        await receipt('unlinked', 6)
+        await receipt('late', 7, agent='dsh')
+        await receipt('late', 8, runtime_id='unrelated')
+        async with transaction(store) as db:
+            async with db.execute("SELECT task_id FROM operation_evidence WHERE segment='execution' ORDER BY event_id") as cur:
+                return [row[0] for row in await cur.fetchall()]
+
+    assert run(scenario()) == ['task', None, None, None, None]
+
+
 def test_actual_acceptance_is_gated_and_human_choice_is_bound_to_current_evidence(api):
     run_id, case_id = setup_case(api, policy(human_questions=[dict(id='tax', kind='business',
         question='Which revenue definition?', owners=['admin'], options=['net', 'gross'])]))
+    before = request(api, case_id, headers=EXEC)['trusted_state']
+    assert before['gaps'] == [dict(id='source', reason='missing')]
+    assert before['run_id'] == run_id and before['answers']['tax'] == 'absent'
+    assert before['remaining'] == dict(supplements=2, model_calls=1)
     create(api, 'run-reviews', review_body(run_id), status=409)
     submit_fact(api, case_id)
     body = dict(question_id='tax', option='net', outcome='approve', reason='Net basis is required and reflected in current artifact', attest_current_artifact=True)
     request(api, case_id, '/decide', body, headers=EXEC, expected=403)
-    assert request(api, case_id, '/decide', body)['decision']['action'] == 'ready'
+    approved = request(api, case_id, '/decide', body)
+    assert approved['decision']['action'] == 'ready'
+    assert approved['trusted_state']['answers']['tax'] == 'matching'
+    assert 'Revenue 12.5' not in json.dumps(approved['trusted_state'])
     submit_fact(api, case_id, 'Revised source basis')
-    assert request(api, case_id)['decision']['action'] == 'human'
+    changed = request(api, case_id)['trusted_state']
+    assert changed['action'] == 'human' and changed['answers']['tax'] == 'changed'
+    assert changed['remaining'] == before['remaining']
     create(api, 'run-reviews', review_body(run_id), status=409)
     request(api, case_id, '/decide', body)
     assert create(api, 'run-reviews', review_body(run_id))['document']['status'] == 'accepted'
@@ -212,6 +309,8 @@ def test_model_advice_uses_actual_artifact_and_cannot_repeat_without_new_evidenc
     request(api, case_id, '/model', {}, headers=EXEC, expected=409)
     assert len(calls) == 1
     assert response['state']['model_calls'] == 1
+    assert response['trusted_state']['semantic'] == dict(binding='matching', verdict='supported', citations_verified=True)
+    assert response['trusted_state']['remaining']['model_calls'] == 0
     assert any(item['action'] == 'model_finished' for item in response['history'])
 
 
@@ -227,6 +326,7 @@ def test_operation_supplement_does_not_use_an_old_tasks_receipt_for_a_rebound_se
     result = request(api, case_id, '/collect', {}, headers=EXEC)
     assert result['decision']['action'] == 'reconcile'
     assert result['state']['facts']['result']['value']['evidence'] == []
+    assert result['trusted_state']['gaps'] == [dict(id='result', reason='unknown')]
 
 
 def test_calibrated_verifier_can_finish_but_cannot_replace_manual_contract_rubrics(api, monkeypatch):

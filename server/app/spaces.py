@@ -16,7 +16,7 @@ import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.datastructures import Headers, QueryParams
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, RedirectResponse
 
 from .auth import Principal, _same_token, allow_message_body, request_principal
 from .config import settings
@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS members (
 CREATE TABLE IF NOT EXISTS credentials (
     id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
     digest TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS trials (
+    space_id TEXT PRIMARY KEY REFERENCES spaces(id), source TEXT NOT NULL,
+    issued REAL NOT NULL, expires REAL, revoked REAL
 );
 """
 
@@ -102,13 +106,22 @@ class SpaceRegistry:
         async with self.connect() as db:
             async with db.execute(
                 """SELECT c.id AS credential_id,c.kind AS credential_kind,
-                          m.id AS member_id,m.name AS member_name,m.manager,s.*
+                          m.id AS member_id,m.name AS member_name,m.manager,s.*,t.issued,t.expires
                    FROM credentials c JOIN members m ON c.member_id=m.id
                    JOIN spaces s ON s.id=m.space_id
-                   WHERE c.digest=? AND c.revoked_at IS NULL""",
+                   LEFT JOIN trials t ON t.space_id=s.id
+                   WHERE c.digest=? AND c.revoked_at IS NULL AND t.revoked IS NULL""",
                 (fingerprint(token),),
             ) as cursor:
                 row = await cursor.fetchone()
+            if row and row["issued"] is not None:
+                if row["expires"] is None:
+                    await db.execute("UPDATE trials SET expires=? WHERE space_id=? AND expires IS NULL AND revoked IS NULL",
+                                     (time.time()+48*3600,row["id"]))
+                    await db.commit()
+                    return await self.credential(token)
+                if row["expires"] <= time.time():
+                    return None
         return dict(row) if row else None
 
     async def member(self, space_id, member_id):
@@ -210,7 +223,11 @@ class SpaceIngress:
             return
         path = scope["path"]
         web = transport == "http"
-        if web and (path in ("/health", "/ui", "/ui/", "/space/bootstrap")
+        if web and path == "/" and scope["method"] in ("GET", "HEAD"):
+            await RedirectResponse("/ui/#/home", status_code=302)(scope, receive, send)
+            return
+        if web and (path in ("/health", "/ui", "/ui/", "/space/bootstrap", "/ui/mark.svg", "/ui/clients.zip", "/ui/console.png", "/ui/sidebar.png", "/trial", "/trial/revoke", "/trial/list",
+                             "/ui/team.mp4", "/ui/review.mp4", "/ui/verify.mp4")
                     or re.fullmatch(r"/ui/[a-z_]+\.(?:html|js|css)", path)):
             await self.app(scope, receive, send)
             return
@@ -264,7 +281,7 @@ class SpaceIngress:
             if web:
                 await self.app(scope, receive, send)
             else:
-                await self.websocket(scope, receive, send, token, identity["credential_id"])
+                await self.websocket(scope, receive, send, token, identity["credential_id"], identity["expires"])
         finally:
             if runtime_context is not None:
                 current_runtime.reset(runtime_context)
@@ -273,6 +290,8 @@ class SpaceIngress:
 
     @staticmethod
     def member_action(path, identity):
+        if path == "/collaboration" or path.startswith("/collaboration/"):
+            return True
         if path == "/ui/audit-context" or path.startswith("/space/workspaces/") and path.endswith("/approve"):
             return True
         if path.endswith("/decide") and path.startswith("/approvals/"):
@@ -298,7 +317,7 @@ class SpaceIngress:
         else:
             await send({"type": "websocket.close", "code": 4401 if status == 401 else 4403})
 
-    async def websocket(self, scope, receive, send, token, credential_id):
+    async def websocket(self, scope, receive, send, token, credential_id, expires=None):
         connections = self.registry.connections.setdefault(credential_id, set())
         revoked = asyncio.Event()
 
@@ -329,9 +348,12 @@ class SpaceIngress:
             await send(message)
 
         connections.add(close)
+        deadline = asyncio.get_running_loop().call_later(max(0, expires-time.time()), revoked.set) if expires else None
         try:
             await self.app(scope, receive_live, send_live)
         finally:
+            if deadline:
+                deadline.cancel()
             connections.discard(close)
             if not connections:
                 self.registry.connections.pop(credential_id, None)
@@ -353,6 +375,65 @@ def create_app(directory: Path, bootstrap_token: str):
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(SpaceIngress, registry=registry)
     app.add_middleware(InstanceBoundary)
+
+    def trial_limit():
+        try:
+            return max(0, min(20, int(os.getenv("AGENTGUARD_TRIAL_LIMIT", "0"))))
+        except ValueError:
+            return 0
+
+    @app.get("/trial")
+    async def trial_status():
+        async with registry.connect() as db:
+            async with db.execute("SELECT COUNT(*) FROM trials") as cur:
+                return {"remaining": max(0, trial_limit() - (await cur.fetchone())[0])}
+
+    @app.post("/trial")
+    async def trial_issue(request: Request):
+        if request.headers.get("x-trial-request") != "create" or not trial_limit():
+            raise HTTPException(403, "E_TRIAL_DISABLED")
+        now = time.time()
+        sid = uuid.uuid4().hex
+        source = fingerprint(request.client.host if request.client else "unknown")
+        async with registry.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute("SELECT count(*),max(CASE WHEN source=? THEN issued END) FROM trials",(source,)) as cur:
+                count,last = await cur.fetchone()
+            if count >= trial_limit() or (last and now-last < 60):
+                raise HTTPException(429,"E_TRIAL_LIMIT")
+            name = f"体验空间 {count+1:02d}"
+            await db.execute("INSERT INTO spaces(id,name,kind) VALUES(?,?,'private')",(sid,name))
+            credentials = await registry.issue_member(db,sid,"体验用户",True)
+            await db.execute("INSERT INTO trials VALUES(?,?,?,NULL,NULL)",(sid,source,now))
+            await db.commit()
+        return JSONResponse({"space":name,"id":sid,"tokens":credentials["tokens"]},headers={"Cache-Control":"no-store"})
+
+    @app.get("/trial/list")
+    async def trial_list(request: Request):
+        if len(bootstrap_token)<32 or not _same_token(request.headers.get("x-agentguard-token",""),bootstrap_token):
+            raise HTTPException(403,"E_SPACE_CREDENTIAL")
+        async with registry.connect() as db:
+            rows = await db.execute_fetchall(
+                "SELECT s.id,s.name,t.issued,t.expires,t.revoked FROM trials t "
+                "JOIN spaces s ON s.id=t.space_id ORDER BY t.issued")
+        return JSONResponse([dict(zip(("id","name","issued","expires","revoked"), row))
+                             for row in rows], headers={"Cache-Control":"no-store"})
+
+    @app.post("/trial/revoke")
+    async def trial_revoke(request: Request):
+        if len(bootstrap_token)<32 or not _same_token(request.headers.get("x-agentguard-token",""),bootstrap_token):
+            raise HTTPException(403,"E_SPACE_CREDENTIAL")
+        sid = request.headers.get("x-trial-space","")
+        async with registry.connect() as db:
+            updated = await db.execute("UPDATE trials SET revoked=? WHERE space_id=?", (time.time(),sid))
+            if not updated.rowcount:
+                raise HTTPException(404,"E_TRIAL_MISSING")
+            ids = await db.execute_fetchall("SELECT c.id FROM credentials c JOIN members m ON m.id=c.member_id WHERE m.space_id=?", (sid,))
+            await db.commit()
+        for item in ids:
+            for close in list(registry.connections.get(item[0],())):
+                await close()
+        return {"revoked":True}
 
     @app.post("/space/bootstrap", status_code=201)
     async def bootstrap(body: SpaceBody, request: Request):

@@ -1,0 +1,24 @@
+// Three stacked optical plates, drawn locally. Each plate is a separate motion layer.
+const repeat = (n,fn) => Array.from({length:n},(_,i)=>fn(i)).join('');
+export function sculpture(key){
+ const gradient=(id,colors,extra='')=>'<linearGradient id="'+id+'" '+extra+'>'+colors.split(' ').map((c,i,a)=>'<stop offset="'+(i/(a.length-1))+'" stop-color="#'+c+'"/>').join('')+'</linearGradient>';
+ const defs = [gradient('glass','979ca2 424951 202227 101113 292829 4c4a49 151618','x1="0" x2="0.85" y1="0" y2="1"'),gradient('edge','e4e4de 43464c 95999f 25282e 141518 3b3d40 08090b 747479 fffff8 626467 17181b 101113 403e3d 090a0c 303033 76777b f0eee8'),gradient('wire','f5f5fa 494a50 bdbdbe 252529 e2e1e0 777a7d f6f3f2 505058','x1="0" x2="1" y1="0.3" y2="0.6"'),gradient('core','ae2e08 ff6e1a ffebad f55b12 9e1802 e94405 ff8527 fffbd4 ff600a f44202 721300 ff5104 ffa957 ffdf7e fb4800'),gradient('fire','ffebbb ff6819 e73700 ff8945 ff4b04 ffc378','x1="0" x2="0.8" y1="0" y2="1"'),gradient('badge','fffbf3 dbd8d6 939499 ffffff','x1="0" x2=".95" y1=".2" y2=".8"')].join('');
+ const plane=(y,body)=>'<g transform="translate(400 '+y+') matrix(.81 -.425 .98 .371 0 0)">'+body+'</g>';
+ const rect=(s,r,fill,attr='')=>'<rect x="-'+s+'" y="-'+s+'" width="'+(s*2)+'" height="'+(s*2)+'" rx="'+r+'" fill="'+fill+'" '+attr+'/>';
+ const border=(s,c,o=1,w=1)=>rect(s,Math.max(7,s*.146),'none','stroke="'+c+'" stroke-width="'+w+'" opacity="'+o+'"');
+ const pins=repeat(42,i=>'<path d="M'+(-124+i*6)+' -142v'+(i%5?6:11)+'" stroke="#fff" opacity=".55"/>');
+ const emblem='<g transform="translate(-3 -3) rotate(0) scale(3.65) translate(-24 -24)"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="url(#badge)" stroke="#fff" stroke-width=".2"/></g>';
+ function plate(y,k){
+  const fire=k===1,top=k===0, h=fire?13:21;
+  const thickness=repeat(h+1,i=>plane(y+h-i,rect(156,26,'url(#'+(fire?'core':'edge')+')', 'stroke="'+(fire?'#ff8535':'#c0c3ce')+'" stroke-opacity="'+(i===0||i===h-3?.45:.03)+'" stroke-width="2"')));
+  let face=rect(156,26,fire?'url(#fire)':'url(#glass)')+rect(155,25,'url(#hatch)','opacity=".26"')+border(155,fire?'#fffbc4':'url(#wire)',.96,2.2)+border(151,'#fff',.28,.8)+border(145,fire?'#ffd39b':'#060709',.55,1.8)+border(143,'#fff',.3)+repeat(4,i=>'<g transform="rotate('+i*90+')">'+pins+'<circle cx="-128" cy="-127" r="3" fill="#fff"/></g>');
+  if(top)face+=rect(140,21,'url(#mesh)')+border(118,'#fff',.22)+emblem+'<path d="M-91 97h182 M-91 -99h182" stroke="#fff" opacity=".35"/><text x="0" y="114" text-anchor="middle" fill="#dedede" font-family="monospace" letter-spacing="2.5" font-size="8.5">AGENTGUARD</text>';
+  else face+=repeat(10,i=>border(12+i*12,fire?'#fff4c7':'url(#wire)',.43,1.3)) + rect(68,12,fire?'#ffe2bc':'#0e0e13');
+  const glow=fire?plane(y,rect(169,29,'#ff5008','opacity=".82" filter="url(#fog)"')):'';
+  const seams=plane(y+h,border(156,fire?'#fff0ce':'url(#wire)',.97,1.9))+plane(y+h-3,border(156,fire?'#ffdfbf':'url(#wire)',.7,1));
+  return '<g class="plate p'+k+'">'+glow+seams+thickness+plane(y,face)+(fire?plane(y+7,border(157,'#fff7d5',1,2)):'')+'</g>';
+ }
+ const trace=repeat(25,i=>plane(488,'<path d="M-630 '+(-263+i*22)+'H640 M'+(-263+i*22)+' -570V580" stroke="#a0a3a7" stroke-width=".7" opacity=".22"/>'));
+ const guide=repeat(4,i=>{const x=[143,657,424,376][i],y=[256,240,372,126][i];return '<path d="M'+x+' '+(y-48)+'v345" stroke="#d4c3ae" stroke-dasharray="3 6" opacity=".55"/>'});
+ return ('<svg viewBox="0 0 800 700" class="optics" aria-hidden="true" fill="none" xmlns="http://www.w3.org/2000/svg"><defs>'+defs+'<filter id="fog" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="23"/></filter><pattern id="hatch" width="2.5" height="2.5" patternUnits="userSpaceOnUse"><path d="M0 0H3" stroke="#fff" opacity=".35"/></pattern><pattern id="mesh" width="10" height="10" patternUnits="userSpaceOnUse"><circle r=".7" cx="5" cy="5" fill="white" opacity=".33"/></pattern><radialGradient id="halo"><stop stop-color="#ff5b1a" stop-opacity=".64"/><stop offset="1" stop-color="#fc4806" stop-opacity="0"/></radialGradient><radialGradient id="fade"><stop offset=".41" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient><mask id="field"><ellipse cx="400" cy="464" rx="414" ry="232" fill="url(#fade)"/></mask></defs><g mask="url(#field)">'+trace+plane(488,border(194,'#96969d',.5)+border(206,'#96969d',.28))+'</g><ellipse cx="400" cy="509" rx="290" ry="95" fill="#000" filter="url(#fog)"/>'+plate(455,2)+'<ellipse cx="400" cy="389" rx="345" ry="150" fill="url(#halo)"/>'+guide+plate(344,1)+'<ellipse cx="400" cy="335" rx="324" ry="92" fill="url(#halo)" opacity=".6"/>'+plate(218,0)+'</svg>').replaceAll('id="','id="'+key).replaceAll('url(#','url(#'+key);
+}

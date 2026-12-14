@@ -8,9 +8,11 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import Field
 
+from . import agent_delivery as delivery, cascade, lineage
+from .auth import allow_message_body
 from .permission_reviews import one, transaction
 from .planning import (Candidate, Contract, Grant, Model, Run, Weights, compare, exposure,
                        feasibility, score, sensitivity, verify_run)
@@ -134,6 +136,38 @@ def build_planning_router(get_store, authenticate):
         async with records(task_id) as db:
             return {'items': await all_records(db, task_id)}
 
+    @router.get('/tasks/{task_id}/planning/runs/{run_id}/dependencies')
+    async def dependencies(task_id: str, run_id: str, x_agentguard_token: str | None = Header(None)):
+        authenticate(x_agentguard_token)
+        if not allow_message_body.get():
+            raise HTTPException(403, 'E_SPACE_BODY_DISABLED')
+        async with records(task_id) as db:
+            result = await lineage.discover(db, task_id, run_id)
+            if result is None:
+                raise HTTPException(404, 'E_PLAN_NOT_FOUND')
+            return result
+
+    @router.get('/tasks/{task_id}/planning/runs/{run_id}/recovery')
+    async def recovery_plan(task_id: str, run_id: str, x_agentguard_token: str | None = Header(None)):
+        authenticate(x_agentguard_token)
+        if not allow_message_body.get():
+            raise HTTPException(403, 'E_SPACE_BODY_DISABLED')
+        async with records(task_id) as db:
+            return await cascade.preview(db, task_id, run_id)
+
+    @router.post('/tasks/{task_id}/planning/runs/{run_id}/recovery')
+    async def recovery_preview(task_id: str, run_id: str, body: cascade.Recovery,
+                               x_agentguard_token: str | None = Header(None)):
+        principal = authenticate(x_agentguard_token)
+        if not allow_message_body.get():
+            raise HTTPException(403, 'E_SPACE_BODY_DISABLED')
+        async with records(task_id, write=True) as db:
+            result = await cascade.preview(db, task_id, run_id, body)
+            from .verification_api import audit
+            await audit(db, task_id, None, 'recovery_preview', principal.subject,
+                        dict(run_id=run_id, snapshot=result['snapshot'], tasks=len(result['steps'])))
+            return result
+
     @router.post('/tasks/{task_id}/planning/contracts', status_code=201)
     async def contract(task_id: str, body: Contract, x_agentguard_token: str | None = Header(None)):
         principal = authenticate(x_agentguard_token)
@@ -141,6 +175,12 @@ def build_planning_router(get_store, authenticate):
                                      for item in body.verification.requirements):
             raise HTTPException(422, 'E_VERIFY_EXPECTED_STATES')
         async with records(task_id, write=True) as db:
+            if body.verification and body.verification.shadow_profile_id:
+                from .verification_api import schema, shadow_profile
+                await schema(db)
+                profile = await shadow_profile(db, task_id, body.verification.shadow_profile_id)
+                if not profile or profile.get('impact') != body.verification.impact:
+                    raise HTTPException(422, 'E_SHADOW_PROFILE')
             return await add(db, task_id, 'contract', body.model_dump(), principal.subject)
 
     @router.get('/tasks/{task_id}/planning/context')
@@ -303,8 +343,40 @@ def build_planning_router(get_store, authenticate):
     @router.post('/tasks/{task_id}/planning/runs', status_code=201)
     async def run(task_id: str, body: Run, x_agentguard_token: str | None = Header(None)):
         principal = await authorize_proposal(task_id, x_agentguard_token)
+        return await submit_run(task_id, body, principal)
+
+    async def submit_run(task_id, body, principal, handoff=None, feedback=None):
+
+        async def save_run(db, submitted, checked_result, revision=None):
+            document = dict(candidate_id=submitted.candidate_id, contract_id=plan.contract_id,
+                initial_state_sha256=submitted.initial_state_sha256, verification=checked_result,
+                exposure_increases=deviations, actual_grants=[item.model_dump() for item in submitted.actual_grants]
+                if submitted.actual_grants is not None else None)
+            if revision:
+                document['repair'] = revision['lineage']
+            if handoff:
+                document['delivery'] = dict(parent_run_id=handoff.parent_run_id,
+                    changed=[item['node_id'] for item in feedback.get('fields', [])])
+            record = await add(db, task_id, 'run', document, principal.subject)
+            if contract.verification:
+                from .verification_api import create_case
+                case_id = await create_case(db, task_id, record['id'], plan.contract_id, contract, submitted,
+                    principal.subject, admin='admin' in principal.roles, revision=revision)
+                record['document']['verification_id'] = case_id
+                payload = json.dumps(record['document'], sort_keys=True, ensure_ascii=False, allow_nan=False)
+                record['digest'] = hashlib.sha256(payload.encode()).hexdigest()
+                await db.execute('UPDATE planning_records SET document=?,digest=? WHERE id=?', (payload, record['digest'], record['id']))
+            return record
+
         async with records(task_id, write=True) as db:
             _, plan, contract = await candidate(db, task_id, body.candidate_id)
+            if contract.delivery:
+                delivery.require(handoff, 'E_DELIVERY_HOST_REQUIRED')
+                await delivery.check_binding(db, task_id, body.candidate_id, plan, contract,
+                                             handoff.session_id, principal.subject)
+                parent = await delivery.latest(db, task_id, body.candidate_id)
+                delivery.require((parent and parent['id']) == handoff.parent_run_id)
+                delivery.require(await delivery.receipt(db, task_id, contract, parent) == feedback)
             reviews = [row for row in await all_records(db, task_id) if row['kind'] == 'review' and row['document']['candidate_id'] == body.candidate_id]
             if not reviews or not reviews[-1]['document']['feasible']:
                 raise HTTPException(409, 'E_PLAN_REVIEW_REQUIRED')
@@ -313,18 +385,54 @@ def build_planning_router(get_store, authenticate):
             observed = exposure(contract, body.actual_grants) if body.actual_grants is not None else None
             deviations = [dict(unit_id=key[0], operation=key[1], predicted_seconds=predicted.get(key, 0), reported_seconds=value)
                           for key, value in (observed or {}).items() if value > predicted.get(key, 0)]
-            record = await add(db, task_id, 'run', dict(candidate_id=body.candidate_id, contract_id=plan.contract_id,
-                initial_state_sha256=body.initial_state_sha256, verification=result, exposure_increases=deviations,
-                actual_grants=[item.model_dump() for item in body.actual_grants] if body.actual_grants is not None else None), principal.subject)
-            if contract.verification:
-                from .verification_api import create_case
-                case_id = await create_case(db, task_id, record['id'], plan.contract_id, contract, body,
-                                            principal.subject, admin='admin' in principal.roles)
-                record['document']['verification_id'] = case_id
-                payload = json.dumps(record['document'], sort_keys=True, ensure_ascii=False, allow_nan=False)
-                record['digest'] = hashlib.sha256(payload.encode()).hexdigest()
-                await db.execute('UPDATE planning_records SET document=?,digest=? WHERE id=?', (payload, record['digest'], record['id']))
-            return record
+            record = await save_run(db, body, result)
+        if contract.verification and contract.verification.recheck and contract.verification.recheck.repair:
+            from .main import get_hub
+            from .repair import automate
+            record['repair'] = await automate(get_store(), get_hub(), record, body, contract, principal, save_run)
+        return record
+
+    async def execution_context(db, task_id, body, principal):
+        _, plan, contract = await candidate(db, task_id, body.candidate_id)
+        await delivery.check_binding(db, task_id, body.candidate_id, plan, contract,
+                                     body.session_id, principal.subject)
+        row = await delivery.latest(db, task_id, body.candidate_id)
+        return contract, row, await delivery.receipt(db, task_id, contract, row)
+
+    def execution_principal(token):
+        principal = authenticate(token, roles=('exec',))
+        if 'admin' in principal.roles or not allow_message_body.get():
+            raise HTTPException(403, 'E_DELIVERY_EXEC_REQUIRED')
+        return principal
+
+    @router.get('/tasks/{task_id}/planning/delivery')
+    async def delivery_status(task_id: str, candidate_id: str = Query(pattern='^[0-9a-f]{32}$'),
+                              session_id: str = Query(min_length=1, max_length=200),
+                              x_agentguard_token: str | None = Header(None)):
+        principal = execution_principal(x_agentguard_token)
+        async with records(task_id) as db:
+            body = delivery.Submission.model_validate(dict(candidate_id=candidate_id, session_id=session_id))
+            _, _, status = await execution_context(db, task_id, body, principal)
+            return status
+
+    @router.post('/tasks/{task_id}/planning/delivery')
+    async def deliver(task_id: str, body: delivery.Submission, x_agentguard_token: str | None = Header(None)):
+        from .main import get_hub
+        from .verification_api import collect
+        principal = execution_principal(x_agentguard_token)
+        async with records(task_id) as db:
+            contract, parent, feedback = await execution_context(db, task_id, body, principal)
+            if parent and parent['document']['delivery']['parent_run_id'] == body.parent_run_id:
+                return feedback  # A lost response must not create another run.
+            delivery.require((parent and parent['id']) == body.parent_run_id
+                             and feedback['stage'] in ('write_draft', 'revise_fields'))
+        actual = await delivery.capture(get_store(), get_hub(), task_id, contract, principal.subject,
+                                        body, parent, feedback)
+        record = await submit_run(task_id, actual, principal, body, feedback)
+        await collect(get_store(), get_hub(), task_id, record['document']['verification_id'], principal.subject)
+        async with records(task_id) as db:
+            _, _, status = await execution_context(db, task_id, body, principal)
+            return status
 
     @router.post('/tasks/{task_id}/planning/run-reviews', status_code=201)
     async def accept_run(task_id: str, body: RunReview, x_agentguard_token: str | None = Header(None)):
@@ -337,6 +445,12 @@ def build_planning_router(get_store, authenticate):
             if any(row['kind'] == 'run_review' and row['document']['run_id'] == body.run_id for row in await all_records(db, task_id)):
                 raise HTTPException(409, 'E_PLAN_ALREADY_REVIEWED')
             doc = run_row['document']
+            if doc.get('delivery'):
+                _, approved, bound = await candidate(db, task_id, doc['candidate_id'])
+                await delivery.check_binding(db, task_id, doc['candidate_id'], approved, bound,
+                                             bound.delivery.session_id, run_row['actor'])
+                active = await delivery.latest(db, task_id, doc['candidate_id'])
+                delivery.require(verification and active['id'] == body.run_id)
             if verification:
                 current = await one(db, 'SELECT revision FROM verification_cases WHERE id=?', (verification['id'],))
                 if current is None or current['revision'] != verification['revision']:
@@ -347,7 +461,10 @@ def build_planning_router(get_store, authenticate):
                 raise HTTPException(422, 'E_PLAN_RUBRIC')
             status = 'accepted' if doc['verification']['status'] != 'failed' and all(
                 body.scores[key] >= item.minimum_score for key, item in manual.items()) else 'rejected'
-            return await add(db, task_id, 'run_review', dict(**body.model_dump(), status=status,
-                independent_reviewer=principal.subject != run_row['actor']), principal.subject)
+            review = dict(**body.model_dump(), status=status,
+                          independent_reviewer=principal.subject != run_row['actor'])
+            if status == 'accepted' and verification:
+                review['lineage'] = lineage.capture(contract, verification)
+            return await add(db, task_id, 'run_review', review, principal.subject)
 
     return router

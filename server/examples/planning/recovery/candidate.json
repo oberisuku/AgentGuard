@@ -1,0 +1,10 @@
+{
+  "contract_id": "select-contract-in-console",
+  "title": "读取季度销售表并按列汇总",
+  "input_versions": {"sales":"0a00d60e4c56065dacf2256cfccb93821e430a6548e70c72636aac405a37fcee"},
+  "artifact_ids": ["report"],
+  "criterion_plan": {"total":"精确求和金额列","owners":"逐行核对产品、负责人和金额单位"},
+  "grants": [{"scope_id":"sales-only","operation":"read","start":0,"end":60}],
+  "execution_cost": 1,
+  "steps": "读取指定的 sales.csv 并返回 JSON。由负责人在控制台提交结果。"
+}

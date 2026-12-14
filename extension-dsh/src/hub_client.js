@@ -614,6 +614,7 @@ export class HubClient {
         ...(req.targets ? { file_targets: req.targets } : {}),
         // B17f：命令工具的三态特征 + 版本 + 可解析性（只报特征，不含命令原文）
         ...(req.destructive !== undefined ? { destructive: Boolean(req.destructive) } : {}),
+        ...(req.purpose==='test'?{command_purpose:'test'}:{}),
         ...(Array.isArray(req.riskTokens) ? { risk_tokens: req.riskTokens } : {}),
         ...(Array.isArray(req.softRiskTokens) && req.softRiskTokens.length > 0
           ? { soft_risk_tokens: req.softRiskTokens }

@@ -1,3 +1,6 @@
+import { askUser } from './dialog.js';
+import { mountSignal } from './signal_motion.js';
+import { icon } from './icons.js';
 import { apiClient } from './api.js';
 import { auditContexts, auditOperation, auditTime, auditTitle } from './audit_context.js';
 
@@ -22,56 +25,138 @@ function section(title, items, render) {
   return group;
 }
 
-function entry(title, detail, action) {
-  const card = node('article');
-  card.className = 'work-entry';
-  const body = node('div');
-  body.append(node('h3', title), node('p', detail));
-  card.append(body);
-  if (action) card.append(action);
-  return card;
+function ui(tag, cls, text = '') {
+  const e = node(tag, text);
+  e.className = cls;
+  return e;
+}
+const riskTypes = { prompt_injection: '提示词注入', malicious_instruction: '恶意指令', credential_exfiltration: '凭证外传', other: '其他风险' };
+const hosts = {codearts:'CodeArts', dsh:'DSH'};
+const days = new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit'});
+const clock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+function timestamp(at) {
+  const time = ui('time','when','时间未记录');
+  if (Number.isFinite(at)) {
+    const dt = new Date(at * 1000);
+    time.dateTime = dt.toISOString();
+    time.title = auditTime(at);
+    time.textContent = days.format(dt) + '  ' + clock.format(dt);
+  }
+  return time;
 }
 
-export async function renderWork(root, identity, onError, refresh) {
-  const [workspaces, approvals, alerts, sessions] = await Promise.all([
+export async function renderWork(root, identity, onError, refresh, canReadAlerts = true) {
+  const [spaces, approvals, alerts, sessions] = await Promise.all([
     identity ? apiClient.get('/space/workspaces') : null,
     apiClient.get('/approvals/pending'),
-    apiClient.get('/alerts', { status: 'unhandled' }),
-    apiClient.get('/review-presets/sessions'),
+    canReadAlerts ? apiClient.get('/alerts', {status:'unhandled'}) : null,
+    canReadAlerts ? apiClient.get('/review-presets/sessions') : null,
   ]);
   if (!root.isConnected) return;
-  const error = [workspaces, approvals, alerts].find(result => result && !result.ok);
-  if (error) onError(error.error.message);
   const pending = approvals.data?.items ?? [];
-  const contexts = await auditContexts('approval', pending.map(item => item.approval_id));
+  const contexts = await auditContexts('approval',pending.map(i => i.approval_id));
   if (!root.isConnected) return;
-  const titles = new Map((sessions.data ?? []).map(item => [item.session_id, item.conversation_title]));
-  const draftList = (workspaces?.data?.items ?? []).filter(item => !item.approved_at);
-  const workspaceSection = section('工作区确认', draftList, item => {
-    const approve = node('button', '确认工作区');
-    approve.addEventListener('click', async () => {
-      if (!window.confirm(`确认 ${item.workspace_root}？工作区内允许读，写入需经审批。`)) return;
-      approve.disabled = true;
-      const result = await apiClient.post(`/space/workspaces/${encodeURIComponent(item.id)}/approve`);
-      if (result.ok) await refresh();
-      else { onError(result.error.message); approve.disabled = false; }
-    });
-    return entry(item.conversation_title || item.workspace_root,
-      [item.workspace_root, item.host, auditTime(item.last_seen)].filter(Boolean).join(' · '), approve);
-  });
-  const approvalSection = section('待审批', pending, item => {
-    const context = contexts[item.approval_id];
-    return entry(auditTitle(item, context), [auditOperation(item, context), auditTime(item.created_at)].join(' · '),
-      link(identity?.can_approve === false ? '查看审批' : '核对并审批', `#/approvals/${item.approval_id}`));
-  });
-  const risks = { prompt_injection: '提示词注入', malicious_instruction: '恶意指令',
-    credential_exfiltration: '凭证外传', other: '其他风险' };
-  const alertSection = section('待处置告警', alerts.data?.items ?? [], item =>
-    entry(titles.get(item.session_id) || '会话 …' + item.session_id.slice(-12),
-      [risks[item.risk_type] ?? item.risk_type, auditTime(item.at)].join(' · '),
-      link('查看告警', '#/alerts?' + new URLSearchParams({ session_id: item.session_id, alert_id: item.alert_id }))));
-  root.replaceChildren(workspaceSection, approvalSection, alertSection);
-  if (identity?.is_manager) await renderResources(root, onError, refresh);
+  const titles = new Map((sessions?.data ?? []).map(s=>[s.session_id,s]));
+  const categories = [
+    {key:'review',title:'操作审批',label:'待审批',glyph:'FilePenLine',response:approvals},
+    {key:'risk',title:'语义告警',label:'待处置',glyph:'TriangleAlert',response:alerts},
+    {key:'space',title:'工作区',label:'待确认',glyph:'FolderCheck',response:spaces},
+  ].filter(c=>c.response);
+  const incomplete = categories.filter(c=>!c.response.ok);
+  if (incomplete.length) onError(incomplete.map(c=>c.title).join('、')+'未能加载，下面仅展示已返回的记录。'+incomplete[0].response.error.message);
+  const rows = [];
+  for (const item of pending) {
+    const ctx = contexts[item.approval_id];
+    rows.push({kind:'review', at:item.created_at, title:ctx?.conversation_title || auditTitle(item,ctx),
+      desc:auditOperation(item,ctx), host:item.agent ?? ctx?.agent, sid:item.session_id,
+      action:link(identity?.can_approve === false?'查看详情':'核对审批','#/approvals/'+encodeURIComponent(item.approval_id))});
+  }
+  for (const item of alerts?.data?.items ?? []) {
+    const session = titles.get(item.session_id);
+    rows.push({kind:'risk',at:item.at,title:riskTypes[item.risk_type] ?? item.risk_type,
+      desc:session?.conversation_title || '会话 …' + item.session_id.slice(-12),sid:item.session_id,
+      host:item.judge_status === 'judged_ai'?'华为云 AI':item.judge_status === 'judged_builtin_degraded'?'内置规则':'未判定',
+      action:link('查看告警','#/alerts?'+new URLSearchParams({session_id:item.session_id,alert_id:item.alert_id}))});
+  }
+  for (const item of spaces?.data?.items ?? []) {
+    if (item.approved_at) continue;
+    const approve=node('button','确认工作区');
+    approve.onclick=async()=>{
+      if (!await askUser('确认 '+item.workspace_root+'？工作区内允许读，写入需经审批。')) return;
+      approve.disabled=true;
+      const result=await apiClient.post('/space/workspaces/'+encodeURIComponent(item.id)+'/approve');
+      if (!root.isConnected) return;
+      if (result.ok) await refresh(); else {onError(result.error.message);approve.disabled=false;}
+    };
+    rows.push({kind:'space',at:item.last_seen,title:item.conversation_title || '新工作区登记',desc:item.workspace_root,host:item.host,action:approve});
+  }
+  const more = categories.some(c=>c.response.data?.next_cursor);
+  const all = {key:'all',title:'全部',label:'待处理事项'};
+  // Load the artwork only when the inbox is used. The standalone demo inlines it.
+  if (!document.documentElement.hasAttribute('data-demo') && !document.getElementById('ag-signal-style')) {
+    const sheet = document.createElement('link');
+    sheet.id = 'ag-signal-style';
+    sheet.rel = 'stylesheet';
+    sheet.href = './signal.css';
+    document.head.append(sheet);
+  }
+  const hero=ui('section','signal');
+  hero.setAttribute('aria-label','本次加载的待办数量');
+  const inbox=ui('section','inbox');
+  const tools=ui('div','filters'), tabs=ui('div','tabs'), find=ui('label','search'), search=node('input');
+  search.type='search'; search.placeholder='搜索事项、来源或会话'; search.setAttribute('aria-label',search.placeholder);
+  find.append(icon('Search'),search); tools.append(tabs,find);
+  const grid=ui('div','queue'), head=ui('div','qrow qhead'), list=node('div'), foot=ui('div','qfoot');
+  const sort=node('button','提交时间');sort.append(icon('ArrowDown')); sort.title='切换时间排序';
+  head.append(node('span','事项与目标'),node('span','来源'),node('span','状态'),sort,node('span','操作'));
+  grid.append(head,list); inbox.append(tools,grid,foot);
+  let active='all', dir=-1, limit=8;
+  const buttons=[];
+  function draw() {
+    const q=search.value.trim().toLocaleLowerCase();
+    for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.kind===active));
+    const results=rows.filter(r=>(active==='all'||active===r.kind) && [r.title,r.desc,r.sid,r.host,hosts[r.host]].join(' ').toLocaleLowerCase().includes(q))
+      .sort((a,b)=>dir*((a.at??0)-(b.at??0)));
+    list.replaceChildren();
+    for (const r of results.slice(0,limit)) {
+      const cat=categories.find(c=>c.key===r.kind);
+      const row=ui('article','qrow '+r.kind), left=ui('div','subject'), box=ui('span','glyph');
+      box.append(icon(cat.glyph)); const text=node('div');text.append(node('h3',r.title),node('p',r.desc)); left.append(box,text);
+      const source=ui('span','source',hosts[r.host]??r.host??'未记录');
+      const chip=ui('span','chip',cat.label);
+      r.action.className='qaction';
+      r.action.replaceChildren(r.action.textContent,icon('ChevronRight'));
+      row.append(left,source,chip,timestamp(r.at),r.action); list.append(row);
+    }
+    if(!results.length){
+      const empty=ui('div','empty');
+      const failed=incomplete.some(c=>active==='all'||active===c.key);
+      empty.append(icon(q?'Search':failed?'CircleHelp':'CircleCheck'),node('h3',q?'没有匹配的事项':failed?'部分数据暂不可用':'当前没有待处理事项'),node('p',q?'请更换关键词或切换分类。':failed?'请稍后刷新重试。':'新请求会在刷新后显示。'));
+      list.append(empty);
+    }
+    foot.replaceChildren(node('span','已显示 '+Math.min(limit,results.length)+' / '+results.length+' 项'+(more?' · 仅本页，完整列表请进入对应栏目':'')));
+    if(results.length>limit){const next=ui('button','text-button','显示更多');next.onclick=()=>{limit+=8;draw()};foot.append(next);}
+  }
+  for(const cat of [all,...categories]){
+    const total=cat===all, count=total?rows.length:rows.filter(r=>r.kind===cat.key).length;
+    const value=(!total && !cat.response.ok)||(total&&incomplete.length)?'—':String(count)+((total?more:cat.response.data?.next_cursor)?'+':'');
+    const metric=ui('button','metric '+cat.key), caption=node('span',total?cat.label:cat.title);
+    caption.prepend(icon(total?'Inbox':cat.glyph)); metric.append(caption,node('b',value));hero.append(metric);
+    const tab=ui('button','tab '+cat.key,cat.title);tab.append(node('small',value));tabs.append(tab);
+    for(const b of [tab,metric]) {buttons.push(b); b.dataset.kind=cat.key; b.onclick=()=>{active=cat.key;limit=8;draw()};}
+  }
+  search.oninput=()=>{limit=8;draw()};
+  sort.onclick=()=>{dir*=-1;sort.replaceChildren('提交时间',icon(dir===-1?'ArrowDown':'ArrowUp'));draw()};
+  root.replaceChildren(hero,inbox);draw();
+  mountSignal(hero);
+  if (identity?.is_manager) {
+    let storageRequested=false;
+    const storage=ui('details','storage panel');storage.append(node('summary','共享存储与挂载确认'));root.append(storage);
+    storage.addEventListener('toggle',()=>{if (storage.open && !storageRequested) {
+      storageRequested=true;
+      void renderResources(storage,onError,refresh).finally(()=>{storageRequested=!!storage.querySelector('section')});
+    }});
+  }
 }
 
 export async function renderGroup(root, onError, refresh) {
@@ -143,7 +228,7 @@ export async function renderGroup(root, onError, refresh) {
         const revoke = node('button', '停用');
         revoke.type = 'button';
         revoke.addEventListener('click', async () => {
-          if (!window.confirm(`停用 ${member.name} 的${kind}？`)) return;
+          if (!await askUser(`停用 ${member.name} 的${kind}？`)) return;
           const result = await apiClient.delete('/space/credentials/' + credential.credential_id);
           if (result.ok) await refresh();
           else onError(result.error.message);
@@ -218,7 +303,7 @@ async function renderResources(root, onError, refresh) {
       mapping.append(stores, label, node('button', mount.state === 'revoked' ? '恢复原绑定' : '确认来源并绑定'));
       mapping.addEventListener('submit', async event => {
         event.preventDefault();
-        if (!window.confirm('确认已核对该设备的共享来源及子目录？')) return;
+        if (!await askUser('确认已核对该设备的共享来源及子目录？')) return;
         const result = await apiClient.post('/space/resources/mounts/' + mount.id + '/approve',
           { share_id: stores.value, prefix: prefix.value.trim() });
         if (result.ok) await refresh();
@@ -229,7 +314,7 @@ async function renderResources(root, onError, refresh) {
     if (mount.state !== 'revoked') {
       const revoke = node('button', '停用此挂载绑定');
       revoke.addEventListener('click', async () => {
-        if (!window.confirm('停用后，该挂载的后续文件操作将被阻止。继续？')) return;
+        if (!await askUser('停用后，该挂载的后续文件操作将被阻止。继续？')) return;
         const result = await apiClient.delete('/space/resources/mounts/' + mount.id);
         if (result.ok) await refresh();
         else onError(result.error.message);

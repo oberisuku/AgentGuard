@@ -165,8 +165,40 @@ function activate(context) {
     await refresh();
   }
 
+  async function openAssistant() {
+    if (process.platform !== 'win32' || vscode.env.remoteName) {
+      throw new Error('请在 Windows 本机打开 AgentGuard.cmd。');
+    }
+    const {existsSync} = require('node:fs');
+    const {basename, isAbsolute} = require('node:path');
+    const valid = dir => dir && isAbsolute(dir) && existsSync(join(dir,'AgentGuard.cmd'))
+      && existsSync(join(dir,'tools','assistant_cli.py'));
+    let dir = process.env.AGENTGUARD_ASSISTANT_DIR;
+    if (!valid(dir)) dir = context.globalState.get('agentguard.assistantDirectory');
+    if (!valid(dir)) {
+      const files = await vscode.window.showOpenDialog({
+        title:'选择已解压的 AgentGuard.cmd', openLabel:'启动助手', canSelectMany:false,
+        filters:{'Windows 启动助手':['cmd']},
+      });
+      if (!files?.length) return;
+      const file = files[0].fsPath;
+      dir = dirname(file);
+      if (basename(file).toLowerCase() !== 'agentguard.cmd' || !valid(dir))
+        throw new Error('请选择客户端根目录中的 AgentGuard.cmd。');
+      await context.globalState.update('agentguard.assistantDirectory',dir);
+    }
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const terminal = vscode.window.createTerminal({
+      name:'AgentGuard 本机助手',cwd:dir,
+      shellPath:join(process.env.SystemRoot,'System32','cmd.exe'),
+      shellArgs:['/d','/c','.\\AgentGuard.cmd'],
+      env:{AGENTGUARD_ASSISTANT_TARGET:root && root !== dir ? root : null},
+    });
+    terminal.show();
+  }
+
   function openConsole(section = 'approvals') {
-    const target = ['approvals', 'denials', 'review-presets', 'alerts', 'rollback'].includes(section) ? section : 'approvals';
+    const target = ['approvals', 'denials', 'review-presets', 'alerts', 'rollback', 'collaboration'].includes(section) ? section : 'approvals';
     const query = selectedSession
       ? '?' + new URLSearchParams({ session_id: selectedSession }) : '';
     const destination = target === 'rollback' ? 'rollbacks' + query : target;
@@ -180,18 +212,37 @@ function activate(context) {
     try {
       const path = '/approvals/' + encodeURIComponent(item.approval_id);
       const current = await api(path + '/target');
-      if (current.state !== 'Waiting' || !current.target) return;
-      const action = await vscode.window.showWarningMessage(
+      if (current.state !== 'Waiting' || !current.target || version !== credentialVersion) return;
+      const sessionChoice = '本会话允许重复写入此文件';
+      const fileWrite = current.target_type === 'file' && current.operation === 'write'
+        && Boolean(current.session_id);
+      const source = /^dsh-/.test(current.session_id) ? 'DSH' : /^codearts-/.test(current.session_id) ? 'CodeArts' : '当前会话';
+      const shell=current.operation==='execute' && ['pwsh','powershell','bash','shell','cmd'].includes(current.tool);
+      const summary = shell ? [source+' 请求运行终端命令（'+current.tool+'）',
+        current.reason.split(' · 提示：')[1] || '无法确认具体用途，请先在发起方核对完整命令。',
+        '当前审核策略要求逐次确认。请核对执行目录和命令，批准仅对本次有效。'].join('\n') : [source + (fileWrite ? ' 请求写入文件' : ' 请求执行操作'),
+        '操作：' + current.tool + ' · ' + current.operation,
+        '目标：' + current.target, '原因：' + current.reason].join('\n');
+      let action = await vscode.window.showWarningMessage(
+        'AgentGuard 待审批 · ' + source,
+        {modal:true, detail:summary},
+        '批准一次', ...(fileWrite ? [sessionChoice] : []), '拒绝', '技术详情',
+      );
+      if (action === '技术详情' && version === credentialVersion) action = await vscode.window.showWarningMessage(
         'AgentGuard 待审批 #' + current.approval_id,
         {
           modal: true,
           detail: ['操作：' + current.tool + ' · ' + current.operation, '目标：' + current.target,
             '任务：' + current.task_id, '会话：' + current.session_id, '原因：' + current.reason].join('\n'),
         },
-        '批准一次', '拒绝',
+        '批准一次', ...(fileWrite ? [sessionChoice] : []), '拒绝',
       );
       if (!action || version !== credentialVersion) return;
-      await api(path + '/decide', 'POST', { action: action === '批准一次' ? 'approve' : 'reject', scope: 'once' });
+      const repeat = fileWrite && action === sessionChoice;
+      if (!repeat && action !== '批准一次' && action !== '拒绝') return;
+      await api(path + '/decide', 'POST', {
+        action: action === '拒绝' ? 'reject' : 'approve', scope: repeat ? 'session' : 'once',
+      });
     } finally {
       popupBusy = false;
     }
@@ -271,6 +322,7 @@ function activate(context) {
 <style nonce="${nonce}">${stylesheet}</style></head><body>
 <p class="error" role="status">${escape(error)}</p>
 <nav class="toolbar" aria-label="AgentGuard 操作">
+${button('启动本机助手', 'assistant')}
 ${button('配置连接', 'configure', '', 'secondary')}${button('切换空间', 'switch-space', '', 'secondary')}${button('刷新', 'refresh', '', 'quiet')}
 </nav>
 ${activeSpace ? '<p class="follow">当前空间 · ' + escape(activeSpace.name) + '</p>' : ''}
@@ -316,7 +368,8 @@ for (const id of ['session', 'custom']) {
   }
 
   function sessionOptions(current) {
-    const label = item => (item.conversation_title || '会话 ' + item.session_id.slice(-6)) + ' · ' + item.task_id;
+    const label = item => (item.conversation_title || (/^dsh-/.test(item.session_id) ? 'DSH' : '会话'))
+      + (/^workspace-/.test(item.task_id) ? '' : ' · ' + item.task_id);
     const counts = new Map();
     for (const item of sessions) counts.set(label(item), (counts.get(label(item)) ?? 0) + 1);
     const options = sessions.map(item => {
@@ -360,11 +413,38 @@ for (const id of ['session', 'custom']) {
     </article>`;
   }
 
+  const notices=new Map();
+  let noticeBusy=false, nextNotice=0;
+  async function checkNotices(){
+    if(noticeBusy||Date.now()<nextNotice)return;
+    noticeBusy=true;
+    const version=credentialVersion;
+    try{
+      const data=await api('/collaboration/notices');
+      if(disposed||version!==credentialVersion)return;
+      const labels={ask:'请求成果',delegate:'委托任务',review:'请求复核',confirm:'请求确认',reply:'回复请求',publish:'发布成果',correct:'更正交付',decline:'拒绝委托'};
+      const lines=[];
+      for(const e of data.items){
+        const key=version+'/'+e.room;
+        if(notices.get(key)===e.event)continue;
+        notices.set(key,e.event);
+        if(data.now-e.at>90||!Object.hasOwn(labels,e.action))continue;
+        lines.push(e.actor+' '+labels[e.action]+' · '+(e.actor==='CodeArts'?'DSH':'CodeArts')+' 可查看');
+      }
+      if(lines.length){
+        const answer=await vscode.window.showInformationMessage('AgentGuard 协作更新 · '+lines.join('，'),'打开协同中心');
+        if(answer==='打开协同中心'&&version===credentialVersion)await openConsole('collaboration');
+      }
+    }catch{/* Older Hubs can still serve approvals. */}
+    finally{noticeBusy=false;nextNotice=Date.now()+4500;}
+  }
+
   async function refresh() {
     if (busy || disposed) return;
     busy = true;
     try {
       if (!await context.secrets.get('agentguard.adminToken')) return;
+      void checkNotices();
       const pending = await api('/approvals/pending');
       approvals = pending.items;
       const now = Date.now() / 1000;
@@ -416,7 +496,8 @@ for (const id of ['session', 'custom']) {
       const listener = selected.webview.onDidReceiveMessage(async msg => {
         try {
           const { action, id, session } = msg;
-          if (action === 'configure') await configure();
+          if (action === 'assistant') await openAssistant();
+          else if (action === 'configure') await configure();
           else if (action === 'switch-space') await switchSpace();
           else if (action === 'refresh') await refresh();
           else if (action === 'copy-session' && id && id === selectedSession) {

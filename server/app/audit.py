@@ -1097,7 +1097,8 @@ class AuditStore:
                 await db.execute("DELETE FROM automation_boundaries WHERE task_id=?", (task_id,))
                 await db.execute("DELETE FROM preferences WHERE task_id=?", (task_id,))
                 for table in ('planning_records', 'planning_cases', 'verification_cases',
-                              'verification_audit', 'verification_profiles', 'verification_splits'):
+                              'verification_audit', 'verification_profiles', 'verification_splits',
+                              'verification_shadow_profiles', 'verification_recheck_streams'):
                     cur = await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,))
                     if await cur.fetchone():
                         await db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))

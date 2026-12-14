@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 
 const actions = { allow: '放行', ask: '询问', deny: '拦截' };
@@ -98,7 +99,7 @@ export function reviewPresetsPage(onError) {
       element('button', '应用到会话'));
     sessionForm.hidden = sessions.length === 0;
     sessionForm.addEventListener('submit', submission(async () => {
-      if (active.value === 'off' && !window.confirm('关闭当前会话的审核及操作审计？')) return undefined;
+      if (active.value === 'off' && !await askUser('关闭当前会话的审核及操作审计？')) return undefined;
       const result = await apiClient.put('/review-presets/sessions/' + encodeURIComponent(sessionSelect.value),
         { preset: active.value });
       if (result.ok) sessions.find(item => item.session_id === sessionSelect.value).preset = active.value;

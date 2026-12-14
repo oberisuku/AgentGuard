@@ -19,7 +19,9 @@
  */
 
 import os from 'node:os';
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { collaborationNotifier, watchCollaboration } from './collaboration.js';
 
 const runtimeId = randomUUID();
 
@@ -82,11 +84,22 @@ export const inject = ['tools'];
  */
 export function normalizeConfig(raw) {
   const cfg = raw ?? {};
+  const profile = process.env.AGENTGUARD_DSH_PROFILE
+    ? JSON.parse(readFileSync(process.env.AGENTGUARD_DSH_PROFILE,'utf8')) : null;
   const hubUrl = String(process.env.AGENTGUARD_DSH_WS?.trim()
     || (cfg.hubUrl ?? 'ws://127.0.0.1:8080/ws/agent'));
   if (!/^wss?:\/\//.test(hubUrl)) {
     throw new TypeError(`AgentGuard: hubUrl 必须是 ws:// 或 wss:// 开头，收到 ${hubUrl}`);
   }
+  if (profile && (!profile.token || typeof profile.token !== 'string'
+      || !/^https:\/\//.test(profile.origin) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(profile.origin)
+      || new URL(profile.origin).origin !== profile.origin
+      || hubUrl !== 'ws'+profile.origin.slice(4)+'/ws/agent'
+      || process.env.AGENTGUARD_HTTP !== profile.origin)) {
+    throw new TypeError('AgentGuard: DSH 接入配置与服务地址不一致');
+  }
+  // 助手按项目同时指定连接配置和根目录，避免沿用上次安装时固定的目录。
+  const launchRoot = process.env.AGENTGUARD_WORKSPACE?.trim() || undefined;
   const num = (v, fallback) => {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -115,7 +128,7 @@ export function normalizeConfig(raw) {
   return {
     hubUrl,
     // token 优先取配置，其次环境变量，最后 demo 默认值（生产务必换）
-    token: String(cfg.token ?? process.env.AGENTGUARD_TOKEN ?? 'dev-token-change-me'),
+    token: String(profile?.token ?? cfg.token ?? process.env.AGENTGUARD_TOKEN ?? 'dev-token-change-me'),
     agentName: String(cfg.agentName ?? 'dsh'),
     heartbeatMs: num(cfg.heartbeatMs, 10_000),
     reconnectMinMs: num(cfg.reconnectMinMs, 1_000),
@@ -139,7 +152,7 @@ export function normalizeConfig(raw) {
     workspaceRegistration: process.env.AGENTGUARD_DSH_MODE === 'spaces' || cfg.workspaceRegistration === true,
     // D-01：路径上下文身份（真实宿主/配置，不许写死）
     clientOs: normalizeClientOs(cfg.clientOs),
-    workspaceRoot: String(cfg.workspaceRoot ?? process.env.AGENTGUARD_WORKSPACE ?? process.cwd()),
+    workspaceRoot: String((profile ? launchRoot : undefined) ?? cfg.workspaceRoot ?? launchRoot ?? process.cwd()),
     host: String(cfg.host ?? `${os.hostname()}-dsh`),
     // B15（T09）：命令纳管**默认开**（用户已拍板）；显式 false 才关闭
     guardCommands: cfg.guardCommands !== false,
@@ -217,7 +230,8 @@ function makeNotifier(ctx, log) {
   return (msg) => {
     if (service && method) {
       try {
-        service[method]({ level: 'warn', source: 'agentguard', message: String(msg) });
+        Promise.resolve(service[method]({ level: 'warn', source: 'agentguard', message: String(msg) }))
+          .catch(() => log('warn', '宿主通知未送达'));
       } catch {
         /* 宿主通知失败不能影响工具调用 */
       }
@@ -411,6 +425,10 @@ export function apply(ctx, config) {
     const disposeBind = ctx.on('agent/created', ({ agent }) => {
       void startBinding(agent);
     });
+    const disposeTracking = ctx.on('agent/disposed', ({ agent }) => {
+      const sid = sessionIdOf(agent);
+      if (knownAgents.get(sid) === agent) knownAgents.delete(sid);
+    });
 
     // Hub 每次握手成功（首次 / 重连）都补一次绑定，避免"Hub 后启动 → 永远未绑定"
     const offReady = hub.on('ready', rebindAll);
@@ -426,7 +444,11 @@ export function apply(ctx, config) {
     for (const a of live) void startBinding(a);
     if (live.length > 0) log('info', `[agentguard] 已为 ${live.length} 个既有会话补发起绑定`);
 
+    const checkCollaboration = process.env.AGENTGUARD_DSH_COLLAB === '1'
+      ? collaborationNotifier(rest, runtimeId, makeNotifier(ctx, log),
+          (agent, sid) => knownAgents.get(sid) === agent && registeredSessions.has(sid)) : undefined;
     const intercept = installIntercept(ctx, hub, rest, {
+      checkCollaboration,
       logger: log,
       sessionIdOf,
       ensureBoundOf: ensureBound,
@@ -471,13 +493,16 @@ export function apply(ctx, config) {
       + ` rollbackRestore=${cfg.rollbackRestore ? 'on' : 'off'}`
       + `（requireTrigger=${cfg.rollbackRequireTrigger ? 'on' : 'off'}）`,
     );
+    const stopWatching = watchCollaboration(checkCollaboration, () => knownAgents.values(), sessionIdOf);
     return () => {
+      stopWatching();
       log('info', '[agentguard] 插件卸载中');
       instructionHandler = null;
       intercept.dispose();
       rollback.dispose();
       commandPolicy.stop();
       if (typeof disposeBind === 'function') disposeBind();
+      if (typeof disposeTracking === 'function') disposeTracking();
       if (typeof offReady === 'function') offReady();
       if (typeof offReadyPolicy === 'function') offReadyPolicy();
       observability.dispose();

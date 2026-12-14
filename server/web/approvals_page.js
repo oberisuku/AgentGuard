@@ -19,11 +19,15 @@ export function approvalPage({ list, status, heading, onError }) {
   function card(item, context, canDecide, focus, currentGeneration) {
     const id = encodeURIComponent(item.approval_id);
     const element = make('article', '', 'panel approval-card');
-    element.append(make('h2', auditTitle(item, context)),
-      make('p', auditOperation(item, context)),
+    const badge = make('span',states[item.state] ?? item.state,'chip');
+    element.append(badge,make('h2', auditTitle(item, context)),
+      make('p', auditOperation(item, context),'target-path'),
       make('p', `${states[item.state] ?? item.state} · 发起于 ${auditTime(item.created_at)}`, 'approval-meta'),
-      make('p', `审批原因 · ${auditReason(item)}`),
+      make('p', `审批原因 · ${auditReason(item)}`));
+    const meta=make('details','');
+    meta.append(make('summary','技术详情'),
       make('p', `任务 ${item.task_id} · 会话 ID ${item.session_id} · 审批 #${item.approval_id}`, 'approval-meta'));
+    element.append(meta);
     if (item.state === 'Approved' && item.scope) {
       const scopes = { once: '仅本次', session: '当前会话', task: '当前任务', long: '长期' };
       element.append(make('p', `批准范围 · ${scopes[item.scope] ?? item.scope}`, 'approval-meta'));
@@ -44,16 +48,24 @@ export function approvalPage({ list, status, heading, onError }) {
     const actions = make('div', '', 'approval-actions');
     const approve = make('button', '批准一次');
     const reject = make('button', '拒绝', 'secondary');
+    const note = make('span','仅授权当前操作，不会改变后续权限。','approval-meta');
+    const repeat=make('button','本会话允许重复写入此文件','secondary');
     actions.append(approve, reject);
+    if(item.target_type==='file' && item.operation==='write') {
+      repeat.onclick=()=>void decide('approve','session');
+      actions.append(repeat);
+      note.textContent='会话授权只适用于此文件的同类写入。';
+    }
+    actions.append(note);
     element.append(actions);
-    const decide = async (action) => {
-      approve.disabled = reject.disabled = true;
-      const result = await apiClient.post(`/approvals/${id}/decide`, { action, scope: 'once' });
+    const decide = async (action,scope="once") => {
+      repeat.disabled = approve.disabled = reject.disabled = true;
+      const result = await apiClient.post(`/approvals/${id}/decide`, { action, scope });
       if (generation !== currentGeneration) return;
       if (!result.ok) {
         onError(result.error.message);
         if (result.error.status !== 409 && result.error.status !== 410) {
-          approve.disabled = reject.disabled = false;
+          repeat.disabled = approve.disabled = reject.disabled = false;
           return;
         }
       }

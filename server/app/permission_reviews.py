@@ -180,11 +180,14 @@ async def request_approval(store, event, task_id, command=None, *, event_id=None
                 return await _approval_response(db, existing["id"], existing["expires_at"], event_id)
             expires = now + APPROVAL_TTL_SECONDS
             target = 'tool:' + command.tool
+            reason = command.basis
+            if event.payload.get('command_purpose') == 'test':
+                reason += ' · 提示：客户端识别为测试命令，脚本内容及影响未核实。'
             cursor = await db.execute(
                 'INSERT INTO approvals(session_id,task_id,agent,tool,request_digest,call_id,principal,'
                 'path,path_canonical,operation,client_os,target_type,command_basis,has_digest,created_at,expires_at) '
                 "VALUES(?,?,?,?,?,?,?,?,?,'execute','any','tool',?,?,?,?)",
-                (*key, binding['principal'], target, target, command.basis, int(has_digest), now, expires),
+                (*key, binding['principal'], target, target, reason, int(has_digest), now, expires),
             )
             return await _approval_response(db, cursor.lastrowid, expires, event_id)
         try:

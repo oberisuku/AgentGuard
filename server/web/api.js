@@ -1,7 +1,14 @@
 const tokenKey = 'agentguard.token';
 const memberKey = 'agentguard.member';
 const messages = {
+  E_DELIVERY_CHANGED: '文件或交付记录已变化，请重新核对后再验收。',
+  E_DELIVERY_EVIDENCE: '无法读取交付文件，请核对 CodeArts 连接、文件大小及编码。',
+  E_DELIVERY_READ: '当前会话没有读取交付文件的权限。',
+  E_DELIVERY_CONTRACT: '已有新的契约版本，请重新选择。',
+  E_DELIVERY_HOST_REQUIRED: '本次任务需要 CodeArts 从指定会话提交成果。',
+  E_SHADOW_PROFILE: '找不到此任务的对照版本，或影响等级与契约不一致。',
   E_VERIFY_REQUIRED: '当前成果仍有待核实事实或责任人决定，请先完成证据核验。',
+  E_REPAIR_REQUIRED: '当前版本的独立复验未通过，请核对差异或选择已生成的修订版。',
   E_VERIFY_SESSION: '请提供属于此任务的有效宿主会话。',
   E_VERIFY_BUDGET: '本次补证预算已用尽，请交由责任人核实或修订契约。',
   E_VERIFY_CHANGED: '证据在处理期间发生变化，请刷新后重新核对。',
@@ -73,7 +80,7 @@ function failed(status, code, message) {
   return { ok: false, error: { status, code, message } };
 }
 
-async function request(method, path, { query, body, idempotencyKey } = {}) {
+async function request(method, path, { query, body, idempotencyKey, signal } = {}) {
   const url = new URL(path, location.origin);
   if (url.origin !== location.origin) throw new TypeError('API 请求必须同源。');
   for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
@@ -88,7 +95,7 @@ async function request(method, path, { query, body, idempotencyKey } = {}) {
 
   let response;
   try {
-    response = await fetch(url, { method, headers, body: JSON.stringify(body), redirect: 'error' });
+    response = await fetch(url, { method, headers, body: JSON.stringify(body), redirect: 'error', signal });
   } catch {
     return failed(0, 'NETWORK_ERROR', '无法连接 Hub，请稍后重试。');
   }
@@ -104,6 +111,9 @@ async function request(method, path, { query, body, idempotencyKey } = {}) {
     }
     return failed(401, code, '访问令牌无效或已失效，请重新登录。');
   }
+  if (code === 'E_RECOVERY_REVIEW' && typeof data?.detail?.message === 'string') {
+    return failed(response.status, code, data.detail.message);
+  }
   const message = Object.hasOwn(messages, code) ? messages[code] : null;
   return failed(response.status, code, message ?? (
     response.status === 403 ? '当前凭证无权执行此操作。' : '请求失败，请稍后重试。'
@@ -116,7 +126,7 @@ export const apiClient = {
     else sessionStorage.removeItem(memberKey);
   },
   setToken: (token) => token === null ? sessionToken.clear() : sessionToken.set(token),
-  get: (path, query) => request('GET', path, { query }),
+  get: (path, query, signal) => request('GET', path, { query, signal }),
   post: (path, body, idempotencyKey) => request('POST', path, { body, idempotencyKey }),
   put: (path, body) => request('PUT', path, { body }),
   delete: (path) => request('DELETE', path),

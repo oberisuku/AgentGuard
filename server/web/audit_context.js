@@ -27,6 +27,7 @@ export function auditReason(item) {
   const basis = item.reason ?? '';
   if (item.target_type !== 'tool') return basis || '拒绝依据不完整，需复核。';
   const match = /^readonly_task_command_action \((.*)\)$/.exec(basis);
+  if(basis.includes(' · 提示：'))return basis.split(' · 提示：')[1]+' 请在发起方核对命令和执行目录。';
   const risk = match ? match[1] : basis;
   const descriptions = {
     unknown_action: '命令风险无法从已识别的特征确定，需要人工确认。',

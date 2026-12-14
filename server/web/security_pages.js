@@ -1,3 +1,4 @@
+import { askUser } from './dialog.js';
 import { apiClient } from './api.js';
 
 const labels = {
@@ -102,6 +103,17 @@ function showOperation(parent, item) {
   const title = [label(item.reconciliation.conclusion), target, item.at ? time(item.at) : null]
     .filter(Boolean).join(' · ');
   const card = details(parent, title);
+  card.classList.add('evidence');
+  const strip = el('div','','steps');
+  for (const [title, result] of [['观测',item.observation.present?'已记录':'缺失'],['许可',item.permission.present?label(item.permission.decision):'未记录'],['执行结果',label(item.execution.state??'unknown')]]) {
+    const step = el('div');
+    step.append(el('span', title), el('strong',result));
+    if (['失败','冲突','拒绝','目标不一致'].includes(result)) step.className='bad';
+    else if (['成功','放行','已记录'].includes(result)) step.className='good';
+    strip.append(step);
+  }
+  card.prepend(strip);
+  card.prepend(card.querySelector('summary'));
   facts(card, [['会话标题', item.conversation_title], ['会话 ID', item.session_id],
     ['操作 ID', item.operation_id], ['目标一致性', label(item.target_consistency)],
     ['许可重试次数', item.retry_count]]);
@@ -202,9 +214,9 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
       const option = el('label');
       option.append(checkbox, document.createTextNode(name));
       options.push([checkbox, item.operation_id]);
-      row.append(option, button(item.restore_action === 'remove' ? '移除本次新建文件' : '恢复到本次写入前', () => {
+      row.append(option, button(item.restore_action === 'remove' ? '移除本次新建文件' : '恢复到本次写入前', async () => {
         const action = item.restore_action === 'remove' ? '恢复为不存在，将删除本次新建的文件' : '恢复到本次写入前';
-        if (window.confirm(`将 ${item.affected_file} ${action}？会撤销 ${item.operation_count} 次连续写入。`)) {
+        if (await askUser(`将 ${item.affected_file} ${action}？会撤销 ${item.operation_count} 次连续写入。`)) {
           return run({ mode: 'file_chain', operation_id: item.operation_id });
         }
       }));
@@ -217,11 +229,11 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
     const note = item.not_rollbackable_reason ?? `将撤销 ${item.operation_count} 次连续写入，提交时由宿主核对当前文件。`;
     card.insertBefore(el('p', note, 'approval-meta'), audit);
   }
-  if (canWrite && options.length) card.append(button('回滚勾选的操作', () => {
+  if (canWrite && options.length) card.append(button('回滚勾选的操作', async () => {
     const operation_ids = [...new Set(options.filter(([box]) => box.checked).map(([, id]) => id))];
     if (!operation_ids.length) { status.textContent = '请先勾选操作。'; return; }
     const removes = result.items.some(item => operation_ids.includes(item.operation_id) && item.restore_action === 'remove');
-    if (window.confirm(`回滚勾选的 ${operation_ids.length} 项操作？${removes ? '包含将新建文件删除、恢复为不存在。' : ''}`)) {
+    if (await askUser(`回滚勾选的 ${operation_ids.length} 项操作？${removes ? '包含将新建文件删除、恢复为不存在。' : ''}`)) {
       return run({ mode: 'selected', operation_ids });
     }
   }));
@@ -229,7 +241,7 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
     const advanced = details(card, '整会话全部回滚（危险操作）');
     advanced.append(button('请求确认', async () => {
       const challenge = await request(apiClient.post(`${path}/rollback-confirmation`));
-      if (challenge && window.confirm(`确认回滚本会话的全部文件改动？本次计划包含 ${challenge.operation_count} 条写入记录，其中 ${challenge.remove_file_count ?? 0} 个新建文件将删除并恢复为不存在。`)) {
+      if (challenge && await askUser(`确认回滚本会话的全部文件改动？本次计划包含 ${challenge.operation_count} 条写入记录，其中 ${challenge.remove_file_count ?? 0} 个新建文件将删除并恢复为不存在。`)) {
         await run({ mode: 'session_all', confirm_token: challenge.confirm_token });
       }
     }));
@@ -246,6 +258,7 @@ async function showAlerts(parent, sid, request, range, cursor, focusAlert) {
   if (!page.items.length) parent.append(el('p', '没有语义告警。'));
   for (const item of page.items) {
     const card = details(parent, `${label(item.judge_status)} · ${label(item.risk_type)} · ${label(item.disposition)}`);
+    card.classList.add('alert-detail');
     const body = el('div');
     const path = `/alerts/${item.alert_id}`;
     async function load() {
@@ -295,7 +308,10 @@ export function securityPage(name, onError) {
       const focusAlert = route.get('alert_id');
       const submit = el('button', name === 'integrity' ? '校验' : '查询');
       const output = el('div');
+      input.placeholder = required ? '输入会话 ID' : '留空查询所有可见会话';
       query.append(sessionField);
+      if (name === 'operations') root.append(el('p','展开记录，分别核对观测、许可和执行回执。批准一次不代表宿主已执行成功。','helper'));
+      if (name === 'rollbacks') root.append(el('p','查询候选不会写入文件。请先核对受影响的文件及连续改动范围。','helper'));
       const rangeFields = {};
       if (name === 'alerts') {
         root.append(el('p', '语义检测仅生成告警，许可裁决与执行流程照常运行。'));
