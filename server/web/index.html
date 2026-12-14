@@ -30,11 +30,253 @@
   <main>
     <p id="notice" class="notice" role="alert" hidden></p>
     <section id="ag-site" hidden>
-<header class="ag-top"><div class="ag-shell"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><nav aria-label="产品导航"><a href="#/home">产品概览</a><a href="#/story">交互演示</a><a href="#/guide">接入指南</a></nav><a class="ag-cta ag-entry" href="#/login"><span>登录控制台</span><svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a></div></header>
+<header class="ag-top"><div class="ag-shell"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><nav aria-label="产品导航"><a href="#/home">产品概览</a><a href="#/story">交互演示</a><a href="#/recovery">恢复演示</a><a href="#/guide">接入指南</a></nav><a class="ag-cta ag-entry" href="#/login"><span>登录控制台</span><svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a></div></header>
 <div class="ag-shell ag-hero"><div class="ag-pitch"><div class="ag-eyebrow"><i></i> AI 编码智能体安全平台</div><h1>让 AI 写代码，<br>由你批准改动<span>。</span></h1><p>在 CodeArts 写入文件前审查请求，执行后核对结果。<br class="ag-wide">需要撤销时，先确认文件有没有被同事改过。</p><div class="ag-actions"><a class="ag-cta ag-hot ag-tour" href="./tour.html#/">体验控制台 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a><a class="ag-cta ag-ghost" href="#/story"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><path d="M5 3.7v12.6q0 1.1 1 .55l10-6.25q.9-.6 0-1.2L6 3.15q-1-.55-1 .55Z"/></svg> 试一次审批</a></div><div class="ag-meta">免登录体验使用本地示例，不会改动真实文件。</div></div>
 <div id="ag-object"><div id="ag-orbit"></div><span class="ag-coordinate">FIG. 01 &nbsp; / &nbsp; GUARD STACK</span><button class="ag-spin" type="button" aria-label="暂停动效" aria-pressed="false">Ⅱ</button></div></div>
 <div class="ag-shell ag-layers" aria-label="切换主视觉层级"><button type="button" data-layer="0" aria-pressed="true"><em>01</em><span><strong>操作审批</strong><small>写入前，确认文件与权限范围。</small></span><b>↗</b></button><button type="button" data-layer="1" aria-pressed="false"><em>02</em><span><strong>执行回执</strong><small>将批准记录与实际执行结果分开。</small></span><b>↗</b></button><button type="button" data-layer="2" aria-pressed="false"><em>03</em><span><strong>版本恢复</strong><small>发现后续修改时，暂停回滚。</small></span><b>↗</b></button></div>
-<section class="ag-shell ag-story" id="ag-story"><div><div class="ag-eyebrow"><i></i> 交互演示</div><h2>批准之后，<br>文件真的改了吗？</h2><p>订单页的金额校验需要修复。智能体申请写入一个文件，你可以拒绝，也可以批准一次，再看编辑器返回什么。</p><a class="ag-text ag-tour" href="./tour.html#/">打开示例工作区 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a></div><div class="ag-case"><div class="ag-caption"><strong>CodeArts</strong><span>本地模拟 · 不执行写入</span></div><div class="ag-file">src/checkout/amount.ts</div><div class="ag-code"><div><span>12</span>− &nbsp;if (amount &lt; 0) return false;</div><div><span>12</span>+ &nbsp;if (amount &lt;= 0) return false;</div></div><div id="ag-decision" aria-live="polite"></div></div></section>
+<section class="ag-shell ag-story" id="ag-story"><div><div class="ag-eyebrow"><i></i> 交互演示</div><h2>批准之后，<br>文件真的改了吗？</h2><p>订单页的金额校验需要修复。智能体申请写入一个文件，你可以拒绝，也可以批准一次，再看编辑器返回什么。</p><a class="ag-text ag-tour" href="./tour.html#/">打开示例工作区 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a><br><a class="ag-text" href="#/recovery">试试恢复月报和补货单 ↓</a></div><div class="ag-case"><div class="ag-caption"><strong>CodeArts</strong><span>本地模拟 · 不执行写入</span></div><div class="ag-file">src/checkout/amount.ts</div><div class="ag-code"><div><span>12</span>− &nbsp;if (amount &lt; 0) return false;</div><div><span>12</span>+ &nbsp;if (amount &lt;= 0) return false;</div></div><div id="ag-decision" aria-live="polite"></div></div></section>
+<section class="ag-shell ag-story" id="ag-ledger" hidden>
+  <div>
+    <div class="ag-eyebrow"><i></i> 月末补货 · 单据核对</div>
+    <h2>门店补报了销量，<br>旧单还能用吗？</h2>
+    <p>按当月销量扣除库存。载入门店补报，或下载样表改好后上传核对。</p>
+    <div class="ledger-files">
+      <div>
+        <a href="/demo/recovery?file=sales" download>销量样表 ↓</a>
+        <span id="ledger-sales-name">渠道销量.csv</span>
+        <label>换销量表<input id="ledger-sales" type="file" accept=".csv,text/csv" aria-label="换销量表"></label>
+      </div>
+      <div>
+        <a href="/demo/recovery?file=order" download>补货原单 ↓</a>
+        <span id="ledger-order-name">补货原单.csv</span>
+        <label>换补货单<input id="ledger-order" type="file" accept=".csv,text/csv" aria-label="换补货单"></label>
+      </div>
+    </div>
+    <div class="ledger-note">UTF-8 CSV · 每份最多 8 KiB · 提交到 Hub 核对，不保存文件</div>
+    <div class="ag-actions">
+      <button type="button" class="ag-cta ag-hot" id="ledger-check">载入门店补报</button>
+      <button type="button" class="ag-cta ag-ghost" id="ledger-reset">恢复原单</button>
+    </div>
+    <a id="ledger-offline" class="ag-text" href="./tour.html#/recovery" hidden>打开离线示例 →</a>
+  </div>
+  <div class="ag-case" id="ledger-card" aria-live="polite">
+    <div class="ag-caption"><strong>补货单核对</strong><span id="ledger-version">等待 Hub 核对</span></div>
+    <div id="ledger-status" role="status">正在读取样表…</div>
+    <div id="ledger-report" hidden>
+      <div class="ledger-line ledger-head"><span>销售月报</span><span>原销量</span><span>现销量</span><span>处理</span></div>
+      <div id="ledger-totals"></div>
+      <div class="ledger-line ledger-head"><span>补货单</span><span>单上数量</span><span>应补数量</span><span>差额</span></div>
+      <div id="ledger-quantities"></div>
+      <div id="ledger-reason"></div>
+      <div id="ledger-links">
+        <button type="button" class="ag-text" id="ledger-download">下载补货单 ↓</button>
+        <button type="button" class="ag-text" id="ledger-bundle">下载核对包 ↓</button>
+      </div>
+      <div class="ledger-note" id="ledger-help">换入下载的补货单，可再次核对差额。</div>
+    </div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-recovery" hidden>
+  <div>
+    <div class="ag-eyebrow"><i></i> 销售与补货</div>
+    <h2>销量改了，<br>补货单怎么变？</h2>
+    <p>按本月销量备货，扣除现有库存。试着改一下门店销量。</p>
+    <div class="flow-fields">
+      <label>产品 A · 门店销量<input id="flow-a" type="text" inputmode="numeric" autocomplete="off" value="100" aria-describedby="flow-status"></label>
+      <label>产品 B · 门店销量<input id="flow-b" type="text" inputmode="numeric" autocomplete="off" value="200" aria-describedby="flow-status"></label>
+    </div>
+    <div id="flow-status" role="status"></div>
+    <div class="ag-actions">
+      <button type="button" class="ag-cta ag-hot" id="flow-action">模拟销量变化</button>
+      <button type="button" class="ag-cta ag-ghost" id="flow-reset">重置</button>
+    </div>
+    <a class="ag-text" href="#/fields">试试缺少数据时的处理 ↓</a>
+    <a id="flow-online" class="ag-text" href="./index.html#/recovery" hidden>连接 Hub 核对 CSV →</a>
+  </div>
+  <div class="ag-case" id="flow-results">
+    <div class="ag-caption"><strong id="flow-version"></strong><span>本地示例 · 单位为件</span></div>
+    <div class="flow-row flow-head"><span>项目</span><span>原值</span><span id="flow-new">当前</span><span>状态</span></div>
+    <div id="flow-report"><div class="flow-title"><strong>销售月报</strong><span>含线上销量 A 20 · B 30</span></div></div>
+    <div id="flow-plan"><div class="flow-title"><strong>补货单</strong><span>现有库存 A 40 · B 80</span></div></div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-fields">
+  <div>
+    <div class="ag-eyebrow"><i></i> 源表核对</div>
+    <h2>源表变了，<br>哪些步骤要重做？</h2>
+    <p>只改负责人、改金额或删除金额列，看看销售合计能否沿用。</p>
+    <div class="ag-actions" id="ag-recovery-options" role="group" aria-label="选择源表变化"></div>
+    <a class="ag-text" href="#/shadow">比较两种重算方案 ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong>sales.csv</strong><span>示例回放</span></div>
+    <div class="ag-file">产品，负责人，金额（万元）</div>
+    <div class="ag-code"><div id="ag-old-row"></div><div id="ag-new-row"></div></div>
+    <div class="ag-file" id="ag-recovery-result" aria-live="polite" aria-atomic="true"></div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-shadow">
+  <div>
+    <div class="ag-eyebrow"><i></i> 核验决策对照</div>
+    <h2>同样的改动，<br>何时值得全部重算？</h2>
+    <p>仍然只改产品 A 的负责人。局部重算能保留部分结果，但若遗漏一处错误的代价提高，哪种做法更合算？切换损失设定，比较两种方案。</p>
+    <div class="ag-actions" id="ag-shadow-options" role="group" aria-label="选择错误损失和样本规模"></div>
+    <a class="ag-text" href="#/experiments">查看三组对照实验 ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong>预期损失对照</strong><span>合成数据 · Hub 计算回放</span></div>
+    <div class="ag-file" id="ag-shadow-result" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">当前规则沿用局部重算。建议只作对照，旧版报告仍暂停验收。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-experiments">
+  <div>
+    <div class="ag-eyebrow"><i></i> 鲁棒性对照实验</div>
+    <h2>相同的扰动，<br>三种策略如何应对？</h2>
+    <p id="ag-experiment-note"></p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-scenario" aria-label="选择实验场景"></select>
+      <button type="button" class="ag-cta ag-hot" id="ag-next-trial">下个场景</button>
+    </div>
+    <a class="ag-text" href="#/recheck">如果第一次就算错了呢？ ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-trial-title"></strong><span>合成任务 · 离线实测</span></div>
+    <div id="ag-trial-results" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">成本按补证次数和重算项数合计。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-recheck">
+  <div>
+    <div class="ag-eyebrow"><i></i> 自适应复验</div>
+    <h2>预算有限，<br>先复验哪一项？</h2>
+    <p>四家分部上报 16 项费用。初次合计可能少算，缓存与摘要却完全一致。每核算 8 条原始明细用掉 1 个单位。</p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-batch" aria-label="选择初算错误场景"></select>
+      <select class="ag-entry" id="ag-budget" aria-label="每个任务的复验预算"></select>
+    </div>
+    <p id="ag-batch-note"></p>
+    <div class="ag-actions">
+      <button type="button" class="ag-cta ag-hot" id="ag-verify-step">下一步</button>
+      <span id="ag-verify-count"></span>
+    </div>
+    <p id="ag-verify-reason" aria-live="polite"></p>
+    <a class="ag-text" href="#/drift">历史规律失效后，如何调整？ ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-budget-title"></strong><span>合成任务 · 离线实测</span></div>
+    <div id="ag-budget-results" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">发现率按错误节点统计。传播率表示原本有错的任务中，复验后仍有错误进入报表的比例。无对应样本时显示“—”。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-drift">
+  <div>
+    <div class="ag-eyebrow"><i></i> 风险变化</div>
+    <h2>历史规律反转，<br>还该相信经验吗？</h2>
+    <p id="ag-drift-intro"></p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-drift-stream" aria-label="任务序列">
+        <option value="reversal">反转后恢复</option>
+        <option value="stable">始终稳定</option>
+      </select>
+      <select class="ag-entry" id="ag-drift-phase" aria-label="查看任务阶段"></select>
+    </div>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-drift-budget" aria-label="每份任务复验预算"></select>
+      <select class="ag-entry" id="ag-drift-ratio" aria-label="切换所需证据倍数"></select>
+    </div>
+    <p id="ag-drift-state" aria-live="polite"></p>
+    <div class="ag-actions">
+      <button type="button" class="ag-cta ag-hot" id="ag-drift-next">下一阶段</button>
+      <span id="ag-drift-coverage"></span>
+    </div>
+    <a class="ag-text" href="#/ablation">换一类任务，哪些机制仍然有效？ ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-drift-title"></strong><span>合成任务 · 离线实测</span></div>
+    <div id="ag-drift-results" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">保护期间合并来源统计，继续用同批复验结果调整优先级。证据倍数越高，切换所需的证据越强。传播按原先算错且最终仍有报表错误的任务计。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-ablation">
+  <div>
+    <div class="ag-eyebrow"><i></i> 机制对比</div>
+    <h2>少一项机制，<br>结果会变多少？</h2>
+    <p id="ag-ablation-intro"></p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-ablation-work" aria-label="报表类型">
+        <option value="all">全部任务</option>
+        <option value="inventory">库存估值</option>
+        <option value="latency">响应时延</option>
+        <option value="energy">用电统计</option>
+      </select>
+      <select class="ag-entry" id="ag-ablation-budget" aria-label="每份报表复验项数"></select>
+    </div>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-ablation-arm" aria-label="对照组关闭的机制">
+        <option value="no_impact">关闭影响量排序</option>
+        <option value="no_feedback">关闭批内反馈</option>
+        <option value="no_drift">关闭漂移保护</option>
+        <option value="no_reuse">关闭缓存复用</option>
+        <option value="no_repair">关闭局部修订</option>
+      </select>
+    </div>
+    <p id="ag-ablation-note"></p>
+    <p id="ag-ablation-pairs" aria-live="polite"></p>
+    <a class="ag-text" href="#/successors">这份报表还会影响哪些任务？ ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-ablation-title"></strong><span>合成任务 · 离线实测</span></div>
+    <div id="ag-ablation-results" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">每份含 16 个原始指标和 5 个下游汇总格。21 格都正确才算全对。重算只统计恢复阶段重新计算的原始指标，独立复验和修订另计。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-successors">
+  <div>
+    <div class="ag-eyebrow"><i></i> 后续任务影响</div>
+    <h2>一项误差，<br>会传到哪一步？</h2>
+    <p id="ag-successors-intro"></p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-successors-work" aria-label="选择后续任务链">
+        <option value="all">全部任务链</option>
+        <option value="inventory">库存与补货</option>
+        <option value="latency">时延与扩容</option>
+        <option value="energy">用电与调度</option>
+      </select>
+      <select class="ag-entry" id="ag-successors-budget" aria-label="每份报表独立复验的项数"></select>
+    </div>
+    <p id="ag-successors-pairs" aria-live="polite"></p>
+    <p>每份报表供 4 个分部任务、2 个区域任务和 1 个总计划使用。同一任务经多条路径受影响，只计一次。</p>
+    <a class="ag-text" href="#/lineage">如何发现这些依赖？ ↓</a>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-successors-title"></strong><span>合成任务 · 离线实测</span></div>
+    <div id="ag-successors-results" aria-live="polite" aria-atomic="true"></div>
+    <div class="ag-file">“受影响”表示任务直接读到错误数值，或依赖受影响的上游任务。实际业务结果是否出错还取决于后续处理。</div>
+  </div>
+</section>
+<section class="ag-shell ag-story" id="ag-lineage">
+  <div>
+    <div class="ag-eyebrow"><i></i> 任务依赖</div>
+    <h2>只有一次复验，<br>该先查哪一项？</h2>
+    <p>门店日报列出合计与最低单价。合计影响当期汇总，最低单价进入区域报价，区域报价又用于采购计划。切换历史证据，观察本次复验顺序。</p>
+    <div class="ag-actions">
+      <select class="ag-entry" id="ag-lineage-mode" aria-label="后续任务使用证据">
+        <option value="observed">版本与取证一致</option>
+        <option value="unverified">缺少使用记录</option>
+        <option value="version_changed">资源版本已变</option>
+        <option value="content_only">内容相同的副本</option>
+        <option value="semantic">仅业务语义相关</option>
+      </select>
+    </div>
+    <p id="ag-lineage-why" aria-live="polite"></p>
+  </div>
+  <div class="ag-case">
+    <div class="ag-caption"><strong id="ag-lineage-choice"></strong><span>合成证据 · 离线回放</span></div>
+    <div class="ag-file" id="ag-lineage-chain"></div>
+    <div class="ag-file" id="ag-lineage-count"></div>
+  </div>
+</section>
 <section class="ag-shell ag-guide" id="ag-guide"><div class="ag-eyebrow"><i></i> 开始使用</div><h2>连接团队工作区</h2><details open><summary>我第一次来，怎样体验？</summary><p>选择「体验控制台」即可操作示例数据。打开操作审批，核对变更目标；然后在操作账本查看不同写入的实际结果。退出后再进入即可重置。</p></details><details><summary>如何登录现有工作区？</summary><p>向空间管理员申请个人 Web 令牌，打开团队部署的控制台后选择「登录控制台」。网页令牌和执行端令牌不能混用。离线体验版不接受真实凭证。</p></details><details><summary>怎样接入 CodeArts？</summary><p>由管理员配置团队的 Hub，安装项目提供的 Hook 和 IDE 侧栏，只在执行端配置专用凭证。登记工作区后，到网页确认目录，再用测试文件发起一次写入申请。</p></details><details><summary>模型服务不可用，会影响审批吗？</summary><p>语义告警和操作授权分开处理。模型超时时，后台改用内置规则，并记录判断来源。能否执行仍取决于任务权限、策略和人工决定。</p></details></section>
 <footer class="ag-shell ag-foot"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><a href="#/home">返回顶部 ↑</a></footer></section>
 <section id="login" hidden><div class="ag-sign"><div class="ag-signhead"><a class="ag-brand" href="#/home" aria-label="AgentGuard 首页"><svg width="34" height="34" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M2 36 20 5h8L10 36zM32 12l14 24H35L26.5 21zM17 36l6-10 6 10-6 7z" fill="#ff743d"/></svg>AgentGuard</a><a href="#/home">← 返回首页</a></div><form id="login-form"><div class="ag-eyebrow"><i></i> 团队工作区</div><h1>登录控制台</h1><p id="ag-instruction">使用管理员为你签发的网页令牌。</p><label for="token">Web 令牌</label><div class="ag-secret"><input id="token" type="password" spellcheck="false" autocomplete="off" required placeholder="输入网页令牌" aria-describedby="ag-instruction"><button id="ag-see" type="button" aria-pressed="false">显示</button></div><div id="ag-login-error"></div><button type="submit" id="ag-submit">进入工作台 <svg class="ag-arr" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button><details><summary>没有令牌或令牌已失效？</summary><p>请联系空间管理员申请新的 Web 令牌。IDE 使用的执行令牌不能用于网页登录。</p></details><a class="ag-tour ag-text" href="./tour.html#/"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><path d="M5 3.7v12.6q0 1.1 1 .55l10-6.25q.9-.6 0-1.2L6 3.15q-1-.55-1 .55Z"/></svg> 免登录体验示例空间</a></form><small>AgentGuard &nbsp; / &nbsp; 仅限获授权的空间成员</small></div><div class="ag-poster"><div id="ag-orbit-login"></div><strong>一次批准，一笔记录。</strong><p>审批决定和编辑器回执，在同一笔操作里核对。</p></div></section>

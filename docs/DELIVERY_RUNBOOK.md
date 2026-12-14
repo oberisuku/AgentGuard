@@ -30,11 +30,11 @@ $spaceResult = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/space/bootstrap' -M
 node tools/verify-release.mjs --full --repeat
 ```
 
-该命令构建 Hook，执行 12 项 Hook 回归、IDE/网页替身、DSH 回归及命令一致性矩阵，重复两轮 DSH 生命周期、CodeArts/DSH 真实适配器回环联调和空间资源版本联调，再执行组织空间 API 演练和服务端全量 pytest。所有需要 Hub 的检查均启动专用本机服务，不连接默认 8080 上的现有服务，不调用云模型。Windows 退出时清理所启动的进程树和临时目录。
+该命令构建 Hook，执行 12 项 Hook 回归、IDE/网页替身、提醒频率/隔离与导出脱敏检查，运行一次 Demo 自动导出，执行 DSH 回归及命令一致性矩阵，重复两轮 DSH 生命周期、CodeArts/DSH 真实适配器回环联调和空间资源版本联调，再执行组织空间 API 演练和服务端全量 pytest。所有需要 Hub 的检查均启动专用本机服务，不连接默认 8080 上的现有服务，不调用云模型。Windows 退出时清理所启动的进程树和临时目录。
 
 结果写入 `server/data/acceptance/<运行编号>/manifest.json`，包含执行时间、commit、代码树 SHA-256、Hook 构建哈希、检查结果及未完成的人工验收项。代码树包括已跟踪及未忽略的新代码/测试/工具，排除本机配置、运行数据、`output/` 和说明文档。没有 commit 的修改也以实际文件内容参与哈希。该记录证明所列自动检查；人工 IDE、ECS 和真实共享盘验收另行记录，`delivery_ready` 不由自动测试设置为通过。
 
-快速回归：省略 `--full`，服务端只运行本轮 MCP、部署边界与 T22-1 专项。`--repeat` 控制双端联调运行两轮。失败返回非零退出码，已完成的结果仍保留在 manifest；按失败检查对应的单项命令定位。
+快速回归：省略 `--full`，服务端只运行 MCP、部署边界、T22-1 与命令提醒专项。`--repeat` 控制双端联调运行两轮。失败返回非零退出码，已完成的结果仍保留在 manifest；按失败检查对应的单项命令定位。
 
 ## 3. 可视化演示
 
@@ -52,7 +52,19 @@ node tools/demo.mjs
 | 任务规划 | 实际源文件补证、成果版本变化使旧人工决定失效。 |
 | 完整性/告警 | 正常会话对照 `demo-tamper-*` 隔离样本的不一致结果，无云模型时的规则降级。 |
 
-按 Ctrl+C 退出，关闭独立 Hub 并清理本次临时文件。演示适配器由脚本驱动，不能代替真实 CodeArts/DSH 界面验收。需要导出时，在退出前使用管理凭证读取 `/audit/<演示会话>`；默认返回脱敏记录。不要对生产数据库直接改值制造篡改，篡改检测的对照运行使用 `server/tests/test_restore_integrity.py` 的隔离库。
+进入 `DEMO_READY` 前自动导出一次审计摘要；按 Ctrl+C 正常退出前再次导出，随后关闭独立 Hub 并清理临时运行库。终端以 `DEMO_AUDIT_EXPORTED` 显示持久化目录，默认是 `server/data/demo-exports/demo-<时间>-<随机编号>/`，退出后仍保留且由 Git 忽略。两次导出分别保存，不覆盖旧文件。
+
+只生成演示数据与审计包、不等待界面操作：
+
+```powershell
+node tools/demo.mjs --export-only
+# 可指定导出父目录，默认不写 output/。
+node tools/demo.mjs --export-only --export-dir ./server/data/my-demo-exports
+```
+
+每包包含 `audit.json`（会话、任务、事件、裁决与脱敏依据）和 `manifest.json`（记录数、会话数、审计文件 SHA-256）。不导出数据库、payload、文件正文或命令参数；清除本次临时令牌、工作区绝对根路径及常见凭证模式。只读取本次隔离 loopback Hub 的指定演示会话，拒绝重定向、非本机会话来源和超出每会话 10000 条的导出；失败返回非零，不写成功清单。运行 `node tools/audit-export.test.mjs` 可复核脱敏、校验和及异常边界。
+
+演示适配器由脚本驱动，不能代替真实 CodeArts/DSH 界面验收。不要对生产数据库直接改值制造篡改，篡改检测的对照运行使用隔离样本库。
 
 ## 4. 受信操作员 MCP
 

@@ -64,10 +64,11 @@ def test_default_stdio_tools_are_read_only(monkeypatch):
     import importlib
     from app import mcp_server
     monkeypatch.setenv('AGENTGUARD_MCP_ALLOW_APPROVALS', '0')
+    monkeypatch.delenv('AGENTGUARD_MCP_ALLOW_DELIVERY', raising=False)
     module = importlib.reload(mcp_server)
     names = {tool.name for tool in run(module.mcp.list_tools())}
     assert {'audit', 'snapshots', 'report', 'list_pending'} <= names
-    assert not {'approve', 'deny'} & names
+    assert not {'approve', 'deny', 'submit_delivery', 'delivery_status'} & names
 
 
 def test_mcp_write_rejection_is_audited(tmp_path, monkeypatch):

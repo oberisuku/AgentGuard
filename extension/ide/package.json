@@ -6,13 +6,14 @@
   "version": "0.3.0",
   "engines": { "vscode": "^1.85.0" },
   "main": "./extension.cjs",
-  "files": ["extension.cjs", "codearts-session.cjs", "sidebar.css", "shield.svg"],
+  "files": ["extension.cjs", "codearts-session.cjs", "reminders.cjs", "sidebar.css", "shield.svg"],
   "activationEvents": ["onStartupFinished"],
   "capabilities": { "untrustedWorkspaces": { "supported": false } },
   "contributes": {
     "commands": [
       { "command": "agentguard.configure", "title": "AgentGuard: 配置 Hub 与管理凭证" },
-      { "command": "agentguard.openConsole", "title": "AgentGuard: 打开 Web 控制台" }
+      { "command": "agentguard.openConsole", "title": "AgentGuard: 打开 Web 控制台" },
+      { "command": "agentguard.showReminders", "title": "AgentGuard: 查看偏好与命令提醒记录" }
     ],
     "viewsContainers": { "activitybar": [{ "id": "agentguard", "title": "AgentGuard", "icon": "shield.svg" }] },
     "views": { "agentguard": [{ "type": "webview", "id": "agentguard.sidebar", "name": "审批与权限" }] },
@@ -21,5 +22,5 @@
       "properties": { "agentguard.hubUrl": { "type": "string", "scope": "machine", "default": "http://127.0.0.1:8080", "description": "当前 Hub 地址（machine 级，禁止工作区覆盖）。凭证通过 SecretStorage 单独保存并绑定到该 origin。" } }
     }
   },
-  "scripts": { "test": "node test.cjs" }
+  "scripts": { "test": "node test.cjs && node reminders.test.cjs" }
 }

@@ -5,6 +5,7 @@ const { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('
 const { homedir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { codeArtsSessionReader } = require('./codearts-session.cjs');
+const { createReminders, commandText } = require('./reminders.cjs');
 
 const stylesheet = readFileSync(join(__dirname, 'sidebar.css'), 'utf8');
 const actionLabels = { allow: '放行', ask: '询问', deny: '拦截' };
@@ -52,6 +53,8 @@ function activate(context) {
   let view, busy = false, disposed = false, popupBusy = false;
   let approvals = [], denials = [], sessions = [], config, selectedSession = '';
   let alertCount = 0, candidateCount = 0;
+  let preferenceItems = [], commandItems = [], reminderSummary = '', reminderError = '';
+  let reminderSession = '';
   let renderedState;
   let observedChat, manuallySelected = false;
   const viewedAt = new Map();
@@ -62,6 +65,25 @@ function activate(context) {
   let credentialVersion = 0;
   const settings = () => vscode.workspace.getConfiguration('agentguard');
   const address = () => hubUrl(settings().get('hubUrl', 'http://127.0.0.1:8080'));
+  const channel = vscode.window.createOutputChannel('AgentGuard 提醒');
+  context.subscriptions.push(channel);
+  const output = message => channel.appendLine(message);
+  output.show = () => channel.show(true);
+  const reminders = createReminders({ api, storage: context.globalState,
+    notify: (message, action) => vscode.window.showInformationMessage(message, action),
+    open: section => openConsole(section), output });
+
+  async function showReminders() {
+    const version = credentialVersion, session = selectedSession;
+    if (!session) { channel.show(true); return; }
+    const page = await api('/notifications?type=command&limit=100&session_id=' + encodeURIComponent(session));
+    if (disposed || version !== credentialVersion || session !== selectedSession) return;
+    channel.clear();
+    for (const item of preferenceItems) channel.appendLine('待处理偏好 · ' + (item.default_behavior === 'allow' ? '默认放行' : '默认拒绝') + ' · ' + item.target);
+    channel.appendLine('—— 当前会话命令历史（最近 100 条裁决/回执记录）——');
+    for (const item of (page.items || []).filter(item => item.agent === 'codearts')) channel.appendLine(commandText(item));
+    channel.show(true);
+  }
 
   async function api(path, method = 'GET', body) {
     const version = credentialVersion;
@@ -91,7 +113,10 @@ function activate(context) {
     await settings().update('hubUrl', origin, vscode.ConfigurationTarget.Global);
     await context.secrets.store('agentguard.adminToken', token);
     await context.secrets.store('agentguard.adminOrigin', origin);
+    credentialVersion++;
+    channel.clear();
     prompted.clear();
+    preferenceItems = []; commandItems = []; reminderSummary = ''; reminderError = '';
     await refresh();
   }
 
@@ -157,8 +182,10 @@ function activate(context) {
     ]);
     await context.globalState.update('agentguard.activeSpace', profile);
     activeSpace = profile;
+    channel.clear();
     prompted.clear();
     approvals = []; denials = []; sessions = []; selectedSession = '';
+    preferenceItems = []; commandItems = []; reminderSummary = ''; reminderError = '';
     config = undefined;
     render(true);
     void vscode.window.showInformationMessage(`已切换到 ${profile.name}。请打开新会话继续。`);
@@ -166,10 +193,10 @@ function activate(context) {
   }
 
   function openConsole(section = 'approvals') {
-    const target = ['approvals', 'denials', 'review-presets', 'alerts', 'rollback'].includes(section) ? section : 'approvals';
+    const target = ['approvals', 'denials', 'review-presets', 'alerts', 'rollback', 'preferences', 'operations'].includes(section) ? section : 'approvals';
     const query = selectedSession
       ? '?' + new URLSearchParams({ session_id: selectedSession }) : '';
-    const destination = target === 'rollback' ? 'rollbacks' + query : target;
+    const destination = target === 'rollback' ? 'rollbacks' + query : target === 'operations' ? target + query : target;
     return vscode.env.openExternal(vscode.Uri.parse(address() + '/ui/#/' + destination));
   }
 
@@ -249,7 +276,8 @@ function activate(context) {
   function render(force = false) {
     if (!view) return;
     const state = JSON.stringify([approvals, denials, sessions, config, selectedSession,
-      observedChat, manuallySelected, error, alertCount, candidateCount, activeSpace]);
+      observedChat, manuallySelected, error, alertCount, candidateCount, activeSpace,
+      preferenceItems, commandItems, reminderSummary, reminderError]);
     if (!force && state === renderedState) return;
     renderedState = state;
     view.badge = { value: approvals.length, tooltip: '待审批' };
@@ -289,6 +317,18 @@ ${levels || '<p class="empty">' + pending + '</p>'}
 <section class="group" aria-labelledby="denials-title">
 <div class="group-title"><h2 id="denials-title">被拒操作</h2>${button('在 Web 查看全部', 'denials', '', 'link')}</div>
 <div class="cards">${denialRows || '<p class="empty">暂无待处理记录。</p>'}</div>
+</section>
+<section class="group" aria-labelledby="preferences-title">
+<div class="group-title"><h2 id="preferences-title">执行后偏好提醒</h2><span class="count">已加载 ${preferenceItems.length} 项待处理</span></div>
+${preferenceItems.slice(0, 5).map(item => '<p>' + escape((item.default_behavior === 'allow' ? '默认放行' : '默认拒绝') + ' · ' + (item.target || '目标已隐藏')) + '</p>').join('') || '<p class="empty">暂无待处理偏好。</p>'}
+${button('打开偏好设置', 'preferences', '', 'link')}
+</section>
+<section class="group" aria-labelledby="command-reminders-title">
+<div class="group-title"><h2 id="command-reminders-title">命令纳管提醒</h2></div>
+<p>${escape(reminderSummary || '选择已绑定会话后显示命令纳管状态。')}</p>
+${commandItems.slice(0, 5).map(item => '<p>' + escape(item.message) + '</p>').join('')}
+${reminderError ? '<p class="error">' + escape(reminderError) + '</p>' : ''}
+${button('查看提醒历史', 'reminder-history', '', 'link')}${button('在 Web 查看命令记录', 'operations', '', 'link')}
 </section>
 <section class="group" aria-labelledby="alerts-title">
 <div class="group-title"><h2 id="alerts-title">语义告警</h2><span class="count">${alertCount >= 0 ? alertCount + ' 项未处置' : '未知'}</span></div>
@@ -363,6 +403,7 @@ for (const id of ['session', 'custom']) {
   async function refresh() {
     if (busy || disposed) return;
     busy = true;
+    const version = credentialVersion;
     try {
       if (!await context.secrets.get('agentguard.adminToken')) return;
       const pending = await api('/approvals/pending');
@@ -384,6 +425,28 @@ for (const id of ['session', 'custom']) {
       sessions = active;
       config = presets;
       syncSessionSelection();
+      if (reminderSession !== selectedSession) {
+        reminderSession = selectedSession;
+        channel.clear();
+        preferenceItems = []; commandItems = []; reminderSummary = ''; reminderError = '';
+      }
+      try {
+        const session = selectedSession;
+        const hostChat = readHostSession();
+        const token = await context.secrets.get('agentguard.adminToken');
+        const result = await reminders.poll({ scope: address() + '\0' + token, sessionId: session,
+          current: () => !disposed && version === credentialVersion && session === selectedSession && hostChat === readHostSession() });
+        if (result) {
+          preferenceItems = result.preferences.filter(item => item.agent === 'codearts');
+          commandItems = [...result.commands, ...commandItems].filter((item, index, all) =>
+            item.session_id === session && all.findIndex(other => other.notification_id === item.notification_id) === index)
+            .sort((a, b) => b.notification_id - a.notification_id).slice(0, 20);
+          reminderSummary = result.summary || ''; reminderError = '';
+        }
+      } catch {
+        if (version === credentialVersion) reminderError = '提醒暂不可用，请检查 Hub 版本或刷新重试。';
+      }
+      if (version !== credentialVersion || disposed) return;
       try {
         const alertBody = await api('/alerts?status=unhandled&limit=100');
         alertCount = Array.isArray(alertBody.items) ? alertBody.items.length : 0;
@@ -409,6 +472,7 @@ for (const id of ['session', 'custom']) {
   const report = err => vscode.window.showErrorMessage('AgentGuard：' + err.message);
   context.subscriptions.push(vscode.commands.registerCommand('agentguard.configure', () => configure().catch(report)));
   context.subscriptions.push(vscode.commands.registerCommand('agentguard.openConsole', () => openConsole()));
+  context.subscriptions.push(vscode.commands.registerCommand('agentguard.showReminders', () => showReminders().catch(report)));
   context.subscriptions.push(vscode.window.registerWebviewViewProvider('agentguard.sidebar', {
     resolveWebviewView(selected) {
       view = selected;
@@ -424,7 +488,8 @@ for (const id of ['session', 'custom']) {
             void vscode.window.showInformationMessage('已复制 AgentGuard 会话 ID');
             return;
           }
-          else if (['denials', 'review-presets', 'alerts', 'rollback'].includes(action)) await openConsole(action);
+          else if (['denials', 'review-presets', 'alerts', 'rollback', 'preferences', 'operations'].includes(action)) await openConsole(action);
+          else if (action === 'reminder-history') await showReminders();
           else if (action === 'session' && sessions.some(item => item.session_id === id)) {
             selectedSession = id;
             manuallySelected = true;

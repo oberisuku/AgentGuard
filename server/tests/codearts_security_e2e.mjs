@@ -4,11 +4,13 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { stopChild } from '../../tools/stop-child.mjs';
+import { exportDemoAudit } from '../../tools/audit-export.mjs';
 
 const serverDir = fileURLToPath(new URL('../', import.meta.url));
 let stopDemo = false, finishDemo;
@@ -65,6 +67,34 @@ async function api(path, { body, token = adminToken, expected = 200, key } = {})
   return result;
 }
 
+const feedbackTool = caseId => callTool('verification_feedback', { case_id: caseId });
+async function callTool(name, args) {
+  const child = spawn(python, ['-B', '-m', 'app.mcp_server'], {
+    cwd: serverDir, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...hubEnv, AGENTGUARD_DB: join(root, 'mcp.sqlite'), AGENTGUARD_MCP_HUB_URL: baseUrl,
+      AGENTGUARD_MCP_TOKEN: execToken, AGENTGUARD_MCP_ALLOW_APPROVALS: '0', AGENTGUARD_MCP_MEMBER_ID: '',
+      AGENTGUARD_ADMIN_TOKEN: '', AGENTGUARD_MCP_ADMIN_TOKEN: '', AGENTGUARD_MCP_ALLOW_DELIVERY: '1' },
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = msg => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  const timer = setTimeout(() => child.kill(), 20000);
+  try {
+    send({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05',
+      capabilities: {}, clientInfo: { name: 'feedback-fixture', version: '1' } } });
+    assert.ok(JSON.parse((await lines.next()).value).result.capabilities.tools);
+    send({ method: 'notifications/initialized' });
+    send({ id: 2, method: 'tools/call', params: { name, arguments: { task_id: 'codearts-e2e', ...args } } });
+    const reply = JSON.parse((await lines.next()).value);
+    assert.equal(reply.id, 2);
+    assert.ok(!reply.result.isError, reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    await stopChild(child);
+  }
+}
+
 async function waitFor(getValue, description) {
   for (let attempt = 0; attempt < 60; attempt++) {
     const value = await getValue();
@@ -97,7 +127,7 @@ try {
 
   const { AgentGuardPlugin } = await import('../../extension/hooks/dist/index.js');
   const hooks = await AgentGuardPlugin({ worktree: root, directory: root });
-  const before = Buffer.from('original sample\n');
+  const before = Buffer.from('owner,amount\nAlice,6\nBob,6.5\n');
   const changed = Buffer.from('updated sample\n');
   await writeFile(file, before);
   // Exercise both actual interception entry points against this isolated Hub.
@@ -148,16 +178,38 @@ try {
   const taskPlan = '/tasks/codearts-e2e/planning';
   const sourceHash = createHash('sha256').update(before).digest('hex');
   const stateHash = createHash('sha256').update('evidence-fixture').digest('hex');
+  const shadowProfile = await api('/tasks/codearts-e2e/verification/shadow-profiles', { expected: 201, body: {
+    impact: 'shared', minimum_cases: 20, maximum_residual_risk: 0.4, loss_per_error: 100,
+    cost_unit: 'fixture', rationale: 'Synthetic disagreement for isolated adapter tests only',
+    costs: { selective: { verification: 1, recovery: 1 }, full: { verification: 1, recovery: 5 } },
+    cases: ['calibration', 'holdout'].flatMap(split => Array.from({ length: 20 }, (_, i) => ({
+      case_id: split + i, split, situation: 'version_changed', evidence_ref: 'fixture/' + split + i,
+      residual_error: { selective: i < 2, full: false },
+    }))),
+  } });
   const evidenceContract = await api(taskPlan + '/contracts', { expected: 201, body: {
     case_id: 'live-evidence', goal: 'Verify source versions and business basis', initial_state_sha256: stateHash,
     inputs: [{ id: 'source', sha256: sourceHash }], artifacts: [{ id: 'report', format: 'json' }],
     criteria: [{ id: 'total', description: 'Result', artifact_id: 'report', kind: 'json_number', pointer: '/total', expected: 12.5 }],
     units: [{ id: 'source', description: file, weight_key: 'input', operations: ['read'] }],
     scopes: [{ id: 'source', units: ['source'] }], max_horizon_seconds: 30,
-    verification: { impact: 'shared', requirements: [
-      { id: 'ca-version', source: 'file', question: 'Current CodeArts source', path: file, agent: 'codearts', input_id: 'source', max_age_seconds: 30 },
-      { id: 'dsh-version', source: 'file', question: 'Current DSH source', path: file, agent: 'dsh', session_id: dshSession, input_id: 'source', max_age_seconds: 30 },
-    ], max_supplements: 2, max_model_calls: 0, escalation_owners: ['admin'],
+    verification: { impact: 'shared', shadow_profile_id: shadowProfile.id, requirements: [
+      { id: 'ca-version', source: 'file', question: 'Current CodeArts source', path: file, agent: 'codearts', input_id: 'source', include_text: true, max_age_seconds: 30 },
+      { id: 'dsh-version', source: 'file', question: 'Current DSH source', path: file, agent: 'dsh', session_id: dshSession, input_id: 'source', include_text: true, max_age_seconds: 30 },
+      { id: 'ca-receipt', source: 'operation', question: 'Did the CodeArts read complete?',
+        operation_id: caHeld.callID, expected_states: ['success'], max_age_seconds: 30 },
+    ], dependency_graph: [
+      { id: 'amount', kind: 'csv', evidence_id: 'ca-version', selector: 'amount' },
+      { id: 'owner', kind: 'csv', evidence_id: 'dsh-version', selector: 'owner' },
+      { id: 'total', kind: 'sum', depends_on: ['amount'] },
+      { id: 'rows', kind: 'count', depends_on: ['owner'] },
+      { id: 'owners', kind: 'bundle', depends_on: ['owner'] },
+      { id: 'report', kind: 'bundle', depends_on: ['total', 'owners'] },
+    ], recheck: { budget: 2, targets: [
+      { node_id: 'total', artifact_id: 'report', pointer: '/total' },
+      { node_id: 'rows', artifact_id: 'report', pointer: '/rows' },
+    ], calibration: { 'ca-version': [1, 9], 'dsh-version': [9, 1] }, evidence_ratio: 2 },
+    max_supplements: 2, max_model_calls: 0, escalation_owners: ['admin'],
     human_questions: [{ id: 'basis', kind: 'business', question: 'Choose report basis', owners: ['admin'], options: ['net', 'gross'] }] },
   } });
   const evidenceCandidate = await api(taskPlan + '/candidates', { expected: 201, token: execToken, body: {
@@ -166,26 +218,231 @@ try {
     execution_cost: 1, steps: 'Check the source and reporting basis',
   } });
   await api(taskPlan + '/reviews', { expected: 201, body: { candidate_id: evidenceCandidate.id, feasible: true, reason: 'Reviewed fixture' } });
-  const evidenceRun = await api(taskPlan + '/runs', { expected: 201, token: execToken, body: {
-    candidate_id: evidenceCandidate.id, initial_state_sha256: stateHash, verification_session_id: 'codearts-hook-e2e',
+  const submitReport = (rows, candidateId = evidenceCandidate.id) => api(taskPlan + '/runs', { expected: 201, token: execToken, body: {
+    candidate_id: candidateId, initial_state_sha256: stateHash, verification_session_id: 'codearts-hook-e2e',
     inputs: [{ id: 'source', content_base64: before.toString('base64') }],
-    artifacts: [{ id: 'report', content_base64: Buffer.from('{"total":12.5}').toString('base64') }],
+    artifacts: [{ id: 'report', content_base64: Buffer.from(JSON.stringify({ total: 12.5, rows })).toString('base64') }],
   } });
+  const incorrect = await submitReport(1);
+  const wrongId = incorrect.document.verification_id;
+  const checked = await api('/tasks/codearts-e2e/verification/cases/' + wrongId + '/collect',
+    { token: execToken, body: {} });
+  assert.equal(checked.trusted_state.recheck.transition.next_mode, 'pooled');
+  const advice = await feedbackTool(wrongId);
+  assert.deepEqual(advice, { advisory_only: true, advice: 'revise_artifact', checked: 2,
+    total: 2, artifact_nodes: ['rows'], hub_nodes: [] });
+  const evidenceRun = await submitReport(2);
   const evidencePath = '/tasks/codearts-e2e/verification/cases/' + evidenceRun.document.verification_id;
   const collected = await api(evidencePath + '/collect', { token: execToken, body: {} });
   assert.equal(collected.decision.action, 'human');
   assert.equal(collected.state.facts['ca-version'].value.sha256, sourceHash);
   assert.equal(collected.state.facts['dsh-version'].value.sha256, sourceHash);
+  assert.deepEqual(collected.state.facts['ca-receipt'].value.states, ['success']);
+  assert.equal(collected.trusted_state.observations['ca-receipt'].condition, 'ok');
+  assert.deepEqual(collected.trusted_state.gaps, []);
+  assert.equal(collected.trusted_state.recheck.mode, 'pooled');
+  assert.equal(collected.trusted_state.feedback.advice, 'checked_match');
+  console.log('D07_LIVE_RECHECK_MCP_PASS');
   await api(evidencePath + '/decide', { body: { question_id: 'basis', option: 'net', outcome: 'approve',
     reason: 'Net basis is reflected in the current result', attest_current_artifact: true } });
-  await writeFile(file, 'changed during human review');
+  await writeFile(file, 'owner,amount\nChris,6\nBob,6.5\n');
   const review = { run_id: evidenceRun.id, scores: {}, attest_input_execution: true,
     attest_initial_state: true, attest_evidence: true, reason: 'Final verification' };
   const stale = await api(taskPlan + '/run-reviews', { body: review, expected: 409 });
   assert.equal(stale.detail.code, 'E_VERIFY_REQUIRED');
+  const staleCase = await api(evidencePath);
+  assert.equal(staleCase.trusted_state.action, 'reconcile');
+  assert.equal((await api(evidencePath + '/feedback', { token: execToken })).advice, 'wait_for_evidence');
+  assert.deepEqual(staleCase.trusted_state.gaps, [
+    { id: 'ca-version', reason: 'changed' }, { id: 'dsh-version', reason: 'changed' },
+  ]);
+  assert.equal(staleCase.trusted_state.answers.basis, 'changed');
+  assert.deepEqual(staleCase.history[0].document.changed, ['ca-version', 'dsh-version']);
+  const steps = result => Object.fromEntries(result.trusted_state.recovery.nodes.map(n => [n.id, n]));
+  assert.equal(steps(staleCase).total.status, 'reused');
+  assert.equal(steps(staleCase).total.integrity, 'verified');
+  assert.equal(steps(staleCase).total.value, '12.5');
+  assert.equal(steps(staleCase).owners.status, 'recomputed');
+  assert.equal(steps(staleCase).report.status, 'recomputed');
+  assert.equal(staleCase.shadow.rule_action, 'reconcile');
+  assert.equal(staleCase.shadow.reference, 'selective');
+  assert.equal(staleCase.shadow.recommendation, 'full');
+  assert.equal(staleCase.shadow.agrees, false);
+  assert.deepEqual(staleCase.history[0].document.shadow, staleCase.shadow);
+  assert.equal(staleCase.state.model_calls, 0);
+  console.log('D03_SHADOW_COMPARISON_PASS');
+  await writeFile(file, 'owner,amount\nAlice,9\nBob,6.5\n');
+  await api(taskPlan + '/run-reviews', { body: review, expected: 409 });
+  const repriced = steps(await api(evidencePath));
+  assert.equal(repriced.total.status, 'recomputed');
+  assert.equal(repriced.total.integrity, 'input_changed');
+  assert.equal(repriced.total.value, '15.5');
+  assert.equal(repriced.owners.status, 'reused');
+  console.log('D02_SELECTIVE_RECOVERY_PASS');
   await writeFile(file, before);
   await api(taskPlan + '/run-reviews', { body: review, expected: 201 });
+  assert.equal((await api(evidencePath)).trusted_state.action, 'ready');
   console.log('LIVE_EVIDENCE_VERIFICATION_PASS');
+  const repairContract = structuredClone(evidenceContract.document);
+  repairContract.case_id = 'live-repair';
+  repairContract.artifacts[0].resource_id = 'quarter.sales';
+  repairContract.verification.recheck.repair = { max_attempts: 1, max_cost: 2 };
+  const enabled = await api(taskPlan + '/contracts', { expected: 201, body: repairContract });
+  const repairPlan = await api(taskPlan + '/candidates', { expected: 201, token: execToken,
+    body: { ...evidenceCandidate.document, contract_id: enabled.id } });
+  await api(taskPlan + '/reviews', { expected: 201, body: { candidate_id: repairPlan.id,
+    feasible: true, reason: 'In-memory correction of the uploaded draft' } });
+  const original = await submitReport(1, repairPlan.id);
+  const fixed = original.repair;
+  assert.equal(fixed.status, 'revised', JSON.stringify(fixed));
+  assert.deepEqual(fixed.changed, ['rows']);
+  assert.deepEqual(fixed.reused, ['total']);
+  assert.equal(Buffer.from(fixed.artifacts[0].content_base64, 'base64').toString(), '{"total":12.5,"rows":2}');
+  assert.deepEqual(await readFile(file), before);
+  const repairAdvice = await feedbackTool(original.document.verification_id);
+  assert.equal(repairAdvice.advice, 'review_revision');
+  assert.equal(repairAdvice.repair.verification_id, fixed.verification_id);
+  assert.ok(!JSON.stringify(repairAdvice).includes('content_base64'));
+  const revisedPath = '/tasks/codearts-e2e/verification/cases/' + fixed.verification_id;
+  const corrected = await api(revisedPath, { token: execToken });
+  assert.equal(corrected.trusted_state.feedback.advice, 'checked_match');
+  assert.equal(corrected.decision.action, 'human');
+  await api(taskPlan + '/run-reviews', { body: { ...review, run_id: fixed.run_id }, expected: 409 });
+  await api(revisedPath + '/decide', { body: { question_id: 'basis', option: 'net', outcome: 'approve',
+    reason: 'Reviewed revised report', attest_current_artifact: true } });
+  await api(taskPlan + '/run-reviews', { body: { ...review, run_id: fixed.run_id }, expected: 201 });
+  console.log('D08_AUTONOMOUS_REPAIR_PASS');
+  const recoveryPath = taskPlan + '/runs/' + fixed.run_id + '/recovery';
+  const recoveryPlan = await api(recoveryPath);
+  const newSales = Buffer.from('owner,amount\nAlice,6\nBob,6.5\nCarol,0\n');
+  const preview = await api(recoveryPath, { body: { snapshot: recoveryPlan.snapshot, uploads: [{
+    run_id: fixed.run_id, inputs: [{ id: 'source', content_base64: newSales.toString('base64') }],
+    artifacts: fixed.artifacts,
+  }] } });
+  assert.equal(preview.status, 'needs_review');
+  const revision = preview.steps[0];
+  assert.equal(revision.candidate.input_versions.source, createHash('sha256').update(newSales).digest('hex'));
+  assert.deepEqual(JSON.parse(Buffer.from(revision.artifacts[0].content_base64, 'base64').toString()),
+    { total: 12.5, rows: 3 });
+  assert.deepEqual(await readFile(file), before);
+  console.log('RECOVERY_PREVIEW_PASS');
+  // A distinct task takes the corrected artifact as a version-pinned input.
+  const downstreamFile = join(root, 'verified-quarter.json');
+  const downstreamBytes = Buffer.from(fixed.artifacts[0].content_base64, 'base64');
+  await writeFile(downstreamFile, downstreamBytes);
+  const downstreamHash = createHash('sha256').update(downstreamBytes).digest('hex');
+  const downstreamPath = '/tasks/quarter-budget/planning';
+  await api('/tasks', { body: { task_id: 'quarter-budget', goal: 'Prepare budget',
+    work_dir: root, workspace_root: root, client_os: clientOs } });
+  await api('/tasks/quarter-budget/permissions', { body: { path: downstreamFile, level: 'read', client_os: clientOs } });
+  await api('/sessions/quarter-consumer/bind', { token: execToken, body: { task_id: 'quarter-budget',
+    client_os: clientOs, workspace_root: root, runtime_id: 'quarter-runtime' } });
+  const downstreamPolicy = await api(downstreamPath + '/contracts', { expected: 201, body: {
+    ...evidenceContract.document, case_id: 'budget', goal: 'Use reported count',
+    inputs: [{ id: 'source', resource_id: 'quarter.sales', sha256: downstreamHash }],
+    units: [{ id: 'source', description: downstreamFile, weight_key: 'input', operations: ['read'] }],
+    criteria: [{ id: 'total', description: 'Row count', artifact_id: 'report', kind: 'json_number', pointer: '/total', expected: 2 }],
+    verification: { impact: 'draft', requirements: [{ id: 'report-file', source: 'file', input_id: 'source',
+      question: 'Verify corrected report', path: downstreamFile, agent: 'dsh', include_text: true, max_age_seconds: 60 }],
+      dependency_graph: [{ id: 'quantity', kind: 'json', selector: '/rows', evidence_id: 'report-file' }],
+      max_supplements: 2, max_model_calls: 0, escalation_owners: ['admin'] },
+  } });
+  const downstreamPlan = await api(downstreamPath + '/candidates', { expected: 201, token: execToken,
+    body: { ...evidenceCandidate.document, contract_id: downstreamPolicy.id, input_versions: { source: downstreamHash } } });
+  await api(downstreamPath + '/reviews', { expected: 201, body: { candidate_id: downstreamPlan.id,
+    feasible: true, reason: 'Read the corrected report' } });
+  const downstreamRun = await api(downstreamPath + '/runs', { expected: 201, token: execToken, body: {
+    candidate_id: downstreamPlan.id, initial_state_sha256: stateHash, verification_session_id: 'quarter-consumer',
+    inputs: [{ id: 'source', content_base64: downstreamBytes.toString('base64') }],
+    artifacts: [{ id: 'report', content_base64: Buffer.from('{"total":2}').toString('base64') }],
+  } });
+  const dependenciesOf = async id => (await api(taskPlan + '/runs/' + id + '/dependencies')).edges
+    .find(edge => edge.consumer === 'quarter-budget');
+  assert.equal((await dependenciesOf(fixed.run_id)).reason, 'unverified');
+  await api(downstreamPath + '/run-reviews', { expected: 201, body: { ...review, run_id: downstreamRun.id } });
+  const dependency = await dependenciesOf(fixed.run_id);
+  assert.equal(dependency.reason, 'observed');
+  assert.deepEqual(dependency.checks, ['rows']);
+  assert.deepEqual(dependency.projections, ['quantity']);
+  assert.equal((await dependenciesOf(original.id)).reason, 'version_changed');
+  console.log('D11_VERSIONED_HANDOFF_PASS');
+  const medianContract = structuredClone(repairContract);
+  medianContract.case_id = 'live-median';
+  medianContract.artifacts[0].resource_id = 'median.sales';
+  medianContract.verification.dependency_graph.find(n => n.id === 'total').kind = 'median';
+  medianContract.criteria[0].expected = 6.25;
+  medianContract.verification.recheck.objectives = {
+    completion: 1, propagation: 1, future: 1, successors: [
+      { id: 'estimate', inputs: ['total'] },
+      { id: 'budget', inputs: ['report'], after: ['estimate'] },
+    ],
+  };
+  const medianPolicy = await api(taskPlan + '/contracts', { expected: 201, body: medianContract });
+  const medianPlan = await api(taskPlan + '/candidates', { expected: 201, token: execToken,
+    body: { ...evidenceCandidate.document, contract_id: medianPolicy.id } });
+  await api(taskPlan + '/reviews', { expected: 201, body: { candidate_id: medianPlan.id,
+    feasible: true, reason: 'Check the median of the existing source values' } });
+  const medianRun = await submitReport(2, medianPlan.id);
+  assert.equal(medianRun.repair.status, 'revised', JSON.stringify(medianRun.repair));
+  assert.deepEqual(medianRun.repair.changed, ['total']);
+  assert.deepEqual(medianRun.repair.reused, ['rows']);
+  assert.equal(Buffer.from(medianRun.repair.artifacts[0].content_base64, 'base64').toString(), '{"total":6.25,"rows":2}');
+  assert.equal((await feedbackTool(medianRun.document.verification_id)).advice, 'review_revision');
+  const successorState = async id => (await api('/tasks/codearts-e2e/verification/cases/' + id,
+    { token: execToken })).trusted_state.recheck.successors;
+  assert.deepEqual(await successorState(medianRun.document.verification_id),
+    { total: 2, divergent: ['estimate', 'budget'], unchecked: [] });
+  assert.deepEqual(await successorState(medianRun.repair.verification_id),
+    { total: 2, divergent: [], unchecked: [] });
+  console.log('D10_SUCCESSOR_RECHECK_PASS');
+  assert.deepEqual(await readFile(file), before);
+  console.log('D09_MEDIAN_REPAIR_PASS');
+  // The fixture acts as the writer. Only the Hub reads the actual saved files for submission.
+  const delivery = { session_id: 'codearts-hook-e2e', initial_path: join(root, 'initial.txt'),
+    draft_path: join(root, 'draft.json'), revision_path: join(root, 'revision.json') };
+  await writeFile(delivery.initial_path, 'evidence-fixture');
+  for (const target of [delivery.initial_path, delivery.draft_path, delivery.revision_path]) {
+    await api('/tasks/codearts-e2e/permissions', { body: { path: target,
+      level: target === delivery.initial_path ? 'read' : 'write', client_os: clientOs } });
+  }
+  const agentContract = structuredClone(evidenceContract.document);
+  agentContract.case_id = 'host-delivery';
+  agentContract.delivery = delivery;
+  agentContract.verification.requirements = [agentContract.verification.requirements[0]];
+  agentContract.verification.dependency_graph.find(n => n.id === 'owner').evidence_id = 'ca-version';
+  delete agentContract.verification.recheck.calibration;
+  delete agentContract.verification.recheck.evidence_ratio;
+  agentContract.verification.human_questions = [];
+  const assigned = await api(taskPlan + '/contracts', { expected: 201, body: agentContract });
+  const assignedPlan = await api(taskPlan + '/candidates', { expected: 201, token: execToken,
+    body: { ...evidenceCandidate.document, contract_id: assigned.id } });
+  const assignment = { candidate_id: assignedPlan.id, session_id: delivery.session_id };
+  await api(taskPlan + '/reviews', { expected: 201, body: { candidate_id: assignment.candidate_id,
+    feasible: true, reason: 'Two separate files with the original retained' } });
+  const hostWrite = async (filePath, data, callID) => {
+    const operation = { tool: 'write', callID };
+    await hooks['tool.execute.before'](operation, { args: { filePath, content: data } });
+    await writeFile(filePath, data);
+    await hooks['tool.execute.after'](operation, {});
+  };
+  assert.equal((await callTool('delivery_status', assignment)).stage, 'write_draft');
+  const draft = { total: 12.5, rows: 1, unit: 'USD' };
+  await hostWrite(delivery.draft_path, JSON.stringify(draft), 'write-agent-draft');
+  await writeFile(file, changed);
+  assert.equal((await callTool('submit_delivery', assignment)).stage, 'source_changed');
+  await writeFile(file, before);
+  const suggestion = await callTool('submit_delivery', assignment);
+  assert.equal(suggestion.stage, 'revise_fields', JSON.stringify(suggestion));
+  assert.deepEqual(suggestion.fields.map(field => field.pointer), ['/rows']);
+  const correctedDraft = { ...draft, rows: (await readFile(file, 'utf8')).trim().split('\n').length - 1 };
+  await hostWrite(delivery.revision_path, JSON.stringify(correctedDraft), 'write-agent-revision');
+  const submitted = await callTool('submit_delivery', { ...assignment, parent_run_id: suggestion.run_id });
+  assert.equal(submitted.stage, 'await_acceptance', JSON.stringify(submitted));
+  assert.equal(submitted.sha256, createHash('sha256').update(await readFile(delivery.revision_path)).digest('hex'));
+  assert.deepEqual(JSON.parse(await readFile(delivery.draft_path, 'utf8')), draft);
+  await api(taskPlan + '/run-reviews', { expected: 201, body: { ...review, run_id: submitted.run_id } });
+  assert.equal((await callTool('delivery_status', assignment)).stage, 'accepted');
+  console.log('CODEARTS_MCP_DELIVERY_PASS');
   const source = join(root, 'a-move-source.txt'), destination = join(root, 'z-move-destination.txt');
   await writeFile(source, 'move source'); await writeFile(destination, 'old destination');
   for (const target of [source, destination]) await api('/tasks/codearts-e2e/permissions', {
@@ -379,6 +636,19 @@ try {
     await api('/tasks/codearts-e2e/permissions', { body: { path: deniedFile, level: 'deny', client_os: clientOs } });
     await assert.rejects(hooks['tool.execute.before']({ tool: 'write', callID: 'blocked-demo' }, { args: { filePath: deniedFile } }));
     await assert.rejects(readFile(deniedFile), { code: 'ENOENT' });
+    const commandCall = { tool: 'bash', callID: 'demo-command-reminder' };
+    await hooks['tool.execute.before'](commandCall, { args: { command: 'echo agentguard-demo-reminder' } });
+    const commandRoute = `/notifications?type=command&session_id=${sid}`;
+    assert(!(await api(commandRoute)).items.some(item => item.operation_id === commandCall.callID));
+    // Drive the real adapter's result callback; this fixture does not launch an IDE shell.
+    await hooks['tool.execute.after'](commandCall, {});
+    const commandNotice = await waitFor(async () => (await api(commandRoute)).items.find(item =>
+      item.operation_id === commandCall.callID), 'CodeArts post-result command reminder');
+    assert.equal(commandNotice.decision, 'allow');
+    assert.equal(commandNotice.status, 'result_recorded');
+    assert(!JSON.stringify(commandNotice).includes('agentguard-demo-reminder'));
+    assert((await api(`/notifications?type=preference&session_id=${sid}`)).items.some(item => item.agent === 'codearts'));
+    console.log('CODEARTS_REMINDER_HUB_PASS');
     const tamperSession = 'demo-tamper-' + randomUUID();
     await api(`/sessions/${tamperSession}/bind`, { token: execToken, body: { task_id: 'codearts-e2e', client_os: clientOs, workspace_root: root } });
     await api('/events', { token: execToken, body: { session_id: tamperSession, agent: 'codearts', type: 'message_added',
@@ -392,13 +662,23 @@ try {
     const mutationCode = await new Promise((resolve, reject) => { mutation.once('error', reject); mutation.once('close', resolve); });
     assert.equal(mutationCode, 0);
     assert.equal((await api(`/verify/${tamperSession}`)).ok, false);
+    async function archiveDemo() {
+      const exported = await exportDemoAudit({ baseUrl, adminToken, secrets: [execToken], workspace: root,
+        sessionIds: [sid, dshSession, failedSid, tamperSession],
+        outputRoot: process.env.AGENTGUARD_DEMO_EXPORT_DIR || join(serverDir, 'data/demo-exports') });
+      console.log(`DEMO_AUDIT_EXPORTED ${exported.directory}`);
+      console.log(`Audit records: ${exported.record_count}; audit SHA-256: ${exported.files[0].sha256}`);
+    }
+    await archiveDemo();
     console.log(`DEMO_READY ${baseUrl}/ui/`);
-    console.log(`Temporary demo admin token: ${adminToken}`);
+    if (process.env.AGENTGUARD_DEMO_EXPORT_ONLY !== '1') console.log(`Temporary demo admin token: ${adminToken}`);
     console.log(`Demo session: ${sid}; Ctrl+C stops the isolated Hub and removes its temporary data.`);
     console.log(`Tamper comparison session: ${tamperSession}`);
-    if (!stopDemo) await new Promise(resolve => {
+    if (process.env.AGENTGUARD_DEMO_EXPORT_ONLY === '1') console.log('DEMO_AUDIT_EXPORT_PASS');
+    if (!stopDemo && process.env.AGENTGUARD_DEMO_EXPORT_ONLY !== '1') await new Promise(resolve => {
       finishDemo = resolve; process.once('SIGINT', resolve); process.once('SIGTERM', resolve);
     });
+    if (process.env.AGENTGUARD_DEMO_EXPORT_ONLY !== '1') await archiveDemo();
   }
   await hooks.event({ event: { type: 'server.instance.disposed' } });
   console.log('CODEARTS_SECURITY_E2E_PASS');

@@ -1,7 +1,14 @@
 const tokenKey = 'agentguard.token';
 const memberKey = 'agentguard.member';
 const messages = {
+  E_DELIVERY_CHANGED: '文件或交付记录已变化，请重新核对后再验收。',
+  E_DELIVERY_EVIDENCE: '无法读取交付文件，请核对 CodeArts 连接、文件大小及编码。',
+  E_DELIVERY_READ: '当前会话没有读取交付文件的权限。',
+  E_DELIVERY_CONTRACT: '已有新的契约版本，请重新选择。',
+  E_DELIVERY_HOST_REQUIRED: '本次任务需要 CodeArts 从指定会话提交成果。',
+  E_SHADOW_PROFILE: '找不到此任务的对照版本，或影响等级与契约不一致。',
   E_VERIFY_REQUIRED: '当前成果仍有待核实事实或责任人决定，请先完成证据核验。',
+  E_REPAIR_REQUIRED: '当前版本的独立复验未通过，请核对差异或选择已生成的修订版。',
   E_VERIFY_SESSION: '请提供属于此任务的有效宿主会话。',
   E_VERIFY_BUDGET: '本次补证预算已用尽，请交由责任人核实或修订契约。',
   E_VERIFY_CHANGED: '证据在处理期间发生变化，请刷新后重新核对。',
@@ -103,6 +110,9 @@ async function request(method, path, { query, body, idempotencyKey } = {}) {
       location.hash = '/login';
     }
     return failed(401, code, '访问令牌无效或已失效，请重新登录。');
+  }
+  if (code === 'E_RECOVERY_REVIEW' && typeof data?.detail?.message === 'string') {
+    return failed(response.status, code, data.detail.message);
   }
   const message = Object.hasOwn(messages, code) ? messages[code] : null;
   return failed(response.status, code, message ?? (

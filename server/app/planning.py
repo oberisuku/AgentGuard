@@ -13,7 +13,7 @@ import json
 import math
 import zipfile
 import zlib
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .verification import VerificationPolicy
@@ -39,13 +39,18 @@ class Scope(Model):
     units: list[str] = Field(min_length=1, max_length=64)
 
 
+ResourceID = Annotated[str, Field(max_length=160, pattern=r'^[\w.-]+$')]
+
+
 class Input(Model):
     id: str = Field(min_length=1, max_length=200)
+    resource_id: ResourceID | None = None
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
 class Artifact(Model):
     id: str = Field(min_length=1, max_length=200)
+    resource_id: ResourceID | None = None
     format: Literal['text', 'markdown', 'json', 'docx', 'pdf']
     min_bytes: int = Field(default=1, ge=1, le=MAX_FILE)
 
@@ -74,6 +79,13 @@ class Criterion(Model):
         return self
 
 
+class HostDelivery(Model):
+    session_id: str = Field(min_length=1, max_length=200)
+    initial_path: str = Field(min_length=1, max_length=4096)
+    draft_path: str = Field(min_length=1, max_length=4096)
+    revision_path: str = Field(min_length=1, max_length=4096)
+
+
 class Contract(Model):
     case_id: str = Field(min_length=1, max_length=120)
     goal: str = Field(min_length=1, max_length=3000)
@@ -85,12 +97,17 @@ class Contract(Model):
     scopes: list[Scope] = Field(min_length=1, max_length=64)
     max_horizon_seconds: float = Field(gt=0, le=604800)
     verification: VerificationPolicy | None = None
+    delivery: HostDelivery | None = None
 
     @model_validator(mode='after')
     def consistent(self):
         for entries in (self.inputs, self.artifacts, self.criteria, self.units, self.scopes):
             if len({item.id for item in entries}) != len(entries):
                 raise ValueError('duplicate contract IDs')
+        for entries in (self.inputs, self.artifacts):
+            names = [item.resource_id for item in entries if item.resource_id]
+            if len(set(names)) != len(names):
+                raise ValueError('duplicate resource binding')
         units = {item.id for item in self.units}
         artifacts = {item.id: item for item in self.artifacts}
         for scope in self.scopes:
@@ -101,7 +118,26 @@ class Contract(Model):
                 raise ValueError('unknown criterion artifact')
             if check.kind.startswith('json_') and artifacts[check.artifact_id].format != 'json':
                 raise ValueError('JSON criteria require a JSON artifact')
+        if self.delivery:
+            policy, host = self.verification, self.delivery
+            if (not policy or not policy.recheck or policy.recheck.repair or policy.impact == 'publication'
+                    or policy.max_supplements < 1 or policy.recheck.budget < len(policy.recheck.targets)
+                    or len(self.artifacts) != 1 or self.artifacts[0].format != 'json'):
+                raise ValueError('host delivery requires one non-publication JSON, full recheck and agent revision')
+            files = [r for r in policy.requirements if r.source == 'file']
+            if ({r.input_id for r in files} != {i.id for i in self.inputs}
+                    or any(not r.include_text or r.agent != 'codearts' or r.session_id not in (None, host.session_id)
+                           for r in files)):
+                raise ValueError('bind all delivery inputs to the CodeArts session')
+            paths = {host.initial_path.strip(), host.draft_path.strip(), host.revision_path.strip()}
+            if not host.session_id.strip() or len(paths) != 3 or '' in paths or paths.intersection(r.path for r in files):
+                raise ValueError('delivery paths must be distinct from each other and inputs')
         if self.verification:
+            if self.verification.recheck and any(
+                t.artifact_id not in artifacts or artifacts[t.artifact_id].format != 'json'
+                for t in self.verification.recheck.targets
+            ):
+                raise ValueError('rechecks require declared JSON artifacts')
             if (self.verification.semantic_artifact_id is not None
                     and self.verification.semantic_artifact_id not in artifacts):
                 raise ValueError('semantic verification requires a declared artifact')

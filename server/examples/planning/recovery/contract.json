@@ -1,0 +1,35 @@
+{
+  "case_id": "quarterly-sales-recovery",
+  "goal": "汇总两项产品的销售金额，列出负责人，并标注金额单位。",
+  "initial_state_sha256": "d20b9b936ef02c3a390f4f23f799f4c03efbf0efe763e72a6fd353b081d1565c",
+  "inputs": [{"id":"sales","sha256":"0a00d60e4c56065dacf2256cfccb93821e430a6548e70c72636aac405a37fcee"}],
+  "artifacts": [{"id":"report","format":"json"}],
+  "criteria": [
+    {"id":"total","description":"销售合计为 300 万元","artifact_id":"report","kind":"json_number","pointer":"/total","expected":300},
+    {"id":"owners","description":"核对两项产品对应的负责人和单位","artifact_id":"report","kind":"manual","rubric":"核对 A、B 的负责人及金额单位，全部一致为 5 分，有一项错误为 1 分。","minimum_score":5}
+  ],
+  "units": [{"id":"source","description":"sales.csv","weight_key":"input","operations":["read"]}],
+  "scopes": [{"id":"sales-only","units":["source"]}],
+  "max_horizon_seconds": 300,
+  "verification": {
+    "impact": "shared",
+    "requirements": [
+      {"id":"sales","source":"file","input_id":"sales","path":"server/examples/planning/recovery/sales.csv","question":"核对本季度销售数据","include_text":true,"max_age_seconds":60}
+    ],
+    "dependency_graph": [
+      {"id":"产品","kind":"csv","evidence_id":"sales","selector":"产品"},
+      {"id":"金额","kind":"csv","evidence_id":"sales","selector":"金额"},
+      {"id":"负责人","kind":"csv","evidence_id":"sales","selector":"负责人"},
+      {"id":"销售合计","kind":"sum","depends_on":["金额"]},
+      {"id":"负责人清单摘要","kind":"bundle","depends_on":["产品","负责人"]},
+      {"id":"报告输入摘要","kind":"bundle","depends_on":["销售合计","负责人清单摘要"]}
+    ],
+    "recheck": {
+      "budget": 1,
+      "targets": [{"node_id":"销售合计","artifact_id":"report","pointer":"/total"}]
+    },
+    "max_supplements": 5,
+    "max_model_calls": 0,
+    "escalation_owners": ["REPLACE_WITH_AUTHENTICATED_SUBJECT"]
+  }
+}

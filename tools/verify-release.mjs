@@ -74,6 +74,10 @@ try {
     'path_matrix', 'resource_identity', 'runtime_config', 'security_hardening', 'shell_wrap', 'space_switch', 'tool_call_once'];
   for (const name of hooks) await check('Hook ' + name, process.execPath, [`extension/hooks/test/${name}.mjs`]);
   await check('IDE sidebar', process.execPath, ['extension/ide/test.cjs']);
+  await check('IDE reminder policies', process.execPath, ['extension/ide/reminders.test.cjs']);
+  await check('Audit export redaction', process.execPath, ['tools/audit-export.test.mjs']);
+  await check('Demo audit export', process.execPath, ['tools/demo.mjs', '--export-only']);
+  await check('Demo export on stop and cleanup', process.execPath, ['tools/demo-export.test.mjs']);
   await check('Web planning workflow', process.execPath, ['server/tests/planning_page.mjs']);
   for (const name of ['approval_flow', 'security_hardening', 'launch_config'])
     await check('DSH ' + name, process.execPath, [`extension-dsh/test/${name}.mjs`]);
@@ -87,7 +91,7 @@ try {
   delete env.AGENTGUARD_ACCEPTANCE_URL;
   delete env.AGENTGUARD_ACCEPTANCE_BOOTSTRAP_TOKEN;
   await check('Organization API boundaries', process.execPath, ['tools/space-acceptance.mjs']);
-  const suite = args.includes('--full') ? ['tests'] : ['tests/test_mcp_approvals.py', 'tests/test_deployment.py', 'tests/test_t22_new_files.py'];
+  const suite = args.includes('--full') ? ['tests'] : ['tests/test_mcp_approvals.py', 'tests/test_deployment.py', 'tests/test_t22_new_files.py', 'tests/test_command_notifications.py'];
   await check('Server pytest', python, ['-B', '-m', 'pytest', ...suite, '-q', '--tb=short', '-p', 'no:cacheprovider',
     '--basetemp', join(directory, 'pytest')], join(root, 'server'));
   manifest.engineering_passed = true;

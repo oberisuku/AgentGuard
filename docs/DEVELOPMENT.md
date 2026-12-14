@@ -374,3 +374,131 @@ T01 偏好、T02 被拒清单、T03 审批停等、T04 审批入口（主体；�
 - M04/M05/M06/M07/M08/M09 的工程交付增加 `tools/Start-Hub.ps1`、`verify-release.mjs`、`demo.mjs`、`space-acceptance.mjs`、`with-test-hub.mjs`、`stop-child.mjs`。提供本机空间/split 启动与依赖检查、隔离 Web 演示、逐项构建与回归、实际适配器双轮联调及代码/构建哈希 manifest。既有 DSH 联调脚本由专用临时 Hub 托管，不连接默认端口上的现有服务；修正 Windows Python 启动器子进程退出与锁文件清理，两个服务端联调脚本同步使用受控子进程树停止。
 - T24-1 API 脚本默认启动独立空间 Hub，覆盖同组成员隔离、跨空间拒绝、管理员代审、本人操作受组策略限制、幂等与撤销凭证关闭现存连接。线上模式须由部署者显式提供地址、bootstrap 凭证并确认创建专用测试空间，不改已有组织。当前本机输出 `LOCAL_ORGANIZATION_API_PASS`；尚未运行生产模式。真实 CodeArts/DSH 界面、实际共享盘、ECS 升级和最终版本冻结按运行手册接续，不由本机自动化虚报整卡验收。
 - 全任务卡收尾后的完整验证 `node tools/verify-release.mjs --full --repeat` 输出 `ENGINEERING_CHECKS_PASS`，服务端最终 `253 passed, 1 warning`，耗时 529.65 秒（既有 Starlette 依赖弃用提示）。Hook 构建仍为 `0.1.0+05c23327db75`。12 项 Hook 回归、IDE/网页替身、DSH 回归、12 项双端命令矩阵、两轮 DSH 完整装配/CodeArts-DSH 联调/空间资源版本联调及组织 API 演练通过。记录位于本地 `server/data/acceptance/2026-12-12T21-07-46.090Z-d22aa657/manifest.json`，不纳入版本库。随后仅增加 Demo 对照样本及 IPC 退出处理并单独复验，输出 `DEMO_DENIED_TAMPER_AND_CLEANUP_PASS`；未改变服务端或插件运行逻辑。运行脚本的两种模式分别输出 `START_SCRIPT_SPLIT_PASS`、`START_SCRIPT_SPACES_PASS`，核对本机服务启动、健康与鉴权。本次按用户授权提交并推送当前开发变更至 `origin/nod1fk`，提交比较基线为 `e3c93aa`，提交时间为 2026-12-13（北京时间），提交人员 Codex；不创建终版发布 tag，真实环境验收与最终冻结保持待执行。排除 `output/`、运行数据及本机配置，`output/` 未改动。
+
+## [2026-12-13] Codex · 补齐 T01/T09 CodeArts 提醒与 M04 审计导出
+
+- 记录时间为 2026-12-13（北京时间），实施人员 Codex，分支 `nod1fk`；本轮比较基线为开始开发时本地最新提交与已拉取的 `origin/main`，两者均为 `27e5f9f`。以下仅记录相对该基线新增的工作；本轮尚未提交、推送或部署，不改基准与已提交历史日志。
+- 采用独立 IDE 扩展读取现有 Hub 偏好通知及命令策略、展示非模态提醒的架构，执行 Hook 和原审批/授权状态机继续复用。M04 采用隔离本机 Demo 到脱敏 JSON 摘要和 SHA-256 清单的导出，不导出数据库或完整事件 payload。
+- T01/B12-CodeArts：补齐默认文件规则执行后的侧栏待处理提醒、非模态通知与 Web 偏好确认入口。沿用服务端执行回执/拒绝触发条件；通知本身不修改权限，不响应时默认规则不变。去重按 Hub、凭证和会话摘要分别持久保存；偏好分页分批继续扫描，避免较早记录被第一页挤出。切换会话/凭证清空当前提醒输出，旧异步回复和旧弹窗按钮不能操作新上下文。
+- T09/B15-CodeArts：新增只读 `/notifications?type=command`，从正式许可审计提取工具名、纳管状态、已识别风险词和最终裁决，按原成员/任务/会话边界过滤。放行命令等待匹配执行回执；待审批/拒绝即时可见。放行通知使用结果审计 ID 和回执时间，迟到结果不会因许可 ID 已落后于游标而遗漏。观测帧不重复生成正式通知，不返回命令原文、参数或文件正文。侧栏读取既有频率 `every/first/high_risk_only`，提供输出历史、命令面板入口与 Web 操作记录入口；首次载入旧命令历史不重放弹窗，每轮超过三条的提醒合并提示并保留输出记录。管理员选择频率和策略，不由本轮代定。
+- M04：Demo 进入可视化等待前自动保存审计包，正常退出前另存最新审计包；支持 `node tools/demo.mjs --export-only` 和 `--export-dir <父目录>`。默认保存在 Git 忽略的 `server/data/demo-exports/`，每次使用独立目录，退出删除临时库而保留导出。审计包包含 `audit.json` 和 `manifest.json` 的记录数、会话数及 SHA-256。只读取指定隔离 loopback Hub 的演示会话，拒绝重定向、混入其他会话及单会话超 10000 条记录；排除 payload、正文和参数，脱敏本次随机令牌、临时工作区根和常见凭证模式。异常不生成成功清单。
+- 修改文件：`extension/ide/extension.cjs`、`package.json`、`test.cjs`、`README.md`，新增 `reminders.cjs`、`reminders.test.cjs`；`server/app/preferences.py`，新增 `command_notifications.py`；`server/tests/codearts_security_e2e.mjs`，新增 `test_command_notifications.py`；`tools/demo.mjs`、`verify-release.mjs`，新增 `audit-export.mjs`、`audit-export.test.mjs`、`demo-export.test.mjs`；同步 `docs/DELIVERY_RUNBOOK.md`、`TASK_ACCEPTANCE.md`、`TASK_CARDS.md` 及本记录。提醒模块已列入扩展包文件清单，一键验证入口已接入提醒、脱敏、Demo 导出与正常退出检查。
+- 验证：服务端命令通知、配置流程、命令审批/策略与审计展示专项 `9 passed, 1 warning`，耗时 99.11 秒；警告为既有 Starlette TestClient/httpx 依赖弃用提示。最后调整回执时间后单独复跑命令通知专项 `1 passed`，耗时 8.88 秒。IDE 输出 `IDE_T19_SIDEBAR_PASS`、`IDE_T01_T09_REMINDERS_PASS`、`IDE_REMINDER_POLICY_AND_SCOPE_PASS`，覆盖三档频率、持久去重、650 条偏好/205 条命令的分页、凭证/聊天隔离、旧响应/按钮失效、提醒 API 失败和不写权限。导出专项输出 `DEMO_AUDIT_EXPORT_REDACTION_PASS`，覆盖凭证/路径脱敏、payload 排除、校验和、重复导出、越界会话及失败不落成功清单。
+- 实际编译适配器与独立回环 Hub 输出 `CODEARTS_REMINDER_HUB_PASS`、`DEMO_AUDIT_EXPORT_PASS`、`CODEARTS_SECURITY_E2E_PASS`；导出 47 条记录，退出后审计包仍在。随后交互 Demo 正常停止专项输出 `DEMO_EXPORT_STOP_AND_CLEANUP_PASS`，验证前后两份导出均可读取、哈希匹配、令牌不在导出中、Hub 已停止。此项使用实际适配器回调，不声称已在真实 IDE Shell 中执行命令。脚本语法、扩展 JSON 与修改文件空白检查通过；本轮未重跑完整发布检查，不将历史全量结果作为本轮新结果。
+- 保留人工部分：CodeArts 最新源码对应的真实宿主提醒展示/按钮体验仍需人工验收，策略频率与业务授权选择交由管理员；不更改其他人工决策和验收结论。T22-2 继续暂缓，未接入 Checkpoint、未生成 VSIX、未调用线上 Hub 或云模型。`output/` 保持本地原样，运行审计包也不纳入版本库。
+
+## [2026-12-13] Codex · 关联操作回执与任务，提供核验状态快照
+
+- 记录时间为 2026-12-13（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `27e5f9f`。本轮只改后端、测试和开发记录，未提交或推送。
+- R00 在 Hub 写入执行证据的同一事务内，按会话、操作编号、宿主、主体和运行实例查找许可记录。只有任务归属唯一时才关联回执。迟到回执沿用原任务，缺失或歧义记录保留未归属状态，历史数据不回填。验收按 Hub 入账顺序核对许可和执行结果，待审批或拒绝后上报执行、多个终态冲突、再次申请后缺少新回执均转对账。
+- R01 首批状态覆盖契约已有的文件、授权、操作与人工核实四类证据。核验接口增加只读 `trusted_state`，按同一检查时刻返回缺口、有效期、剩余预算、人工与模型意见的指纹匹配情况和当前动作。采集与终验复查在审计中列出内容或状态发生变化的证据编号。查询不触发补证或模型调用。概率决策保留为研究方向，未设置新阈值或自动复用范围。
+- 修改文件包括 `server/app/operations.py`、`server/app/verification.py`、`server/app/verification_api.py`、`server/tests/test_verification.py`、`server/tests/codearts_security_e2e.mjs` 和本文件。
+- 验证覆盖核验、规划、命令通知及操作账本专项，共 71 项通过，1 条 Starlette TestClient 依赖弃用提示。编译后的 CodeArts、DSH 适配器与本机隔离 Hub 联调通过，包含 CodeArts 读取回执、双端文件版本变化后暂停验收、恢复原内容后重新核验。未进行真实 IDE 人工验收，未接入 T22-2。
+
+## [2026-12-13] Codex · D02-B 证据依赖图与中间结果局部重算
+
+- 记录时间为 2026-12-13（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或更新云端。
+- 在 `server/app/dependencies.py` 实现可选契约依赖图，修改 `verification.py`、`verification_api.py` 接入任务核验和审计。Hub 从原始运行输入核对摘要并建立本次运行的基线，在补证及提交验收时检查宿主正文和版本，按拓扑序处理文件、JSON Pointer、CSV 列、十进制求和、计数与依赖摘要。上游输出不变时可跳过下游计算。缺少可信字段、核验过期、权限不足或不同宿主的同一输入版本不一致时暂停复用。执行主体读取核验案例还要匹配案例会话所属任务。
+- `trusted_state.recovery` 展示每项输入和计算的状态。复用仅限确定性中间结果。原始文件版本变化仍暂停旧契约验收，权限、人工结论与模型意见沿用既有核验约束。未自动重写文档、重放外部操作或设置概率模型的业务风险阈值。
+- 修改 `server/web/index.html`、`portal.js`、`verification_panel.js`、`tour.html` 和 `tools/build-tour.cjs`，增加 `tools/build_recovery_examples.py` 与生成的 `server/web/recovery_examples.js`。保留现有样式与动效。门户和离线页回放固定样例，工作台读取实际任务接口。新增 `server/examples/planning/recovery/` 下的契约、候选方案、原表及报告，在 `README.md` 补充入口和复现步骤。
+- 新增 `server/tests/test_dependencies.py`，扩展 `server/tests/codearts_security_e2e.mjs`。核验、依赖图、规划、前端基础和审计展示专项 91 项通过，随后新增的示例一致性测试单独通过，均有既有 Starlette TestClient 依赖弃用提示。实际 CodeArts 和 DSH 适配器回环联调输出 `D02_SELECTIVE_RECOVERY_PASS`、`LIVE_EVIDENCE_VERIFICATION_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。只改负责人时复用 12.5，改金额后重算为 15.5，旧成果均被暂停验收。Edge 在 390 和 1366 像素宽度验证门户与离线页三个示例及区块宽度，脚本语法与改动空白检查通过。
+
+## [2026-12-13] Codex · D03-B 第一阶段，核验动作的概率估计与后台对照
+
+- 记录时间为 2026-12-13（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或更新云端。
+- 新增 `server/app/shadow.py`，修改 `verification.py`、`verification_api.py`、`planning_api.py`、`audit.py`。按任务和影响等级保存独立版本，支持文件缺失、文件过期、语义复核及 D02 局部重算对照。按成对校准样本估计动作的剩余错误概率，以单侧 95% Wilson 上界筛选，再按核验成本、恢复成本和预期错误损失之和排序。留出组只验证首选。样本不足、超限、并列或版本不匹配时不推荐。
+- 核验响应及状态变更审计保存规则动作、对照动作、证据指纹、版本和成本分解。读取对照不发出模型请求、不更改审批和验收决定。人工审批、授权及强制禁止项沿用原有路径。未配置实测成本、风险上限或自动接管策略。
+- 修改 `server/web/api.js`、`planning_page.js`、`verification_panel.js`、`index.html`、`portal.js`、`recovery_examples.js`、`tour.html`，以及 `tools/build_recovery_examples.py` 和 `README.md`。工作台支持导入对照样本、查看成本与分歧。免登录入口 `/ui/#/shadow` 回放合成数据，保留原有前端样式及动效。
+- 新增 `server/tests/test_shadow.py`，更新 `test_dependencies.py`、`codearts_security_e2e.mjs`。原有核验、依赖图、规划、前端基础与审计展示 92 项通过，新增对照 16 项通过。最后复跑对照及回放一致性共 17 项通过。警告为既有 Starlette TestClient 依赖弃用提示。适配器回环输出 `D03_SHADOW_COMPARISON_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。Edge 在 390 和 1366 像素宽度验证门户、离线页的三档演示切换。README 样例、脚本语法及空白检查通过。
+
+## [2026-12-14] Codex · D04-B 受控扰动与三组策略对照
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 新增 `server/experiments/robustness.py` 和 `server/tests/test_robustness.py`。在隔离内存中构造销售 CSV、退款 JSON 和工具回执，注入 15 类场景，调用现有依赖图、核验规则和概率估计器。校准、留出与测试案例分离，按原始整数数据独立核算候选。仅在实验内执行对照建议，未更改生产审批和调度逻辑。
+- 更新 `server/web/index.html`、`portal.js`、`tour.html`，生成 `server/web/experiment_results.js`。门户及离线页在 `/ui/#/experiments` 展示默认实验汇总和分场景结果。保留原有样式和动效。同步 `README.md` 的复现实验命令、指标分母及输出说明。
+- 默认种子 20261213，每场景 30 例。校准和留出各 150 对，独立测试 450 例，三组共 1350 次。全量、固定规则和自适应组分别在 270 个可计算案例中生成 270、210、240 份正确候选，计算成本分别为 1170、330、930 单位。三组均正确暂停 180 个必停案例，旧契约误放行均为 0/330。自适应组的 30 份错误全部出现在仅缓存发生偏差、输入版本未变的场景。等量合成扰动的错误比例不作为真实业务发生率。
+- 保持输入不变，将模拟单次错误损失从 40 降至 10 后，150 个版本变化案例的建议转为局部复用，自适应组正确候选降至 210。默认及低损失结果分别写入本机忽略目录 `server/data/experiments/d04-v1`、`d04-v1-low-loss`，保留汇总、成对样本、逐例记录与 CSV。
+- D04、依赖图、概率对照和前端基础专项 57 项通过，1 条既有 Starlette TestClient 依赖弃用提示。Edge 在 390 和 1366 像素宽度验证首页和离线页的总览、15 个场景切换及区块宽度。脚本语法及改动空白检查通过。
+
+## [2026-12-14] Codex · D05 中间结果完整性核验与局部重算
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 修改 `server/app/dependencies.py` 和 `verification_api.py`。在创建事件单独记录绑定任务、核验实例、运行、契约和节点的摘要。补证及验收复查时，逐个核对依赖签名、缓存值类型、输出摘要和原始记录。只重算不满足条件的节点，若输出恢复原值，后继节点可继续独立核验。旧任务隐藏缺少核验依据的复用快照，复查时从已核实的源数据重算。审计保留判定原因，沿用现有授权、版本冲突和验收流程。
+- 修改 `server/experiments/robustness.py`，从 D04 原始逐例结果和估计参数提取 `d04_reference.json`。逐一核对 450 个合成案例的输入、预期及三组核验动作，均与 D04 相同。自适应组核出 60 次缓存偏差，修正原先 30 个错误候选。冻结 D04 估计参数时，正确候选由 240/270 升至 270/270，成本由 930 升至 990。独立重新校准后，150 次版本变化均建议局部计算，成本为 390，与固定规则组相同。全量组成本为 1170。三组正确暂停 180/180，旧契约误放行 0/330。成本只计补证和节点重算。逐例记录存于本机忽略目录 `server/data/experiments/d05-v1`。
+- 更新 `server/web/verification_panel.js`、`portal.js`、`index.html`、`tools/build_recovery_examples.py` 和 `README.md`，重新生成 `recovery_examples.js`、`experiment_results.js` 和 `tour.html`。核验面板显示节点复用与重算理由，原有实验页面在参数和案例清单一致时展示 D04 对照。保持现有样式。
+- 更新 `server/tests/test_dependencies.py`、`test_robustness.py`、`codearts_security_e2e.mjs`。首轮含核验流程共 106 项通过。补充旧任务兼容后，复跑期间 4 项遇到 Windows 文件读取权限错误，恢复后依赖图、实验、策略及前端基础专项 65 项通过，1 条既有 Starlette 依赖弃用警告。本机隔离 Hub 的 CodeArts、DSH 适配器回环通过。Edge 在 390 和 1366 像素宽度验证门户和离线页总览、15 个场景及 D04/D05 对照。脚本语法及空白检查通过。
+- 当前核验可发现创建后缓存与原始记录的偏差。初次计算就出错且记录一致的情况需要独立复验。尚未设置额外复验预算、风险权重或生产调度策略。
+
+## [2026-12-14] Codex · D05-B 有限预算下的自适应独立复验
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮仅做离线研究和展示，未更改生产授权、验收和调度，未提交、推送或部署。
+- 新增 `server/app/recheck.py`。按来源和批量大小拟合批内错误数分布，使用超几何似然更新同批未查项的风险。对预算内候选按错误概率乘以可达报表单元格数、再除以复验成本排序。每项至多检查一次，记录选择原因、核验结果、风险变化与剩余预算。
+- 新增 `server/experiments/recheck.py` 和 `server/tests/test_recheck.py`。在创建记录前模拟初算少计，确保 16 个费用合计全部通过 D05 的摘要一致性检查。复验从原始整数列独立求和，评分另用生成时的整数和报表公式。240 个校准任务与 300 个测试任务分离。测试覆盖历史匹配、单点错误、同批集中出错、规律反转和全部正确。四种策略共享输入，在 8 档预算下共执行 9600 次。结果写入本机忽略目录 `server/data/experiments/d05-b-v1`。
+- 默认种子 20261214，演示预算 12，每 8 条明细计 1 单位。随机、固定规则、冻结风险和自适应分别发现 273、341、259、399 项错误，总数 642。224 份初算有误的任务中，分别有 187、165、164、128 份仍将错误传入报表。实际平均成本分别为 11.98、11.53、11.97、11.86 单位。另用 20261215、20261216、20261217 三个种子重复测试，预算 12 时自适应组分别发现 402/635、446/676、427/619 项错误。
+- 默认实验的规律反转组中，自适应发现 93/220 项，低于固定规则的 110/220 项。预算 4 时总体发现数也略低于固定规则。样本按五类等量构造，预算和来源分布只用于离线实验。
+- 更新 `README.md`、`server/web/index.html` 和 `portal.js`，生成 `recheck_results.js` 与 `tour.html`。`/ui/#/recheck` 沿用现有样式，支持场景筛选、预算切换和自适应首例逐步回放。复验、扰动实验、依赖图、概率对照及前端基础专项 75 项通过，1 条既有 Starlette 依赖弃用警告。Edge 在 390 和 1366 像素宽度验证门户与离线页的原有场景、复验总览和各场景的预算切换及回放。脚本语法与空白检查通过。
+
+## [2026-12-14] Codex · D06 分布漂移检测与复验策略保护
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮为离线实验和演示，未改变生产调度、授权、审批或验收，未提交、推送或部署。
+- 新增 `server/app/drift.py`。对同一批已经复验的结果，逐项比较分来源与合并来源两种条件概率。双向累积对数似然比达到门槛后，下一份任务切换策略并重置累计值。保护期间继续使用同批反馈。无观测时保持现状，切换不追加复验预算。
+- 新增 `server/experiments/drift.py`、`server/tests/test_drift.py`。对照始终稳定及中段反转后恢复两种任务序列，每条 180 份任务，扫描 8 档预算和 3 档证据倍数。与 D05-B 归档逐一比对 120 份共同案例指纹，全部相同。验证独立逐份执行所选策略与成对回放的决定、指标一致。汇总和逐例轨迹保存在本机忽略目录 `server/data/experiments/d06-v1`。
+- 默认种子 20261214、预算 12、证据倍数 100。第 61 份起规律反转，第 64 份启用保护。反转阶段固定规则、分来源、始终合并来源、D06 分别发现 110、93、145、144 项错误，共 220 项，分别有 47、46、37、38 份任务仍传播错误，共 53 份初算有误。第 121 份起规律恢复，第 143 份恢复按来源估计。恢复阶段 D06 发现 136 项，比 D05-B 少 9 项。全序列 D06 发现 413/597 项，D05-B 为 371/597，始终合并来源为 409/597。
+- 稳定对照在默认档未切换，证据倍数 10 时出现两次误触发。另用 20261215、20261216、20261217 三个种子复跑，默认档反转期间 D06 与 D05-B 的发现数分别为 121 对 86、132 对 101、135 对 105。两种预测器同时失准时可能缺乏可区分信号，证据倍数尚未用于生产。
+- 更新 `README.md`、`server/web/index.html`、`portal.js`，生成 `drift_results.js` 和 `tour.html`。`/ui/#/drift` 沿用原有样式，展示分阶段效果、触发及恢复时间和保护覆盖量。漂移、复验、扰动、依赖图、策略和前端基础专项共 86 项通过，1 条既有 Starlette 依赖弃用警告。Edge 在 390 和 1366 像素宽度下验证门户与离线版各 144 种参数组合及原有实验交互。脚本语法与空白检查通过。
+
+## [2026-12-14] Codex · D07 宿主文件独立复验与智能体反馈
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。工作台保留原有样式，未改变正式授权、审批和验收条件。
+- 新增 `server/app/live_recheck.py`，修改 `verification.py`、`planning.py`、`verification_api.py`、`audit.py`。由契约显式映射求和、计数节点与提交的 JSON 数值字段，指定每次运行的节点预算。Hub 复用经权限、完整性、版本和时效核对的宿主 CSV 或 JSON 证据，独立解析后精确求和或计数，分别报告成果分歧和 Hub 计算分歧。旧契约默认关闭。未配置校准时按影响量排序，提供频数后启用 D05-B，提供证据倍数后再启用 D06。状态按任务、契约、会话和提交主体隔离，任务删除时清理。重复补证与验收复查不重复扣费或推进漂移统计。
+- 更新 `server/app/mcp_server.py`，增加只读 `verification_feedback`，与 `GET /tasks/{task}/verification/cases/{case_id}/feedback` 共用核验结果。反馈仅提供建议、计数和相关节点 ID。修改 `server/web/verification_panel.js`、`server/web/tour.html`、`server/examples/planning/recovery/contract.json` 及 `README.md`，展示复验范围、差异、策略和配置方法。复算失败、证据过期或版本变化时不显示旧的一致结论。
+- 新增 `server/tests/test_live_recheck.py`，更新 `server/tests/codearts_security_e2e.mjs`。首轮专项测试 148 项通过，补充不可计算状态及重复记账断言后复跑 22 项通过，均有 1 条既有 Starlette 依赖弃用提示。Edge 在 390 和 1366 像素宽度验证工作台替身数据展示、门户及离线页。脚本语法和空白检查通过。
+- 本机使用临时 CSV、隔离 SQLite Hub、已构建 CodeArts Hook 与 DSH 适配器、真实 MCP stdio 工具调用。首次报告少报一行，MCP 提示修订 `rows`，提交修订版后两项均匹配，仍保留业务审批。改动源文件后暂停旧建议，恢复后原验收流程通过。输出 `D07_LIVE_RECHECK_MCP_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。报告生成及修订由回环脚本驱动，尚未验收真实 CodeArts IDE 和 DSH 会话中智能体自主调用、修订与重提。未设生产预算、校准频数、切换门槛或自动修订策略。
+
+## [2026-12-14] Codex · D08-B 受限自动修订与重新验收
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 新增 `server/app/repair.py`，修改 `dependencies.py`、`live_recheck.py`、`verification.py`、`planning_api.py`、`verification_api.py` 和 `mcp_server.py`。负责人在契约中显式设置 `verification.recheck.repair` 后，提交运行自动启动 D07 复验。Hub 在修订前重新取得宿主证据，检查版本、任务绑定和已核准候选路径。只改动被证实错误的 JSON 求和或计数字段，保留其余字节。独立复算错项，沿用已核实的正确计算，记录依赖影响范围。旧契约不启用，发布类契约不允许自动修订。
+- 初次核验沿用 D07 预算，后续每轮取证计 1 单位，每项修订和核算计 1 单位。明确可重试的临时取证失败受次数和成本双重限制。版本变化、权限不足、核算分歧、预算不足或其他确定性检查失败均停止并交人工。原版、修订版保留各自摘要和核验记录，子记录、父记录关联和审计在同一事务提交。修订版不继承人工决定或模型结论，最终验收仍复查证据。MCP 仅提供修订状态及新编号。
+- 修改 `server/web/planning_page.js`、`verification_panel.js`、`api.js` 和 `tour.html`。工作台显示更正、复用和转人工信息，沿用现有样式。修改后的文件仅在提交响应中返回，可在页面下载。未覆盖宿主文件，未持久保存整份成果。更新 `README.md`，增加 `server/examples/planning/recovery/contract-repair.json` 与 `report-error.json` 供演示。
+- 新增 `server/tests/test_repair.py`，扩展 `server/tests/codearts_security_e2e.mjs`。首轮专项 163 项通过，收紧事务提交及验收条件并补充样例和预算测试后，复跑修订、独立复验、MCP 共 47 项通过，均有 1 条既有 Starlette 依赖弃用警告。Edge 替身验证工作台提交、下载内容和退出清理，门户及离线页检查通过。脚本语法及空白检查通过。
+- 隔离 Hub 与临时 CSV 回环使用 CodeArts Hook、DSH 适配器和 MCP stdio。脚本提交少报一行的原稿，Hub 自动将行数从 1 改为 2，复用销售合计 12.5，原文件不变。修订版在责任人确认前无法通过验收，确认后通过。输出 `D08_AUTONOMOUS_REPAIR_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。尚未在真实 IDE 交互会话中验收，未执行生产环境写入或发布。
+
+## [2026-12-14] Codex · D09 复杂数值任务与配对消融实验
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 修改 `server/app/dependencies.py`、`live_recheck.py` 和 `repair.py`。新增最小值、最大值、中位数、双列乘积求和。主计算使用十进制数，独立核验按分数复算。乘积求和绑定同一证据内两个不同字段，任一列变化均重新核算。复用原有修订预算、证据版本与审批条件。
+- 新增 `server/experiments/ablation.py`、`server/web/ablation_results.js`，更新 `server/web/index.html`、`portal.js`、`tour.html` 和 `README.md`。在 `/ui/#/ablation` 对照库存估值、响应时延和用电统计，逐一关闭批内反馈、影响量排序、漂移保护、缓存复用或局部修订。实验组独立维护状态，线上契约不提供消融开关。
+- 在 `server` 执行 `python -B -m experiments.ablation --web --out data/experiments/d09-v1`，以 240 份费用任务校准，270 份合成报表、5 档预算、6 组方案共 8100 次评估。每份复验 8 项时，完整方案全对 142 份，错误格 287 个，其中汇总错误 73 个。关闭影响量排序后全对 144 份，错误格 386 个，其中汇总错误 153 个。两种目标存在取舍，沿用原排序。关闭复用后恢复阶段重算量从 147 项升至 4320 项，交付结果相同。实验仅对合成数值报表进行比较。
+- 新增 `server/tests/test_ablation.py`，修改 `test_repair.py` 和 `codearts_security_e2e.mjs`。算法、规划、核验及修订相关测试分两组运行，195 项和 14 项通过，有 1 条 Starlette 依赖弃用警告。隔离 Hub、临时 CSV、CodeArts Hook、DSH 适配器与 MCP 回环输出 `D09_MEDIAN_REPAIR_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。自动把误填的合计 12.5 更正为中位数 6.25，保留行数和源文件。未进行真实 IDE 人工会话验收。
+- 前端脚本语法检查及 `node tools/build-tour.cjs` 通过。临时 Edge 验证在线页和离线页在 390 与 1366 像素宽度下的任务、预算和消融选项组合，数值与汇总一致，沿用原有样式。
+
+## [2026-12-14] Codex · D10-B 多目标复验与后续任务影响
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 新增 `server/app/objectives.py`，修改 `recheck.py`、`live_recheck.py`、`repair.py`。契约可通过 `verification.recheck.objectives` 声明后续任务的输入和前序依赖。按可达关系处理多级传递和汇合去重。调度器根据同批错误数后验估计整体正确概率、当期传播范围和后续任务影响，按剩余预算反向贪心筛选。每次复验后重新规划。权重与校准频数由契约显式给出，旧契约维持原排序。后续任务仅用本地声明，不跨任务查询、执行或更改授权。
+- 修改 `server/web/verification_panel.js`、`index.html`、`portal.js`、`tour.html` 和 `README.md`。工作台分开列出依赖错项和输入未查的后续任务，修订后重新计算影响。新增 `server/examples/planning/recovery/contract-successors.json` 和 `report-successors.json`。销售示例只有一次复验预算，优先检查产品条数并从 1 更正为 2，补货计划仍提示存在未查输入。
+- 新增 `server/experiments/successors.py` 和 `server/web/successor_results.js`，扩展 `experiments/ablation.py` 的回放接口。运行 `python -B -m experiments.successors --web --out data/experiments/d10-b-v1`，复用 D09 的 270 份合成报表和样本指纹。5 档预算、3 组调度共 4050 次评估。每份核对 8 项时，D09 原策略、当期双目标、三目标的后续任务受影响次数分别为 338、344、285，当前错误格分别为 287、357、377。实验以相同权重比较各目标，受影响次数衡量合成任务链中的依赖范围，不推算实际业务失败率。
+- 新增 `server/tests/test_objectives.py`，扩展 `codearts_security_e2e.mjs`。相关回归 104 项及 D10 专项 26 项分批通过，存在 Starlette 依赖弃用提示。隔离 Hub、CodeArts Hook、DSH 与 MCP 回环输出 `D10_SUCCESSOR_RECHECK_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。前端脚本语法、离线构建、README 契约与实验数值校验通过。临时 Edge 验证在线及离线页在 390 和 1366 像素宽度的任务链与预算切换，保留原风格。未进行真实 IDE 人工会话验收。
+
+## [2026-12-14] Codex · D11-B 跨任务依赖发现与分级使用
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 新增 `server/app/lineage.py`，修改 `planning.py` 和 `planning_api.py`。输入和成果可绑定业务资源标识 `resource_id`。验收通过时记录宿主版本取证、字段提取、计算匹配与操作回执摘要。管理员通过 `GET /tasks/{task_id}/planning/runs/{run_id}/dependencies` 查询当前成员数据库内的跨任务关系。以契约、版本、实际输入、运行先后和验收证据识别依赖，按 JSON 路径段关联复验指标。经核对一致的下游计算结果可继续传递。同摘要副本、不同版本、歧义来源、证据缺失及本地业务词表匹配均只作线索。
+- 修改 `objectives.py`、`live_recheck.py` 和 `repair.py`。显式启用 `verification.recheck.objectives.discover` 后，将确认的关系合并到 D10-B 多目标调度，执行侧使用任务代号。已完成的复验保留当时快照，修订版不沿用原版自动依赖。分析规模超限退回原契约。未新增权限、自动执行或跨成员访问。
+- 修改 `server/web/planning_page.js`、`verification_panel.js`、`index.html`、`portal.js`、`tour.html` 和 `README.md`。工作台可重新查询后续依赖。新增 `server/experiments/lineage_demo.py`、`server/web/lineage_demo.js` 与 `/ui/#/lineage`，演示五种证据条件下的复验选择。调整 `experiments/successors.py`，D10 冻结实验的导出格式保持一致。
+- 新增 `server/tests/test_lineage.py` 并扩展 `codearts_security_e2e.mjs`。D11 专项 14 项与规划、依赖、复验、修订及验收相关回归 164 项分批通过，存在 Starlette 依赖弃用提示。隔离 Hub 回环中，DSH 在第二个任务读取修订版 JSON，验收后仅关联 `rows`，原稿显示版本差异。输出 `D11_VERSIONED_HANDOFF_PASS` 和 `CODEARTS_SECURITY_E2E_PASS`。脚本语法与离线构建通过，Edge 验证在线及离线演示在 390、1366 像素宽度的五种切换。未进行真实 IDE 人工会话验收。
+
+## [2026-12-14] Codex · 跨任务局部恢复与交互演示
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，本地基线 `3d84e0a`。本轮未提交、推送或部署。
+- 新增 `server/app/cascade.py`，修改 `planning_api.py`。管理员可通过 `GET /tasks/{task_id}/planning/runs/{run_id}/recovery` 获取依赖快照和文件清单，通过同路径 POST 提交新输入和原件。Hub 在同一成员空间内按已核实的依赖顺序重算和复核，生成新契约、候选路径和 JSON 成果，记录预览审计。仅处理配置数值复验的非发布任务，最多 16 个。原件、版本、预算或验收约束不符时停止整批生成。保留原件与原审批，按原流程重新验收。
+- 修改 `server/web/planning_page.js`、`api.js`、`index.html`、`portal.js`、`styles.css`、`tour.html` 和 `README.md`，新增 `recovery_flow.js`。工作台支持上传核对和下载待验收版本。门户 `/ui/#/recovery` 提供销售月报到补货单的本地交互，支持缺数暂停、局部重算、独立复核、版本下载和重置。原字段样例移到 `/ui/#/fields`。
+- 新增 `server/tests/test_cascade.py` 和 `tools/recovery-flow.test.mjs`，扩展 `server/tests/codearts_security_e2e.mjs`。相关服务端回归 178 项通过，跨任务专项 2 项通过，存在 Starlette 依赖弃用提示。专项验证两份草稿重新导入及验收、拒绝过期快照和错误原件。隔离 Hub 回环输出 `RECOVERY_PREVIEW_PASS`、`CODEARTS_SECURITY_E2E_PASS`。浏览器计算测试 3 项通过。Edge 在 390 与 1366 像素宽度核对在线页和离线页的操作、下载内容与布局。未重启现有 Hub，未进行真实 IDE 人工验收。
+
+## [2026-12-14] Codex · 销售月报与补货单在线核对
+
+- 记录时间为 2026-12-14（北京时间），实施人员 Codex，分支 `nod1fk`，基线 `3d84e0a`。本轮仅在本机临时空间运行新版预览，未提交、推送或部署至云端。
+- 新增 `server/app/recovery_demo.py`，在 `main.py` 和 `spaces.py` 接入免登录的固定示例 `/demo/recovery`。按 CSV 实际内容调用两级契约恢复，复核上传单据与应补数量的差额。导出前核对版本，返回补货 CSV 或含四份单据和摘要记录的 ZIP。上传文件仅在请求内处理。修改 `dependencies.py`、`live_recheck.py` 支持按需求和库存计算缺口及独立复核，修正 `cascade.py` 对单项验收失败的处理。
+- 新增 `server/web/recovery_ledger.js`，修改 `index.html`、`styles.css`、`portal.js`、`tools/build-tour.cjs`、`tour.html` 和 `README.md`。在线恢复页支持门店补报、自选文件、核对差额、修订单回传和原单恢复。离线版保留浏览器内计算。
+- 新增 `server/tests/test_recovery_demo.py`，扩展 `test_cascade.py`。普通与空间模式、恢复、依赖及复验相关测试共 57 项通过，存在 Starlette 依赖弃用提示。离线计算 3 项通过。Edge 在 390 和 1366 像素宽度核对样表、自选销量、错误输入暂停、下载与复核。

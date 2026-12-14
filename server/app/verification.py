@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .dependencies import DependencyNode, validate_graph
+from .live_recheck import LiveRecheck
+from .shadow import wilson_upper
 
 
 class Model(BaseModel):
@@ -60,6 +63,8 @@ class HumanQuestion(Model):
 class VerificationPolicy(Model):
     impact: Literal['draft', 'shared', 'publication']
     requirements: list[Requirement] = Field(min_length=1, max_length=12)
+    dependency_graph: list[DependencyNode] = Field(default_factory=list, max_length=64)
+    recheck: LiveRecheck | None = None
     max_supplements: int = Field(ge=0, le=5)
     max_model_calls: int = Field(ge=0, le=3)
     human_questions: list[HumanQuestion] = Field(default_factory=list, max_length=8)
@@ -69,10 +74,19 @@ class VerificationPolicy(Model):
     claim_pointer: str = Field(default='', max_length=500)
     model_processing_allowed: bool = False
     calibration_profile_id: str | None = Field(default=None, max_length=64)
+    shadow_profile_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     escalation_owners: list[str] = Field(min_length=1, max_length=20)
 
     @model_validator(mode='after')
     def consistent(self):
+        validate_graph(self.dependency_graph, self.requirements)
+        if self.recheck:
+            self.recheck.validate_graph(self.dependency_graph)
+            if self.recheck.repair:
+                if self.impact == 'publication':
+                    raise ValueError('publication requires human handling')
+                if self.recheck.budget == 0 or self.max_supplements < 1 + self.recheck.repair.max_attempts:
+                    raise ValueError('reserve initial collection and each repair attempt')
         if len({item.id for item in self.requirements}) != len(self.requirements):
             raise ValueError('duplicate fact IDs')
         if len({item.id for item in self.human_questions}) != len(self.human_questions):
@@ -122,17 +136,12 @@ class Calibration(Model):
 
 def calibration_metrics(body: Calibration):
     metrics = {}
-    z = 1.6448536269514722  # one-sided 95% Wilson upper bound, not an LLM confidence
     for split in ('calibration', 'holdout'):
         rows = [item for item in body.labels if item.split == split]
         accepted = [item for item in rows if item.verdict == 'supported' and item.citations_verified]
         n = len(accepted)
         failures = sum(not item.correct or item.needs_human for item in accepted)
-        if n:
-            p = failures / n
-            upper = (p + z * z / (2 * n) + z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n)
-        else:
-            upper = 1.0
+        upper = wilson_upper(failures, n)
         metrics[split] = dict(cases=len(rows), automatic_cases=n, false_allows=failures,
             false_allow_rate=failures / n if n else None, false_allow_upper_95=upper,
             human_escalation_rate=1 - n / len(rows),
@@ -199,6 +208,59 @@ def configured_verifier():
     return None
 
 
+def fact_condition(spec, fact, now):
+    """Describe a single observation using the contract's existing checks."""
+    if not fact:
+        return 'missing'
+    if now - fact['at'] > spec.max_age_seconds:
+        return 'expired'
+    status, value = fact['status'], fact['value']
+    if spec.source == 'file' and status == 'conflict' and spec.input_id and value.get('sha256'):
+        return 'changed'
+    if spec.source == 'operation' and status in ('ok', 'conflict'):
+        states = value.get('states', [])
+        if not states or states == ['unknown']:
+            return 'unknown'
+        if len(states) != 1 or states[0] not in ('success', 'fail', 'not_executed'):
+            return 'conflict'
+        if status == 'ok' and spec.expected_states is not None and states[0] not in spec.expected_states:
+            return 'terminal_mismatch'
+    return status
+
+
+def trusted_state(policy, state, *, now):
+    """Project evidence and budget without collecting data or granting authority."""
+    current = fingerprint(state['facts'])
+    observations, gaps = {}, []
+    for spec in policy.requirements:
+        fact = state['facts'].get(spec.id)
+        condition = fact_condition(spec, fact, now)
+        item = dict(source=spec.source, condition=condition)
+        if fact:
+            item.update(checked_at=fact['at'], expires_at=fact['at'] + spec.max_age_seconds)
+        if condition != 'ok':
+            gaps.append(dict(id=spec.id, reason=condition))
+        if spec.source == 'operation':
+            item.update(expected_states=spec.expected_states, states=fact['value'].get('states', []) if fact else [])
+            if spec.expected_states is None:
+                gaps.append(dict(id=spec.id, reason='unconfigured'))
+        observations[spec.id] = item
+
+    def binding(record):
+        if not record:
+            return 'absent'
+        return 'matching' if record['fingerprint'] == current else 'changed'
+
+    semantic = state.get('semantic')
+    return dict(assessed_at=now, impact=policy.impact, fingerprint=current, observations=observations,
+                gaps=gaps, remaining=dict(supplements=policy.max_supplements - state['supplements'],
+                                         model_calls=policy.max_model_calls - state['model_calls']),
+                answers={q.id: binding(state.get('answers', {}).get(q.id)) for q in policy.human_questions},
+                resolution=binding(state.get('resolution')),
+                semantic=dict(binding=binding(semantic), verdict=(semantic or {}).get('verdict'),
+                              citations_verified=(semantic or {}).get('citations_verified')))
+
+
 def route_case(policy: VerificationPolicy, state, *, now, calibrated=False):
     collecting = state.get('collecting')
     if collecting and now < collecting['deadline']:
@@ -208,21 +270,17 @@ def route_case(policy: VerificationPolicy, state, *, now, calibrated=False):
     for spec in policy.requirements:
         if spec.source == 'operation' and spec.expected_states is None:
             unconfigured.append(spec.id)
-        fact = state['facts'].get(spec.id)
-        if not fact or now - fact['at'] > spec.max_age_seconds or fact['status'] == 'missing':
+        condition = fact_condition(spec, state['facts'].get(spec.id), now)
+        if condition in ('missing', 'expired'):
             missing.append(spec.id)
-        elif fact['status'] == 'forbidden':
+        elif condition == 'forbidden':
             forbidden.append(spec.id)
-        elif fact['status'] == 'authorization':
+        elif condition == 'authorization':
             authorization.append(spec.id)
-        elif fact['status'] == 'conflict':
+        elif condition in ('conflict', 'changed', 'unknown'):
             conflicts.append(spec.id)
-        elif spec.source == 'operation':
-            states = fact['value'].get('states', [])
-            if len(states) != 1 or states[0] not in ('success', 'fail', 'not_executed'):
-                conflicts.append(spec.id)
-            elif spec.expected_states is not None and states[0] not in spec.expected_states:
-                terminal_mismatches.append(spec.id)
+        elif condition == 'terminal_mismatch':
+            terminal_mismatches.append(spec.id)
     base = dict(missing=missing, conflicts=conflicts, forbidden=forbidden,
                 authorization=authorization, terminal_mismatches=terminal_mismatches,
                 unconfigured=unconfigured, fingerprint=fingerprint(state['facts']))

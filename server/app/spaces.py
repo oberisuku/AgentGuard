@@ -210,7 +210,7 @@ class SpaceIngress:
             return
         path = scope["path"]
         web = transport == "http"
-        if web and (path in ("/health", "/ui", "/ui/", "/space/bootstrap")
+        if web and (path in ("/health", "/ui", "/ui/", "/space/bootstrap", "/demo/recovery")
                     or re.fullmatch(r"/ui/[a-z_]+\.(?:html|js|css)", path)):
             await self.app(scope, receive, send)
             return

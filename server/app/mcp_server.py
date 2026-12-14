@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from typing import Literal
 from urllib.parse import quote
 
@@ -42,6 +43,56 @@ async def list_pending(session_id: str | None = None, task_id: str | None = None
                        limit: int = 50, cursor: int | None = None) -> str:
     """查看当前配置凭证可见的待审批项；不返回正文或真实文件目标。"""
     return json.dumps(await _approvals.pending(session_id, task_id, limit, cursor), ensure_ascii=False)
+
+
+@mcp.tool()
+async def verification_feedback(task_id: str, case_id: str) -> str:
+    """只读查看成果复验建议。review_revision 表示已有修订版，请用 repair.verification_id 查看。结果不授予执行权限。"""
+    if (not task_id.strip() or len(task_id) > 200 or task_id in ('.', '..')
+            or '/' in task_id or '\\' in task_id or not re.fullmatch('[0-9a-f]{32}', case_id)):
+        raise ValueError('E_MCP_INVALID')
+    path = f'/tasks/{quote(task_id, safe="")}/verification/cases/{case_id}/feedback'
+    data = await _approvals.request('GET', path)
+    allowed = ('advisory_only', 'advice', 'checked', 'total', 'artifact_nodes', 'hub_nodes', 'repair')
+    return json.dumps({key: data[key] for key in allowed if key in data}, ensure_ascii=False)
+
+
+def delivery_path(task_id, candidate_id, session_id):
+    if (not task_id.strip() or len(task_id) > 200 or task_id in ('.', '..')
+            or '/' in task_id or '\\' in task_id or not re.fullmatch('[0-9a-f]{32}', candidate_id)
+            or not session_id.strip() or len(session_id) > 200):
+        raise ValueError('E_MCP_INVALID')
+    return f'/tasks/{quote(task_id, safe="")}/planning/delivery'
+
+
+async def delivery_status(task_id: str, candidate_id: str, session_id: str) -> str:
+    """查询本轮交付进度。只有 accepted 表示已通过人工验收。"""
+    path = delivery_path(task_id, candidate_id, session_id)
+    data = await _approvals.request('GET', path, params=dict(candidate_id=candidate_id, session_id=session_id))
+    return json.dumps(data, ensure_ascii=False)
+
+
+async def submit_delivery(task_id: str, candidate_id: str, session_id: str, parent_run_id: str | None = None) -> str:
+    """写完契约指定的 JSON 后提交。revise_fields 时只修订列出的字段，另存修订版后带原 run_id 重提。其他状态停下。"""
+    path = delivery_path(task_id, candidate_id, session_id)
+    if parent_run_id is not None and not re.fullmatch('[0-9a-f]{32}', parent_run_id):
+        raise ValueError('E_MCP_INVALID')
+    try:
+        data = await _approvals.request('POST', path, body=dict(candidate_id=candidate_id, session_id=session_id,
+                                                               parent_run_id=parent_run_id))
+    except ApprovalBridgeError as exc:
+        stage = {'E_DELIVERY_SOURCE': 'source_changed', 'E_DELIVERY_INITIAL': 'initial_state_changed',
+                 'E_DELIVERY_ORIGINAL': 'draft_changed', 'E_DELIVERY_CONTRACT': 'contract_changed',
+                 'E_DELIVERY_FIELDS': 'revision_rejected', 'E_DELIVERY_EVIDENCE': 'wait_for_evidence'}.get(str(exc))
+        if not stage:
+            raise
+        data = dict(stage=stage, code=str(exc))
+    return json.dumps(data, ensure_ascii=False)
+
+
+if os.getenv('AGENTGUARD_MCP_ALLOW_DELIVERY') == '1' and not _approvals.allow_writes and not _approvals.admin_token:
+    mcp.tool()(delivery_status)
+    mcp.tool()(submit_delivery)
 
 
 async def operator_decision(approval_id, action, scope='once', reason=''):

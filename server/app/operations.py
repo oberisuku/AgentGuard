@@ -40,6 +40,27 @@ def operation_identity(payload):
     return None
 
 
+async def receipt_task(db, ev, operation_id, principal):
+    """Resolve the task from the Hub's permission segment, never from a later binding."""
+    runtime_id = ev.payload.get('runtime_id')
+    if runtime_id is not None and not isinstance(runtime_id, str):
+        return None
+    # An operation can have several approval attempts. A reused ID spanning tasks
+    # within one runtime cannot be attributed to either by arrival order.
+    async with db.execute(
+        """SELECT DISTINCT e.task_id
+           FROM operation_evidence e JOIN audit_log a ON a.id=e.audit_id
+           WHERE e.session_id=? AND e.operation_id=? AND e.segment='permission'
+             AND a.agent=? AND a.principal IS ?
+             AND CASE WHEN json_valid(a.payload)
+                      THEN json_extract(a.payload,'$.runtime_id') IS ? ELSE 0 END
+           LIMIT 2""",
+        (ev.session_id, operation_id, ev.agent.value, principal, runtime_id),
+    ) as cursor:
+        matches = await cursor.fetchall()
+    return matches[0][0] if len(matches) == 1 else None
+
+
 async def write_evidence(db, ev, event_id, audit_id, record, *, approval_id=None, authorization_id=None):
     payload = ev.payload
     operation_id = operation_identity(payload)
@@ -51,6 +72,7 @@ async def write_evidence(db, ev, event_id, audit_id, record, *, approval_id=None
         target = payload.get("tool")
     target = target[:2048] if isinstance(target, str) and target else None
     state = basis = approver = digest = None
+    task_id = record.task_id
     if ev._permit_request:
         segment = "permission"
         state = {"ok": "allow", "suspicious": "ask", "block": "deny"}[record.verdict.value]
@@ -58,6 +80,7 @@ async def write_evidence(db, ev, event_id, audit_id, record, *, approval_id=None
         approver = "user" if record.authorization_source == "user" else "rule"
     elif kind == "tool_result":
         segment = "execution"
+        task_id = await receipt_task(db, ev, operation_id, record.principal)
         state = payload.get("state")
         if state not in ("success", "fail", "not_executed"):
             state = "unknown"
@@ -74,7 +97,7 @@ async def write_evidence(db, ev, event_id, audit_id, record, *, approval_id=None
         "event_type,at,target,state,basis,approver_source,task_id,digest,approval_id) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?,(SELECT id FROM approvals WHERE auth_id=? AND state='Approved')))",
         (event_id, audit_id, ev.session_id, operation_id, segment, kind, ev.timestamp, target,
-         state, basis, approver, record.task_id, digest, approval_id, authorization_id),
+         state, basis, approver, task_id, digest, approval_id, authorization_id),
     )
 
 

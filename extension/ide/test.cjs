@@ -6,12 +6,15 @@ const path = require('node:path');
 
 let provider, choose, onMessage, detailFailure = false, approvalWaiting = true;
 const writes = [], errors = [], opened = [], copied = [], commands = new Map();
+const information = [], reminderLines = [], stored = new Map();
+let preferenceRows = [], commandRows = [], reminderFailure = false;
 const origin = 'http://127.0.0.1:8080';
 const secrets = new Map([['agentguard.adminToken', 'fixture-secret'], ['agentguard.adminOrigin', origin]]);
 const folder = path.resolve('fixture-workspace');
 const context = {
   subscriptions: [], secrets: { get: async key => secrets.get(key) },
   globalStorageUri: { fsPath: path.resolve('fixture-global-storage', 'agentguard.agentguard-console') },
+  globalState: { get: (key, fallback) => stored.get(key) ?? fallback, update: async (key, value) => stored.set(key, value) },
 };
 let activeChat = 'chat-a';
 const sessionFor = id => 'codearts-' + createHash('sha256').update(id).digest('hex').slice(0, 24);
@@ -47,7 +50,8 @@ const ide = {
       return new Promise(resolve => { choose = resolve; });
     },
     showErrorMessage: async error => errors.push(error),
-    showInformationMessage: async () => {},
+    showInformationMessage: async (message, action) => { information.push({ message, action }); },
+    createOutputChannel: () => ({ appendLine: line => reminderLines.push(line), clear: () => { reminderLines.length = 0; }, show() {}, dispose() {} }),
   },
 };
 const load = Module._load;
@@ -73,6 +77,15 @@ global.fetch = async (url, options) => {
     return response({});
   }
   if (path === '/approvals/pending') return response({ items: approvalWaiting ? [approval] : [] });
+  if (path === '/notifications') {
+    if (reminderFailure) return { ok: false, status: 503, json: async () => ({}) };
+    const params = new URL(url).searchParams;
+    const rows = params.get('type') === 'preference' ? preferenceRows : commandRows.filter(row =>
+      !params.has('after_id') || row.notification_id > Number(params.get('after_id')));
+    return response({ items: rows });
+  }
+  if (path === '/policy/command-guard') return response({ guardCommands: true, commandGuardList: ['bash'],
+    reminder_frequency: 'high_risk_only', deny_tokens: ['rm'], ask_tokens: ['mv'] });
   if (path === '/approvals/1/target') return response({ ...approval, target: '/repo/a.txt' });
   if (path === '/denied') return response({ items: [denied] });
   if (path === '/denied/7/target') {
@@ -171,7 +184,30 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     await onMessage({ action: 'rollback' });
     assert.deepEqual(opened, [origin + '/ui/#/review-presets', origin + '/ui/#/alerts',
       origin + '/ui/#/rollbacks?session_id=' + secondSession]);
+    preferenceRows = [{ rule_ref: 71, session_id: secondSession, agent: 'codearts', default_behavior: 'allow', target: '目标 #abc', operation: 'read' }];
+    commandRows = [{ notification_id: 81, session_id: secondSession, task_id: 'task', agent: 'codearts', tool: 'bash',
+      command_guard: 'on', in_guard_list: true, decision: 'allow', risk_tokens: [], policy_version: 1, occurred_at: Date.now() / 1000 + 1 }];
+    await onMessage({ action: 'refresh' }); await settle();
+    assert.match(view.webview.html, /执行后偏好提醒/);
+    assert.match(view.webview.html, /命令纳管=开/);
+    assert(information.some(row => row.message.includes('执行后偏好提醒') && row.action === '打开偏好设置'));
+    assert(information.some(row => row.message.includes('命令 bash') && row.message.includes('放行')));
+    const count = information.length;
+    await onMessage({ action: 'refresh' }); await settle();
+    assert.equal(information.length, count, 'refresh must not repeat reminders');
+    await onMessage({ action: 'reminder-history' });
+    assert(reminderLines.some(line => line.includes('当前会话命令历史')));
+    await onMessage({ action: 'preferences' });
+    await onMessage({ action: 'operations' });
+    assert.equal(opened.at(-2), origin + '/ui/#/preferences');
+    assert.equal(opened.at(-1), origin + '/ui/#/operations?session_id=' + secondSession);
+    reminderFailure = true;
+    await onMessage({ action: 'refresh' });
+    assert.match(view.webview.html, /提醒暂不可用/);
+    assert.equal(writes.length, 0, 'reminders must never mutate permissions');
+    assert.doesNotMatch(view.webview.html + reminderLines.join('\n') + information.map(row => row.message).join('\n'), /fixture-secret|\/repo\//);
     console.log('IDE_T19_SIDEBAR_PASS');
+    console.log('IDE_T01_T09_REMINDERS_PASS');
   } finally {
     context.subscriptions.forEach(item => item.dispose());
   }

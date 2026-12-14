@@ -59,6 +59,7 @@ from .preferences import build_preferences_router
 from .suggestions import build_suggestions_router, submit_suggestion
 from .policy import PolicyService, build_policy_router
 from .planning_api import build_planning_router
+from .recovery_demo import router as recovery_demo_router
 from .verification_api import build_verification_router
 from .session_view import build_session_view_router
 from .permission_reviews import build_review_router, command_replay, request_approval
@@ -450,6 +451,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AgentGuard", lifespan=lifespan)
 app.add_middleware(InstanceBoundary)
+app.include_router(recovery_demo_router)
 
 
 @app.exception_handler(RequestValidationError)

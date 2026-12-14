@@ -44,8 +44,17 @@ class ApprovalBridge:
                     identity = await client.get('/ui/auth', params={'include_subject': 'true'})
                     if identity.status_code != 200 or 'admin' not in identity.json().get('roles', []):
                         raise ApprovalBridgeError('E_MCP_ADMIN_REQUIRED')
-                response = await client.request(method, path, params=params, json=body)
+                delivery = path.endswith('/planning/delivery')
+                response = await client.request(method, path, params=params, json=body, timeout=120 if delivery else 10)
                 if response.status_code not in (200, 201):
+                    if delivery and response.status_code in (403, 409):
+                        detail = response.json().get('detail')
+                        if detail in ('E_VERIFY_SESSION', 'E_SESSION_SCOPE', 'E_PLAN_REVIEW_REQUIRED',
+                                      'E_DELIVERY_READ', 'E_DELIVERY_EVIDENCE', 'E_DELIVERY_INITIAL',
+                                      'E_DELIVERY_SOURCE', 'E_DELIVERY_ORIGINAL', 'E_DELIVERY_FIELDS',
+                                      'E_DELIVERY_EXEC_REQUIRED', 'E_DELIVERY_PATH', 'E_DELIVERY_CONTRACT',
+                                      'E_DELIVERY_CHANGED'):
+                            raise ApprovalBridgeError(detail)
                     # Never relay arbitrary upstream text, URLs or credentials to an agent.
                     codes = {401: 'E_MCP_CREDENTIAL', 403: 'E_MCP_FORBIDDEN', 404: 'E_MCP_NOT_FOUND',
                              409: 'E_ALREADY_RESOLVED', 410: 'E_APPROVAL_EXPIRED', 422: 'E_MCP_INVALID'}

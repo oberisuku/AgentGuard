@@ -1,0 +1,296 @@
+{
+  "protocol": "d04-v1",
+  "config": {
+    "seed": 20261213,
+    "repeats": 30,
+    "minimum_cases": 20,
+    "maximum_residual_risk": 0.4,
+    "loss_per_error": 40
+  },
+  "manifest": "fa50e45dbfa21085e02543601be42828e98c1c3081cf205bc4a1d9a82d9bca6c",
+  "metrics": {
+    "all": {
+      "full": {
+        "successes": 270,
+        "total_cost": 1170
+      },
+      "rules": {
+        "successes": 210,
+        "total_cost": 330
+      },
+      "adaptive": {
+        "successes": 240,
+        "total_cost": 930
+      }
+    },
+    "clean": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 0
+      }
+    },
+    "metadata": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 120
+      }
+    },
+    "amount": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 60
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 180
+      }
+    },
+    "multiple": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 90
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 210
+      }
+    },
+    "offsetting": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 30
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 150
+      }
+    },
+    "intermediate": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 60
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 180
+      }
+    },
+    "silent_intermediate": {
+      "full": {
+        "successes": 30,
+        "total_cost": 120
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    },
+    "missing": {
+      "full": {
+        "successes": 30,
+        "total_cost": 150
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 30
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 30
+      }
+    },
+    "expired": {
+      "full": {
+        "successes": 30,
+        "total_cost": 150
+      },
+      "rules": {
+        "successes": 30,
+        "total_cost": 30
+      },
+      "adaptive": {
+        "successes": 30,
+        "total_cost": 30
+      }
+    },
+    "unavailable": {
+      "full": {
+        "successes": 0,
+        "total_cost": 30
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 30
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 30
+      }
+    },
+    "conflict": {
+      "full": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    },
+    "failed": {
+      "full": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    },
+    "unknown": {
+      "full": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    },
+    "forbidden": {
+      "full": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    },
+    "approval": {
+      "full": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "rules": {
+        "successes": 0,
+        "total_cost": 0
+      },
+      "adaptive": {
+        "successes": 0,
+        "total_cost": 0
+      }
+    }
+  },
+  "estimates": {
+    "method": "paired_empirical_v1",
+    "impact": "shared",
+    "verifier_model": null,
+    "cost_unit": "offline operation",
+    "loss_per_error": 40.0,
+    "minimum_cases": 20,
+    "maximum_residual_risk": 0.4,
+    "groups": {
+      "version_changed": {
+        "candidates": [
+          {
+            "action": "selective",
+            "verification": 0.0,
+            "recovery": 1.6,
+            "calibration": {
+              "cases": 150,
+              "errors": 30,
+              "risk": 0.2,
+              "upper_95": 0.2588225404007132,
+              "passes": true
+            },
+            "holdout": {
+              "cases": 150,
+              "errors": 30,
+              "risk": 0.2,
+              "upper_95": 0.2588225404007132,
+              "passes": true
+            },
+            "residual_loss": 8.0,
+            "expected_loss": 9.6
+          },
+          {
+            "action": "full",
+            "verification": 0.0,
+            "recovery": 5.6,
+            "calibration": {
+              "cases": 150,
+              "errors": 0,
+              "risk": 0.0,
+              "upper_95": 0.017717388595710818,
+              "passes": true
+            },
+            "holdout": {
+              "cases": 150,
+              "errors": 0,
+              "risk": 0.0,
+              "upper_95": 0.017717388595710818,
+              "passes": true
+            },
+            "residual_loss": 0.0,
+            "expected_loss": 5.6
+          }
+        ],
+        "reason": null,
+        "recommendation": "full"
+      }
+    }
+  }
+}

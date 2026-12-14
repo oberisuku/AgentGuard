@@ -105,10 +105,20 @@ def build_preferences_router(get_store, authenticate):
         return await read_pending(authenticate(x_agentguard_token, READ_ROLES), session_id, limit, cursor)
 
     @router.get('/notifications')
-    async def notifications(type: Literal['preference'], session_id: str | None = None,
+    async def notifications(type: Literal['preference', 'command'], session_id: str | None = None,
                             limit: int = Query(50, ge=1, le=100), cursor: int | None = Query(None, ge=1),
+                            after_id: int | None = Query(None, ge=0),
                             x_agentguard_token: str | None = Header(None)):
-        return await read_pending(authenticate(x_agentguard_token, READ_ROLES), session_id, limit, cursor)
+        principal = authenticate(x_agentguard_token, READ_ROLES)
+        if type == 'preference':
+            return await read_pending(principal, session_id, limit, cursor)
+        if cursor is not None and after_id is not None:
+            raise HTTPException(422, 'E_NOTIFICATION_CURSOR')
+        from .command_notifications import list_commands
+        from .policy import read_policy
+        async with transaction(get_store()) as db:
+            policy = await read_policy(db)
+        return await list_commands(get_store(), principal, session_id, limit, cursor, after_id, policy)
 
     @router.get('/preferences')
     async def history(limit: int = Query(50, ge=1, le=100), cursor: int | None = Query(None, ge=1),
