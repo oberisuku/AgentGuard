@@ -95,14 +95,37 @@ function activate(context) {
     await refresh();
   }
 
-  async function switchSpace() {
+  const workspace=require('./workspace.cjs');
+  function currentProject(){
+    const folders=vscode.workspace.workspaceFolders || [];
+    if (process.platform!=='win32'||vscode.env.remoteName||folders.length!==1||!context.extensionPath)return;
+    try{return workspace.project(folders[0].uri.fsPath);}catch{return;}
+  }
+  function status(p){
+    try{return p?workspace.state(p):'';}catch{return 'broken';}
+  }
+  async function onboard(){
+    const p=currentProject();
+    if(!p || !vscode.workspace.isTrusted)throw Error('请打开一个受信任的本地项目目录。');
+    if(!activeSpace){await switchSpace();return;}
+    const selected=activeSpace;
+    const answer=await vscode.window.showWarningMessage('接入当前目录？',{
+      modal:true,detail:p.root+'\n空间：'+selected.name+'\n将在此目录安装操作守卫。新会话的操作和消息按策略上报所选空间。协作配对仍单独管理。'
+    },'确认接入');
+    if(answer!=='确认接入'||currentProject()?.root!==p.root||selected!==activeSpace)return;
+    if(status(p)==='missing')workspace.install(p,join(context.extensionPath,'guard'));
+    await switchSpace(selected);
+    if(await vscode.window.showInformationMessage('守卫已配置。保存工作后重新加载窗口，并新建聊天。','重新加载窗口')==='重新加载窗口')
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+  async function switchSpace(preselected) {
     if (popupBusy) throw new Error('请先关闭当前审批窗口。');
     if (process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN) {
       throw new Error('CodeArts 由固定执行令牌启动。请从桌面直接打开 CodeArts 再切换空间。');
     }
     const profiles = context.globalState.get('agentguard.spaces', []);
     const add = { label: '添加空间', description: '输入网页令牌和 IDE 执行令牌' };
-    const choice = await vscode.window.showQuickPick([
+    const choice = preselected ? {profile:preselected} : await vscode.window.showQuickPick([
       ...profiles.map(profile => ({ label: profile.name, description: profile.origin, profile })), add,
     ], { title: 'AgentGuard 空间' });
     if (!choice) return;
@@ -135,7 +158,8 @@ function activate(context) {
       throw new Error('网页令牌和 IDE 令牌必须属于同一空间的同一成员。');
     }
     profile = { ...profile, id: web.member_id, name: web.space_name };
-    const path = process.env.AGENTGUARD_CODEARTS_PROFILE || join(homedir(), '.agentguard', 'codearts-space.json');
+    const project=currentProject();
+    const path = project && ['ready','profile','missing'].includes(status(project)) ? project.profile : process.env.AGENTGUARD_CODEARTS_PROFILE || join(homedir(), '.agentguard', 'codearts-space.json');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const temporary = path + '.' + randomBytes(16).toString('hex');
     try {
@@ -287,7 +311,10 @@ function activate(context) {
     if (observedChat !== undefined && !manuallySelected) {
       const matches = observedChat
         ? sessions.filter(item => item.session_id.endsWith('-' + observedChat)) : [];
-      const match = matches.length === 1 ? matches[0] : undefined;
+      const project=currentProject();
+      const match = project && ['ready','profile','missing'].includes(status(project))
+        ? matches.find(item=>item.session_id===project.prefix+'-'+observedChat)
+        : matches.length===1 ? matches[0] : undefined;
       const id = match?.session_id ?? '';
       if (id && (switched || id !== selectedSession)) viewedAt.set(id, Date.now() / 1000);
       selectedSession = id;
@@ -299,7 +326,10 @@ function activate(context) {
 
   function render(force = false) {
     if (!view) return;
-    const state = JSON.stringify([approvals, denials, sessions, config, selectedSession,
+    const p=currentProject(), guard=status(p);
+    const needsSetup=guard==='missing'||guard==='profile';
+    const setupText={missing:'此目录尚未安装操作守卫，发送消息无法绑定。',profile:'请关联当前目录的空间，再重新加载窗口。',conflict:'检测到其他插件入口，未覆盖。请检查项目插件配置。',broken:'守卫文件不完整，请检查项目配置。'}[guard];
+    const state = JSON.stringify([guard,p?.root,approvals, denials, sessions, config, selectedSession,
       observedChat, manuallySelected, error, alertCount, candidateCount, activeSpace]);
     if (!force && state === renderedState) return;
     renderedState = state;
@@ -311,7 +341,7 @@ function activate(context) {
     const used = current ? lastUsed(current) : 0;
     const recent = used ? '<p class="follow">最近使用 ' + timeTag(used) + '</p>' : '';
     const follow = manuallySelected ? '手动选择' : observedChat === undefined ? '' : '跟随右侧聊天';
-    const pending = observedChat ? '此聊天尚未绑定，请在右侧发送一条消息。' : '暂无已绑定会话。';
+    const pending = setupText || (observedChat ? '等待聊天登记。若已发消息，请确认当前空间、工作区审批和守卫加载状态，再新建聊天。' : '暂无已绑定会话。');
     const approvalRows = approvals.map(item => card(item, true,
       button('核对并审批', 'approve', item.approval_id))).join('');
     const denialRows = denials.map(item => card(item, false,
@@ -328,6 +358,8 @@ ${button('配置连接', 'configure', '', 'secondary')}${button('切换空间', 
 ${activeSpace ? '<p class="follow">当前空间 · ' + escape(activeSpace.name) + '</p>' : ''}
 <section class="scope" aria-labelledby="scope-title">
 <h2 id="scope-title">会话审核</h2>
+${p ? '<p class="follow">'+escape(p.root)+'</p>' : ''}
+${needsSetup ? button(activeSpace?'接入当前目录':'选择空间','onboard') : ''}
 <label for="session">会话${follow ? ' · ' + follow : ''}</label>
 <select id="session"${sessions.length ? '' : ' disabled'}>${options}</select>
 ${current ? button('复制会话 ID', 'copy-session', current.session_id, 'quiet') : ''}
@@ -496,7 +528,8 @@ for (const id of ['session', 'custom']) {
       const listener = selected.webview.onDidReceiveMessage(async msg => {
         try {
           const { action, id, session } = msg;
-          if (action === 'assistant') await openAssistant();
+          if (action === 'onboard') await onboard();
+          else if (action === 'assistant') await openAssistant();
           else if (action === 'configure') await configure();
           else if (action === 'switch-space') await switchSpace();
           else if (action === 'refresh') await refresh();
@@ -531,6 +564,10 @@ for (const id of ['session', 'custom']) {
       void refresh();
     },
   }));
+  if(status(currentProject())==='missing' && activeSpace)
+    void vscode.window.showInformationMessage('AgentGuard · 当前目录尚未接入，操作未受守卫审核。','接入当前目录').then(choice=>{
+      if(choice==='接入当前目录')void onboard().catch(report);
+    });
   const timer = setInterval(refresh, 1500);
   timer.unref?.();
   context.subscriptions.push({ dispose() { disposed = true; clearInterval(timer); } });

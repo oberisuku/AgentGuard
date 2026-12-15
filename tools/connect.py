@@ -62,6 +62,13 @@ def project_mode(base):
     return mode
 
 
+def bundled_runtime(config):
+    entry=config/'plugin/index.js'
+    return (entry.is_file() and entry.read_bytes().strip()==b"export { AgentGuardPlugin } from '../agentguard-runtime/index.js';"
+            and (config/'agentguard-runtime/index.js').is_file()
+            and (config/'agentguard-runtime/node_modules/ws/package.json').is_file())
+
+
 def plans(target,base,mode='team'):
     config=target/'.codeartsdoer'
     plugin=config/'plugin'
@@ -74,7 +81,7 @@ def plans(target,base,mode='team'):
     dist=PROJECT/'extension'/'hooks'/'dist'
     if not (dist/'index.js').exists():
         raise ValueError('请先构建 extension/hooks')
-    if not (config/'node_modules'/'ws'/'package.json').exists():
+    if not bundled_runtime(config) and not (config/'node_modules'/'ws'/'package.json').exists():
         raise ValueError('请先在目标项目中执行 npm install --prefix .codeartsdoer ws@8')
     result={}
     package=plugin/'package.json'
@@ -82,8 +89,10 @@ def plans(target,base,mode='team'):
         raise ValueError('现有插件目录与 ES 模块不兼容，未写入')
     if not package.exists():
         result[package]={'type':'module'}
+    entry=plugin/'index.js'
+    managed=entry.is_file() and entry.read_bytes().strip()==b"export { AgentGuardPlugin } from '../agentguard-runtime/index.js';"
     for p in list(dist.glob('*.js'))+[dist/'build-info.json']:
-        result[plugin/p.name]=p.read_bytes()
+        result[(config/'agentguard-runtime' if managed else plugin)/p.name]=p.read_bytes()
     if mode=='solo':
         return result
     existing=read(mcp) if mcp.exists() else {}
@@ -210,11 +219,12 @@ def main():
             exe=args.exe.resolve(strict=True)
             if exe.name.lower()!='deepseek harness.exe':
                 raise ValueError('请选择 DeepSeek Harness.exe')
-            env=dict(os.environ,AGENTGUARD_DSH_PROFILE=str(base/'profile.json'),
+            env=dict({k:v for k,v in os.environ.items() if not k.startswith('AGENTGUARD_')},
+                     AGENTGUARD_DSH_PROFILE=str(base/'profile.json'),
                      AGENTGUARD_WORKSPACE=str(target),AGENTGUARD_DSH_MODE='spaces',
                      AGENTGUARD_DSH_TASK='',AGENTGUARD_DSH_COLLAB='1',
                      AGENTGUARD_HTTP=cfg['origin'],AGENTGUARD_DSH_WS='ws'+cfg['origin'][4:]+'/ws/agent')
-            subprocess.Popen([str(exe)],cwd=exe.parent,env=env)
+            subprocess.Popen([str(exe)],cwd=target,env=env)
             print('已请求启动 DSH。请在 DSH 中打开',target,'并在网页核对会话。')
             return
         if args.action=='pair':

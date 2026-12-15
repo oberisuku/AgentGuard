@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, realpathSync, mkdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeConfig } from '../src/index.js';
@@ -21,22 +22,34 @@ assert.equal(coop.workspaceRoot, 'fixture-workspace');
 const previousProject = {...installed, workspaceRoot:'old-workspace'};
 assert.equal(normalizeConfig(previousProject).workspaceRoot,'old-workspace');
 const scratch=mkdtempSync(join(tmpdir(),'ag-profile-'));
-const profile=join(scratch,'profile.json');
+const homeKey=process.platform==='win32'?'USERPROFILE':'HOME';
+const saved=process.env[homeKey];
+process.env[homeKey]=realpathSync.native(scratch);
+const root=join(process.env[homeKey],'协同开发测试');
+mkdirSync(root);
+const key=createHash('sha256').update(process.platform==='win32'?root.toLowerCase():root).digest('hex').slice(0,20);
+const base=join(process.env[homeKey],'.agentguard','projects',key);
+mkdirSync(base,{recursive:true});
+const profile=join(base,'profile.json');
+process.env.AGENTGUARD_WORKSPACE=root;
 try {
   writeFileSync(profile,JSON.stringify({origin:'http://127.0.0.1:18085',token:'test-fixture'}));
   process.env.AGENTGUARD_DSH_PROFILE=profile;
   process.env.AGENTGUARD_HTTP='http://127.0.0.1:18085';
   assert.equal(normalizeConfig(installed).token,'test-fixture');
-  assert.equal(normalizeConfig(previousProject).workspaceRoot,'fixture-workspace');
+  assert.equal(normalizeConfig(previousProject).workspaceRoot,root);
   delete process.env.AGENTGUARD_WORKSPACE;
-  assert.equal(normalizeConfig(previousProject).workspaceRoot,'old-workspace');
+  assert.throws(()=>normalizeConfig(previousProject),/缺少项目/);
+  process.env.AGENTGUARD_WORKSPACE=scratch;
+  assert.throws(()=>normalizeConfig(previousProject),/不匹配/);
+  process.env.AGENTGUARD_WORKSPACE=root;
   process.env.AGENTGUARD_HTTP='http://localhost:8080';
   assert.throws(()=>normalizeConfig(installed),TypeError);
 } finally {
   delete process.env.AGENTGUARD_DSH_PROFILE;
   delete process.env.AGENTGUARD_HTTP;
-  unlinkSync(profile);
-  rmdirSync(scratch);
+  if (saved) process.env[homeKey]=saved; else delete process.env[homeKey];
+  rmSync(scratch,{recursive:true});
 }
 process.env.AGENTGUARD_DSH_WS = 'http://127.0.0.1:18085';
 assert.throws(() => normalizeConfig(installed), /hubUrl/);

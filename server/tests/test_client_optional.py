@@ -9,6 +9,8 @@ import pytest
 
 @pytest.fixture
 def cli(tmp_path,monkeypatch):
+    # Windows MCP inspects subprocess.Popen when importing its process types.
+    importlib.import_module('mcp.server.fastmcp')
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]/'tools'))
     cli=importlib.import_module('assistant_cli')
     helper=cli.connect
@@ -85,3 +87,19 @@ def test_legacy_team_preserves_pairing(cli):
     assert (target/'.codeartsdoer/mcp/mcp_settings.json').read_bytes()==old
     assert app.connect.read(base/'pair.json')['room']=='old-room'
     menu('4')
+
+def test_sidebar_workspace_upgrade(cli):
+    app,target,base,menu=cli
+    config=target/'.codeartsdoer'
+    save=app.connect.save
+    save(base/'profile.json',dict(token='fixture',origin=app.connect.ORIGIN,memberId='member',spaceId='space'))
+    save(config/'plugin/index.js',b"export { AgentGuardPlugin } from '../agentguard-runtime/index.js';")
+    save(config/'agentguard-runtime/index.js',b'original')
+    save(config/'agentguard-runtime/node_modules/ws/package.json',{})
+    (config/'node_modules/ws/package.json').unlink()
+    save(config/'mcp/mcp_settings.json',{'mcpServers':{'other':{}}})
+    menu('2','y','','y')
+    assert app.connect.project_mode(base)=='team'
+    assert (base/'dsh-mcp/package.json').exists()
+    assert set(app.connect.read(config/'mcp/mcp_settings.json')['mcpServers'])=={'other','agentguard-collaboration'}
+    assert (config/'plugin/index.js').read_bytes().startswith(b'export')

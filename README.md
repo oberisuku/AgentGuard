@@ -2,7 +2,7 @@
 
 CodeArts 主导的智能体安全与协作中心。单独使用 CodeArts 即可审核操作、查看记录和恢复文件。接入 DSH 后，可由 CodeArts 委托任务、传递成果并跟踪版本变更。
 
-[在线体验](https://agentguard.gsr1.cn/ui/#/home) · [Windows 快速开始](docs/PRELIMINARY_CLIENT.md) · [R5 验收与构建](docs/R5.md) · [更新日志](CHANGELOG.md)
+[在线体验](https://agentguard.gsr1.cn/ui/#/home) · [Windows 快速开始](docs/PRELIMINARY_CLIENT.md) · [下载 Windows 客户端](https://github.com/oberisuku/AgentGuard/releases/latest/download/clients.zip) · [R8 发行说明](https://github.com/oberisuku/AgentGuard/releases/tag/r8) · [更新日志](CHANGELOG.md)
 
 [协同中心本机开发版](docs/COLLABORATION_LOCAL.md)支持隔离演示 CodeArts 主导委托、双端成果传递和接口版本复核。
 

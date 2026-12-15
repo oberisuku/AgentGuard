@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export interface SpaceProfile {
   origin: string;
@@ -10,7 +11,16 @@ export interface SpaceProfile {
   memberId: string;
 }
 
-export const profilePath = process.env.AGENTGUARD_CODEARTS_PROFILE
+const dir=dirname(fileURLToPath(import.meta.url));
+function localProfile() {
+  if (basename(dirname(dir))!=='.codeartsdoer') return;
+  const root=realpathSync.native(dirname(dirname(dir)));
+  const key=createHash('sha256').update(process.platform==='win32'?root.toLowerCase():root).digest('hex').slice(0,20);
+  const path=join(homedir(),'.agentguard','projects',key,'profile.json');
+  if (basename(dir)==='agentguard-runtime'||existsSync(path)) return path;
+}
+export const managedProfile=localProfile();
+export const profilePath = managedProfile || process.env.AGENTGUARD_CODEARTS_PROFILE
   || join(homedir(), '.agentguard', 'codearts-space.json');
 
 export function readSpaceProfile(): SpaceProfile | null {

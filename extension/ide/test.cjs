@@ -191,7 +191,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(writes.shift(), ['/review-presets/sessions/' + secondSession, { preset: 'off' }]);
     activeChat = 'not-bound';
     await onMessage({ action: 'refresh' });
-    assert.match(view.webview.html, /此聊天尚未绑定/);
+    assert.match(view.webview.html, /等待聊天登记/);
     await onMessage({ action: 'review-presets' });
     assert.deepEqual(opened, [origin + '/ui/#/review-presets']);
     // SB-23：语义告警 / 可疑操作回滚 区块与入口（T23/T22）

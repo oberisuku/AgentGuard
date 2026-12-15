@@ -24,7 +24,7 @@ import { HubClient, type HubEvent, type Instruction } from './hub_client.js';
 import { RestClient } from './rest_client.js';
 import { loadBuildVersion, loadRuntimeConfig } from './runtime_config.js';
 import { readVerificationFile, verifyRollbackPath } from './resource_identity.js';
-import { ownsChat, profilePath, readSpaceProfile, type SpaceProfile } from './space_profile.js';
+import { managedProfile, ownsChat, profilePath, readSpaceProfile, type SpaceProfile } from './space_profile.js';
 import {
   extractFilePath,
   isCommandTool,
@@ -786,7 +786,7 @@ function createHooks(ctx: HostContext, profile?: SpaceProfile | null) {
 }
 
 export const AgentGuardPlugin = async (ctx: HostContext = {}) => {
-  const useProfile = process.env.AGENTGUARD_CODEARTS_PROFILE
+  const useProfile = managedProfile || process.env.AGENTGUARD_CODEARTS_PROFILE
     || !(process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN);
   if (!useProfile) {
     const { close, ...hooks } = createHooks(ctx);
@@ -794,7 +794,7 @@ export const AgentGuardPlugin = async (ctx: HostContext = {}) => {
   }
 
   let profile: SpaceProfile | null = null;
-  let profileRequired = Boolean(process.env.AGENTGUARD_CODEARTS_PROFILE);
+  let profileRequired = Boolean(managedProfile || process.env.AGENTGUARD_CODEARTS_PROFILE);
   let signature: string | undefined;
   let hooks: ReturnType<typeof createHooks> | undefined;
   function refresh() {

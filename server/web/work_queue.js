@@ -1,3 +1,4 @@
+import { assessment } from './security_pages.js';
 import { askUser } from './dialog.js';
 import { mountSignal } from './signal_motion.js';
 import { icon } from './icons.js';
@@ -45,6 +46,24 @@ function timestamp(at) {
   return time;
 }
 
+export function groupAssessments(items) {
+  const judged = [];
+  const unchecked = new Map();
+  for (const item of items) {
+    const reason = assessment(item);
+    if (reason) {
+      const key = JSON.stringify([item.session_id || item.alert_id,item.judge_status]);
+      const group = unchecked.get(key) || {count:0, latest:item};
+      group.count++;
+      if (item.at > group.latest.at) group.latest=item;
+      unchecked.set(key,group);
+      continue;
+    }
+    judged.push(item);
+  }
+  return {unchecked,judged};
+}
+
 export async function renderWork(root, identity, onError, refresh, canReadAlerts = true) {
   const [spaces, approvals, alerts, sessions] = await Promise.all([
     identity ? apiClient.get('/space/workspaces') : null,
@@ -59,7 +78,7 @@ export async function renderWork(root, identity, onError, refresh, canReadAlerts
   const titles = new Map((sessions?.data ?? []).map(s=>[s.session_id,s]));
   const categories = [
     {key:'review',title:'操作审批',label:'待审批',glyph:'FilePenLine',response:approvals},
-    {key:'risk',title:'语义告警',label:'待处置',glyph:'TriangleAlert',response:alerts},
+    {key:'risk',title:'语义待核对',label:'待处置',glyph:'TriangleAlert',response:alerts},
     {key:'space',title:'工作区',label:'待确认',glyph:'FolderCheck',response:spaces},
   ].filter(c=>c.response);
   const incomplete = categories.filter(c=>!c.response.ok);
@@ -71,12 +90,19 @@ export async function renderWork(root, identity, onError, refresh, canReadAlerts
       desc:auditOperation(item,ctx), host:item.agent ?? ctx?.agent, sid:item.session_id,
       action:link(identity?.can_approve === false?'查看详情':'核对审批','#/approvals/'+encodeURIComponent(item.approval_id))});
   }
-  for (const item of alerts?.data?.items ?? []) {
+  const {unchecked,judged}=groupAssessments(alerts?.data?.items ?? []);
+  for (const item of judged) {
     const session = titles.get(item.session_id);
     rows.push({kind:'risk',at:item.at,title:riskTypes[item.risk_type] ?? item.risk_type,
       desc:session?.conversation_title || '会话 …' + item.session_id.slice(-12),sid:item.session_id,
       host:item.judge_status === 'judged_ai'?'华为云 AI':item.judge_status === 'judged_builtin_degraded'?'内置规则':'未判定',
       action:link('查看告警','#/alerts?'+new URLSearchParams({session_id:item.session_id,alert_id:item.alert_id}))});
+  }
+  for (const {count,latest:item} of unchecked.values()) {
+    const sid=item.session_id;
+    rows.push({kind:'risk',at:item.at,title:assessment(item)+' · '+count+' 条',
+      desc:titles.get(sid)?.conversation_title || '会话 …'+sid.slice(-12),sid,
+      host:'未判定',label:'待核对',action:link('查看会话记录','#/alerts?'+new URLSearchParams({session_id:sid}))});
   }
   for (const item of spaces?.data?.items ?? []) {
     if (item.approved_at) continue;
@@ -106,6 +132,7 @@ export async function renderWork(root, identity, onError, refresh, canReadAlerts
   const tools=ui('div','filters'), tabs=ui('div','tabs'), find=ui('label','search'), search=node('input');
   search.type='search'; search.placeholder='搜索事项、来源或会话'; search.setAttribute('aria-label',search.placeholder);
   find.append(icon('Search'),search); tools.append(tabs,find);
+  if (unchecked.size) inbox.append(node('p','本页按会话合并未判定消息，计为一项待核对。未判定不代表发现风险，已判定告警逐条展示。'));
   const grid=ui('div','queue'), head=ui('div','qrow qhead'), list=node('div'), foot=ui('div','qfoot');
   const sort=node('button','提交时间');sort.append(icon('ArrowDown')); sort.title='切换时间排序';
   head.append(node('span','事项与目标'),node('span','来源'),node('span','状态'),sort,node('span','操作'));
@@ -123,7 +150,7 @@ export async function renderWork(root, identity, onError, refresh, canReadAlerts
       const row=ui('article','qrow '+r.kind), left=ui('div','subject'), box=ui('span','glyph');
       box.append(icon(cat.glyph)); const text=node('div');text.append(node('h3',r.title),node('p',r.desc)); left.append(box,text);
       const source=ui('span','source',hosts[r.host]??r.host??'未记录');
-      const chip=ui('span','chip',cat.label);
+      const chip=ui('span','chip',r.label || cat.label);
       r.action.className='qaction';
       r.action.replaceChildren(r.action.textContent,icon('ChevronRight'));
       row.append(left,source,chip,timestamp(r.at),r.action); list.append(row);

@@ -1,6 +1,6 @@
 # Windows 客户端接入与验收
 
-下载 clients.zip 并解压到固定目录，另备一个独立的测试项目。需要 CodeArts、Python 3.11 至 3.13 和 Node.js（含 npm）。DSH 仅用于双端协作。
+下载 [clients.zip](https://github.com/oberisuku/AgentGuard/releases/latest/download/clients.zip) 并解压到固定目录，另备一个独立的测试项目。需要 CodeArts、Python 3.11 至 3.13 和 Node.js（含 npm）。DSH 仅用于双端协作。
 
 1. 在客户端目录的 PowerShell 运行 `.\AgentGuard.cmd check-env` 检查环境，然后运行 `.\AgentGuard.cmd 1`。输入项目目录，新项目回车默认仅 CodeArts。按提示安装 ws、输入客户端接入码并确认备份。
 2. 在 CodeArts 扩展页面从 VSIX 安装包内侧栏扩展。保存工作并退出 CodeArts。
@@ -20,3 +20,31 @@
 - CodeArts 执行「查收前端交付，核对依赖版本，运行前后端测试。报告实测结果与尚未验证的部分，不再改动代码。」
 
 录制时隐藏所有令牌、配对配置和个人目录。未观察到空闲主动提醒时，展示真实的查收动作。视频按 team.mp4、review.mp4、verify.mp4 命名，每条不超过两分钟。
+
+## R8 使用提示
+
+- 侧栏自动接入的项目可选 7 补齐双端配置。切换项目时先完全退出两个应用，再从助手选 2 并确认两端打开相同的项目文件夹。
+- 首次安装要联网下载 Python 依赖。若长时间停在 Installing client dependencies，请检查当前网络能否访问所配置的 pip 源。在客户端目录运行以下命令可查看具体错误。
+
+```powershell
+.\.client-env\Scripts\python.exe -I -m pip install --timeout 15 --retries 1 httpx
+```
+
+## 从源码构建 Windows 客户端
+
+在仓库根目录执行以下命令，产物位于 dist/r8。仅构建客户端无需历史 ECS 部署包。
+
+```powershell
+npm --prefix extension/hooks ci
+npm --prefix extension/hooks run build
+py -3.11 tools/build_client_r8.py --client-only
+```
+
+## 本地可信核验示例
+
+在已装好服务端依赖的 Windows 源码环境中运行以下命令。示例使用预置的错误报告和项目的独立复算、JSON 字段修订函数。第二条命令在示例目录生成 report-draft.json，原报告不变。示例不连接线上 Hub，负责人和单位仍需人工核对。
+
+```powershell
+.\server\examples\planning\video-03\verify.cmd
+.\server\examples\planning\video-03\verify.cmd --repair
+```

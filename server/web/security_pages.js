@@ -251,13 +251,24 @@ async function showRollbacks(parent, sid, request, isAdmin, auth, focusOperation
   await showRollbackHistory(history, sid, request);
 }
 
+// The API stores "other" as a placeholder for incomplete assessments.
+export function assessment(item) {
+  switch (item.judge_status) {
+    case 'undetermined': return '未能完成语义判定';
+    case 'unparsable': return '消息无法解析';
+    case 'judged_ai':
+    case 'judged_builtin_degraded': return '';
+    default: return '待核对判定状态';
+  }
+}
+
 async function showAlerts(parent, sid, request, range, cursor, focusAlert) {
   const query = { ...range, ...(sid ? { session_id: sid } : {}), ...(cursor ? { cursor } : {}) };
   const page = await request(apiClient.get('/alerts', query));
   if (!page) return;
   if (!page.items.length) parent.append(el('p', '没有语义告警。'));
   for (const item of page.items) {
-    const card = details(parent, `${label(item.judge_status)} · ${label(item.risk_type)} · ${label(item.disposition)}`);
+    const card = details(parent, `${label(item.judge_status)} · ${assessment(item) || label(item.risk_type)} · ${label(item.disposition)}`);
     card.classList.add('alert-detail');
     const body = el('div');
     const path = `/alerts/${item.alert_id}`;
@@ -265,7 +276,7 @@ async function showAlerts(parent, sid, request, range, cursor, focusAlert) {
       const alert = await request(apiClient.get(path));
       if (!alert) return;
       body.replaceChildren(el('p', alert.snippet_summary));
-      facts(body, [['会话', alert.session_id], ['时间', time(alert.at)], ['严重度', label(alert.severity)],
+      facts(body, [['会话', alert.session_id], ['时间', time(alert.at)], ['严重度', assessment(alert) ? '未评估' : label(alert.severity)],
         ['判定状态', label(alert.judge_status)], ['处置', label(alert.disposition)],
         ['消息 ID', alert.related_message_id], ['关联操作', alert.related_operation_id]]);
       for (const row of alert.history) body.append(el('p', `${time(row.at)} · ${row.actor} · ${label(row.disposition)}`));
@@ -280,7 +291,7 @@ async function showAlerts(parent, sid, request, range, cursor, focusAlert) {
           operation.focus();
         }));
       card.querySelector('summary').textContent =
-        `${label(alert.judge_status)} · ${label(alert.risk_type)} · ${label(alert.disposition)}`;
+        `${label(alert.judge_status)} · ${assessment(alert) || label(alert.risk_type)} · ${label(alert.disposition)}`;
     }
     card.append(body);
     card.addEventListener('toggle', () => { if (card.open && !body.hasChildNodes()) void load(); });

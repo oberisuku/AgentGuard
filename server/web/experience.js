@@ -47,7 +47,21 @@ export function mountExperience(){
     if(sessionToken.get()&&!await askUser('将切换当前登录空间，确认继续？'))return;
     sessionToken.clear();sessionToken.set(tokens.web);location.replace('#/');location.reload();
    };
-   actions.append(copyButton(tokens.web,'复制网页体验码'),copyButton(tokens.exec,'复制客户端接入码'),enter);
+   const download=document.createElement('button');
+   download.textContent='下载体验密钥 TXT';
+   download.onclick=()=>{
+    const text=['AgentGuard · '+space,location.origin+'/ui/#/login','首次接入后有效 48 小时',
+     '此文件包含明文密钥，请勿上传、分享或放入项目目录。','',
+     '网页体验码（控制台 / 侧栏网页管理令牌）',tokens.web,'',
+     '客户端接入码（安装助手 / 侧栏 IDE 执行令牌）',tokens.exec,''].join('\r\n');
+    const url=URL.createObjectURL(new Blob(['\uFEFF',text],{type:'text/plain;charset=utf-8'}));
+    const link=document.createElement('a');
+    link.href=url;link.download='AgentGuard-'+space.replace(/[^\w\u4e00-\u9fff-]/g,'_')+'.txt';
+    document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+   };
+   msg.textContent=space+' 已创建。进入控制台前请保存两种码。TXT 含明文密钥，请勿分享、录屏或存入项目目录。';
+   actions.append(download,copyButton(tokens.web,'复制网页体验码'),copyButton(tokens.exec,'复制客户端接入码'),enter);
    area.replaceChildren(msg,actions);
   }catch{msg.textContent='网络异常，请稍后再试。';}
  };

@@ -19,8 +19,9 @@
  */
 
 import os from 'node:os';
-import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { randomUUID, createHash } from 'node:crypto';
 import { collaborationNotifier, watchCollaboration } from './collaboration.js';
 
 const runtimeId = randomUUID();
@@ -46,7 +47,7 @@ import { RISK_TOKENS_VERSION } from './command_risk.js';
  *  0.3.1：AC11 离线兜底 + AC2/AC10 命令级审批重放 + TC-C2/C5 审批事实注入（agent.inject）。
  *  0.4.0：安全加固上报侧——T15 消息追加序号、T16 数据源声明、T21 三段 operation_id +
  *         执行结果 state、T22 写前快照上传 + 回滚内容写回、T23 消息流保障。 */
-const PLUGIN_VERSION = '0.4.0';
+const PLUGIN_VERSION = '0.4.1';
 
 /**
  * 可选服务：`tools` 服务提供 `tools/pre-execute` / `tools/result` 事件。
@@ -100,6 +101,16 @@ export function normalizeConfig(raw) {
   }
   // 助手按项目同时指定连接配置和根目录，避免沿用上次安装时固定的目录。
   const launchRoot = process.env.AGENTGUARD_WORKSPACE?.trim() || undefined;
+  if (profile) {
+    if (!launchRoot) throw new TypeError('DSH 缺少项目路径，请使用助手选 2 启动');
+    const root = realpathSync.native(launchRoot);
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    const id = createHash('sha256').update(key).digest('hex').slice(0,20);
+    const expected = resolve(os.homedir(), '.agentguard', 'projects', id, 'profile.json');
+    if (realpathSync.native(process.env.AGENTGUARD_DSH_PROFILE) !== expected) {
+      throw new TypeError('DSH 项目与空间配置不匹配，请完全退出后使用助手选 2 启动');
+    }
+  }
   const num = (v, fallback) => {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -371,6 +382,7 @@ export function apply(ctx, config) {
         ? rest.bindSession(sessionId, configuredTask, fields)
         : rest.registerWorkspace(sessionId, fields))
         .then((res) => {
+          if (sessionBind.get(sessionId) !== pending) return '';
           if (res.ok) {
             const taskId = configuredTask || res.taskId;
             const firstRegistration = !registeredSessions.has(sessionId);
@@ -380,13 +392,13 @@ export function apply(ctx, config) {
             return taskId;
           }
           // 失败不缓存：Hub 后启动/网络抖动恢复后可以重试
-          sessionBind.delete(sessionId);
+          if (sessionBind.get(sessionId) === pending) sessionBind.delete(sessionId);
           log('warn', configuredTask ? `[agentguard] 会话绑定失败 ${sessionId}` :
             '[agentguard] 工作区等待确认。请检查控制台「待处理」，确认后重试操作。');
           return '';
         })
         .catch((err) => {
-          sessionBind.delete(sessionId);
+          if (sessionBind.get(sessionId) === pending) sessionBind.delete(sessionId);
           log('error', `[agentguard] 会话绑定异常 ${sessionId}：${err}`);
           return '';
         });
@@ -427,7 +439,11 @@ export function apply(ctx, config) {
     });
     const disposeTracking = ctx.on('agent/disposed', ({ agent }) => {
       const sid = sessionIdOf(agent);
-      if (knownAgents.get(sid) === agent) knownAgents.delete(sid);
+      if (knownAgents.get(sid) === agent) {
+        knownAgents.delete(sid);
+        sessionBind.delete(sid);
+        registeredSessions.delete(sid);
+      }
     });
 
     // Hub 每次握手成功（首次 / 重连）都补一次绑定，避免"Hub 后启动 → 永远未绑定"

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SpaceProfile } from './space_profile.js';
 
 export function loadBuildVersion(): string {
@@ -13,7 +14,11 @@ export function loadBuildVersion(): string {
 }
 
 export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string } = {}, profile?: SpaceProfile | null) {
-  const workspace = resolve(ctx.worktree || ctx.directory || process.cwd());
+  // An installed project hook belongs to its own .codeartsdoer directory,
+  // even when CodeArts reports a parent Git worktree.
+  const plugin = dirname(fileURLToPath(import.meta.url));
+  const installed = ['plugin','agentguard-runtime'].includes(basename(plugin)) && basename(dirname(plugin))==='.codeartsdoer';
+  const workspace = installed ? dirname(dirname(plugin)) : resolve(ctx.directory || ctx.worktree || process.cwd());
   const configPath = process.env.AGENTGUARD_CONFIG || join(workspace, '.agentguard.json');
   let file: Record<string, unknown> = {};
   try {
@@ -28,14 +33,14 @@ export function loadRuntimeConfig(ctx: { worktree?: string; directory?: string }
     }
   }
   const value = (key: string) => typeof file[key] === 'string' ? (file[key] as string).trim() : '';
-  const root = process.env.AGENTGUARD_WORKSPACE_ROOT?.trim() || value('workspaceRoot') || workspace;
+  const root = installed && profile ? workspace : process.env.AGENTGUARD_WORKSPACE_ROOT?.trim() || value('workspaceRoot') || workspace;
   if (!isAbsolute(root)) throw new Error('AgentGuard workspaceRoot 必须是绝对路径');
   const workspaceRoot = realpathSync.native(root);
   const host = hostname();
   const clientOs: 'windows' | 'posix' = process.platform === 'win32' ? 'windows' : 'posix';
   const key = createHash('sha256').update(JSON.stringify([host,
     clientOs === 'windows' ? workspaceRoot.toLowerCase() : workspaceRoot])).digest('hex').slice(0, 20);
-  const sessionId = process.env.AGENTGUARD_SESSION?.trim() || value('sessionId') || `codearts-${key}`;
+  const sessionId = installed && profile ? `codearts-${key}` : process.env.AGENTGUARD_SESSION?.trim() || value('sessionId') || `codearts-${key}`;
   const taskId = profile ? '' : process.env.AGENTGUARD_TASK?.trim() || value('taskId');
   const token = profile?.token ?? (process.env.AGENTGUARD_EXEC_TOKEN || process.env.AGENTGUARD_TOKEN || 'dev-token-change-me');
   const trusted = new URL(profile?.origin || process.env.AGENTGUARD_URL || 'http://127.0.0.1:8080');

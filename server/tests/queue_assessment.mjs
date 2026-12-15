@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {groupAssessments} from '../web/work_queue.js';
+import {assessment} from '../web/security_pages.js';
+const items=Array.from({length:7},(_,at)=>({at,session_id:at<2?'old':'current',judge_status:'undetermined',risk_type:'other'}));
+items[4]={...items[4],judge_status:'judged_ai',risk_type:'malicious_instruction'};
+const {unchecked,judged}=groupAssessments(items.reverse());
+assert.deepEqual(judged.map(x=>x.at),[4]);
+assert.deepEqual([...unchecked.values()].map(x=>[x.latest.at,x.count]),[[6,4],[1,2]]);
+assert.equal(assessment({judge_status:'judged_builtin_degraded',risk_type:'other'}),'');
+assert.ok(assessment({judge_status:'unparsable'}));
+console.log('QUEUE_GROUP_PASS');

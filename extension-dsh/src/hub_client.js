@@ -116,6 +116,8 @@ export class HubClient {
 
     this._started = false;
     this._stopping = false;
+    this._handshake = null;
+    this._unavailable = '';
     this._attempt = 0;
     this._reconnectTimer = null;
     this._heartbeatTimer = null;
@@ -130,6 +132,7 @@ export class HubClient {
   /** 启动连接循环（幂等）。 */
   start() {
     if (this._started) return;
+    this._unavailable = '';
     this._started = true;
     this._stopping = false;
     this._connect();
@@ -141,6 +144,8 @@ export class HubClient {
     this.resourceProbes.clear();
     this._stopping = true;
     this._started = false;
+    clearTimeout(this._handshake);
+    this._emit('unavailable', 'DSH 守卫已停止');
     if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
     if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
     this._reconnectTimer = null;
@@ -204,12 +209,46 @@ export class HubClient {
     return `${this.hubUrl}${sep}token=${encodeURIComponent(this.token)}`;
   }
 
+  // Gate only unsent operations. Never replay a permit, lease or validation.
+  waitForReady(signal, budget = 8000) {
+    return new Promise((resolve, reject) => {
+      const done = reason => {
+        clearTimeout(timer);
+        offReady();
+        offStop();
+        signal?.removeEventListener('abort', cancel);
+        if (!reason) return resolve();
+        reject(Object.assign(new Error(reason), { code: signal?.aborted ? 'ABORTED' : 'HUB_OFFLINE' }));
+      };
+      const cancel = () => done('操作已取消');
+      const offReady = this.on('ready', () => done());
+      const offStop = this.on('unavailable', done);
+      const timer = setTimeout(() => done('Hub 握手超时。请核对网络，完全退出 DSH 后用 AgentGuard.cmd 选 2 启动当前双端项目。'),
+        Math.min(8000, budget > 0 ? budget : 8000));
+      signal?.addEventListener('abort', cancel, {once:true});
+      if (signal?.aborted) cancel();
+      else if (this.ready) done();
+      else if (!this._started || this._unavailable) done(this._unavailable || 'Hub 未启动');
+    });
+  }
+
+  async _remainingBudget(signal, timeoutMs) {
+    const start = Date.now();
+    await this.waitForReady(signal, timeoutMs);
+    if (!timeoutMs) return 0;
+    const remaining = timeoutMs - Math.max(0, Date.now() - start);
+    if (remaining <= 0) throw Object.assign(new Error('等待 Hub 超时'), { code:'TIMEOUT' });
+    return remaining;
+  }
+
   _connect() {
     if (this._stopping) return;
     const Ctor = globalThis.WebSocket;
     if (typeof Ctor !== 'function') {
       // Node < 22 没有内置 WS 客户端；明确报错，避免静默不工作
       this.log('error', '[hub] 当前运行时没有全局 WebSocket（需要 Node >= 22）');
+      this._unavailable = 'DSH 运行环境缺少 WebSocket，请更新 DSH';
+      this._emit('unavailable', this._unavailable);
       this._emit('fatal', new Error('no global WebSocket'));
       return;
     }
@@ -223,8 +262,34 @@ export class HubClient {
       return;
     }
     this.ws = ws;
+    const retire = ev => {
+      if (this.ws !== ws) return;
+      clearTimeout(this._handshake);
+      this.ws = null;
+      this.ready = false;
+      this.leases.clear();
+      this.resourceProbes.clear();
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+      this._failPending('hub 连接断开');
+      if ([4401,4403].includes(ev?.code)) {
+        this._unavailable = '空间连接被拒绝，请用助手选 4 检查当前项目接入配置';
+        this._emit('unavailable', this._unavailable);
+        this._attempt = Math.max(this._attempt, 5);
+      }
+      this._emit('close', {code:ev?.code, wasReady:ev?.wasReady});
+      this._scheduleReconnect();
+    };
+    const drop = () => {
+      if (this.ws !== ws) return;
+      retire({wasReady:this.ready});
+      try { ws.close(); } catch {}
+    };
+    this._handshake = setTimeout(drop, 5000);
+    this._handshake.unref?.();
 
     ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
       this.log('info', '[hub] TCP 已连上，发送 hello');
       this._sendRaw({
         type: UP.HELLO,
@@ -243,32 +308,16 @@ export class HubClient {
     });
 
     ws.addEventListener('message', (ev) => {
-      this._handleMessage(ev.data);
+      if (this.ws === ws) this._handleMessage(ev.data);
     });
 
-    ws.addEventListener('error', (ev) => {
-      // 期间的具体错误信息不可靠（undici 只给通用事件）；重连逻辑统一在 close 里
-      this.log('warn', `[hub] WebSocket 错误：${ev?.message ?? 'unknown'}`);
+    // Some hosts never deliver close after a failed handshake.
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      clearTimeout(this._handshake);
+      this._handshake = setTimeout(drop, 100);
     });
-
-    ws.addEventListener('close', (ev) => {
-      this.leases.clear();
-      this.resourceProbes.clear();
-      const wasReady = this.ready;
-      this.ready = false;
-      this.ws = null;
-      if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
-      this._heartbeatTimer = null;
-      this._failPending(`hub 连接断开（code=${ev?.code ?? '?'}）`);
-      this._emit('close', { code: ev?.code, wasReady });
-      if (this._stopping) return;
-      // 4401 = token 校验失败：这是配置问题，不该高频重试
-      if (ev?.code === 4401) {
-        this.log('error', '[hub] 认证失败（4401）：请检查 token 配置，退避重试');
-        this._attempt = Math.max(this._attempt, 5);
-      }
-      this._scheduleReconnect();
-    });
+    ws.addEventListener('close', ev => retire({code:ev.code, wasReady:this.ready}));
   }
 
   _scheduleReconnect() {
@@ -316,6 +365,9 @@ export class HubClient {
     }
     switch (msg?.type) {
       case DOWN.HELLO_ACK: {
+        if (this.ready) return;
+        clearTimeout(this._handshake);
+        this._unavailable = '';
         this.ready = true;
         this.messageBodyAllowed = msg.report_body_allowed !== false;
         this._attempt = 0;
@@ -589,8 +641,11 @@ export class HubClient {
    * @param {AbortSignal} [req.signal] 用户 stop / 回合取消时中止等待
    * @returns {Promise<{decision: string, reason: string, errorCode: string|null}>}
    */
-  requestPermit(req) {
-    const timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+  async requestPermit(req) {
+    let timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+    if (!this.ready && !req.leaseId) {
+      timeoutMs = await this._remainingBudget(req.signal, timeoutMs);
+    }
     // T21：操作标识以调用方给的 operation_id 为准；缺省回落到 call_id（同一次工具调用同值）
     const operationId = String(req.operationId || req.callId || '').trim();
     return this._request({
@@ -642,8 +697,11 @@ export class HubClient {
    * @returns {Promise<{granted: boolean, mode: string, expiresAt: number|null,
    *                    leaseId: string, resourceIdentity: string, errorCode: string|null}>}
    */
-  requestLease(req) {
-    const timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+  async requestLease(req) {
+    let timeoutMs = normalizeTimeout(req.timeoutMs, this.permitTimeoutMs, this.log);
+    if (!this.ready) {
+      timeoutMs = await this._remainingBudget(req.signal, timeoutMs);
+    }
     if (!this.ready) {
       const err = new Error('hub 未连接，无法发起 lease 请求');
       err.code = 'HUB_OFFLINE';
